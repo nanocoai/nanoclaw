@@ -106,6 +106,10 @@ const GROUP_METADATA_CACHE_TTL_MS = 60_000; // 1 min for outbound sends
 const SENT_MESSAGE_CACHE_MAX = 256;
 const RECONNECT_DELAY_MS = 5000;
 const PENDING_QUESTIONS_MAX = 64;
+/** Per chat. A chat can hold several unanswered cards at once, but not without
+ *  bound: an entry whose question was resolved by a route that sends no edit
+ *  is never cleared here. */
+const PENDING_QUESTIONS_PER_CHAT_MAX = 16;
 /**
  * Inbound media rides to the host as base64 in the message row, so it is capped
  * (as iMessage caps inline media). Larger files get the "could not be downloaded" note.
@@ -119,7 +123,133 @@ function optionToCommand(option: string): string {
   return '/' + option.toLowerCase().replace(/\s+/g, '-');
 }
 
-type PendingQuestion = { questionId: string; options: NormalizedOption[] };
+/** Longest title/detail kept for confirmations — enough to tell two cards
+ *  with the same title apart without echoing the whole card back. */
+const PENDING_QUESTION_DETAIL_MAX = 120;
+/** How many still-open cards a confirmation names before summarising the rest. */
+const PENDING_QUESTIONS_LISTED_MAX = 3;
+
+export interface PendingQuestion {
+  questionId: string;
+  /** Card title, e.g. "Install Packages Request", flattened/clipped. */
+  title: string;
+  /** Short form of the question body — see `questionDetail`. */
+  detail: string;
+  options: NormalizedOption[];
+}
+
+/**
+ * Short, single-line form of a card title or question body for the answer
+ * confirmation.
+ *
+ * Flattened rather than cut at the first line: the install_packages card
+ * puts the package list on its second line, so a first-line detail would
+ * render two install requests identically — the exact case the confirmation
+ * exists to tell apart. Applied to the title too: a title can run to
+ * thousands of characters with line breaks, and a break could otherwise add
+ * lines that look like a separate confirmation.
+ */
+export function questionDetail(question: string | undefined): string {
+  const flat = (question ?? '').replace(/\s+/g, ' ').trim();
+  if (flat.length <= PENDING_QUESTION_DETAIL_MAX) return flat;
+  return flat.slice(0, PENDING_QUESTION_DETAIL_MAX - 1).trimEnd() + '…';
+}
+
+function describePendingQuestion(pending: PendingQuestion): string {
+  const title = questionDetail(pending.title);
+  const detail = questionDetail(pending.detail);
+  return detail ? `${title} (${detail})` : title;
+}
+
+/**
+ * Confirmation sent after a slash-command reply resolves a card.
+ *
+ * Names the card that was answered and every card still open in the chat,
+ * newest first — the order a bare reply resolves them. A WhatsApp reply
+ * carries nothing tying it to a card, so a second bare `/approve` lands on
+ * the next card in line; this does not stop that, but it makes it visible.
+ * The selected label and voter name are flattened too, for the same reason
+ * as the title: neither may add a line that looks like a separate
+ * confirmation.
+ */
+export function formatAnswerConfirmation(
+  answered: PendingQuestion,
+  option: NormalizedOption,
+  voterName: string,
+  stillOpen: PendingQuestion[],
+): string {
+  const lines = [
+    `${questionDetail(option.selectedLabel)} by ${questionDetail(voterName)}: ${describePendingQuestion(answered)}`,
+  ];
+  if (stillOpen.length > 0) {
+    lines.push(`${stillOpen.length} more waiting in this chat:`);
+    const newestFirst = [...stillOpen].reverse();
+    for (const pending of newestFirst.slice(0, PENDING_QUESTIONS_LISTED_MAX)) {
+      lines.push(`• ${describePendingQuestion(pending)}`);
+    }
+    const unlisted = newestFirst.length - PENDING_QUESTIONS_LISTED_MAX;
+    if (unlisted > 0) lines.push(`• …and ${unlisted} more`);
+  }
+  return lines.join('\n');
+}
+
+/**
+ * Match a slash-command reply against a chat's pending questions.
+ *
+ * Scanned newest first: two cards live in the same chat can offer the same
+ * option label (two approvals both rendering `/approve`), and nothing in the
+ * reply distinguishes them — WhatsApp gives us plain text, not a callback
+ * carrying the card it came from. The newest card is the one the user just
+ * saw, so it wins the ambiguity.
+ *
+ * Returns the array index so the caller can drop exactly the question that
+ * was answered and leave the others answerable.
+ */
+export function matchPendingQuestion(
+  pendings: PendingQuestion[],
+  content: string,
+): { index: number; pending: PendingQuestion; option: NormalizedOption } | undefined {
+  const cmd = content.trim().toLowerCase();
+  for (let index = pendings.length - 1; index >= 0; index--) {
+    const pending = pendings[index];
+    const option = pending.options.find((o) => optionToCommand(o.label) === cmd);
+    if (option) return { index, pending, option };
+  }
+  return undefined;
+}
+
+/**
+ * Drop every pending entry for a question in a chat, returning how many went.
+ *
+ * The host sends an `edit` delivery when it takes a card terminal itself —
+ * a gateway approval expiring, or resolving elsewhere. WhatsApp cannot edit
+ * the sent card, so `deliver` posts the terminal text as a new message, but
+ * the entry must still go: left in place, a dead newest card keeps winning
+ * same-command replies (an `ignored` outcome deliberately does not fall
+ * through to the next card), so older cards offering that command become
+ * unreachable. A route that resolves a question without sending an edit
+ * clears nothing here; such an entry stays, and keeps winning same-command
+ * replies, until it is evicted by the pending-question bounds or the
+ * adapter restarts.
+ */
+export function dropPendingQuestion(
+  pendingQuestions: Map<string, PendingQuestion[]>,
+  chatJid: string,
+  questionId: string,
+): number {
+  const pendings = pendingQuestions.get(chatJid);
+  if (!pendings) return 0;
+  let dropped = 0;
+  for (let index = pendings.length - 1; index >= 0; index--) {
+    if (pendings[index].questionId === questionId) {
+      pendings.splice(index, 1);
+      dropped++;
+    }
+  }
+  if (pendings.length === 0) pendingQuestions.delete(chatJid);
+  return dropped;
+}
+
 /**
  * What the host did with an answer, read loosely: this file is copied onto cores
  * of any age, and one from before click outcomes returns nothing (undefined).
@@ -130,22 +260,23 @@ type AnswerOutcome = 'accepted' | 'refused' | 'closed' | 'ignored' | undefined;
  * Answers a pending question from a "/option" reply. The host decides, once: the
  * chat hears the answer only once it is accepted. A refused answer, or one that
  * decided nothing, keeps the question open (WhatsApp has no private reply, so
- * nothing is posted). Undefined, at once, when the text answers no pending
+ * nothing is posted). Only the answered card is dropped — other cards open in
+ * the chat stay answerable. Undefined, at once, when the text answers no pending
  * question; else the host has the answer on return, and the promise is the rest.
  */
 export function answerPendingQuestion(
-  pendingQuestions: Map<string, PendingQuestion>,
+  pendingQuestions: Map<string, PendingQuestion[]>,
   chatJid: string,
   text: string,
   sender: string,
   onAction: ChannelSetup['onAction'],
-  confirm: (option: NormalizedOption) => Promise<unknown>,
+  confirm: (option: NormalizedOption, answered: PendingQuestion, stillOpen: PendingQuestion[]) => Promise<unknown>,
 ): Promise<{ questionId: string; value: string; outcome: AnswerOutcome }> | undefined {
-  const pending = pendingQuestions.get(chatJid);
-  if (!pending || !text.startsWith('/')) return undefined;
-  const cmd = text.trim().toLowerCase();
-  const matched = pending.options.find((o) => optionToCommand(o.label) === cmd);
-  if (!matched) return undefined;
+  const pendings = pendingQuestions.get(chatJid);
+  if (!pendings || pendings.length === 0 || !text.startsWith('/')) return undefined;
+  const hit = matchPendingQuestion(pendings, text);
+  if (!hit) return undefined;
+  const { pending, option: matched } = hit;
   return (async () => {
     const result: unknown = await onAction(pending.questionId, matched.value, sender);
     const outcome = typeof result === 'string' ? (result as AnswerOutcome) : undefined;
@@ -153,8 +284,20 @@ export function answerPendingQuestion(
     const shown = outcome ?? 'accepted';
     // 'ignored' can mean the question is still pending, so only these close it.
     const closes = shown === 'accepted' || shown === 'closed';
-    if (closes && pendingQuestions.get(chatJid) === pending) pendingQuestions.delete(chatJid);
-    if (shown === 'accepted') await confirm(matched);
+    if (closes) {
+      // Drop exactly this card from whatever list the chat holds now; a newer
+      // card that arrived meanwhile (even under the same id) stays open.
+      const current = pendingQuestions.get(chatJid);
+      const index = current?.indexOf(pending) ?? -1;
+      if (current && index >= 0) {
+        current.splice(index, 1);
+        if (current.length === 0) pendingQuestions.delete(chatJid);
+      }
+    }
+    if (shown === 'accepted') {
+      const stillOpen = (pendingQuestions.get(chatJid) ?? []).filter((q) => q !== pending);
+      await confirm(matched, pending, stillOpen);
+    }
     return { questionId: pending.questionId, value: matched.value, outcome };
   })();
 }
@@ -494,9 +637,11 @@ registerChannelAdapter('whatsapp', {
     // Group metadata cache with TTL
     const groupMetadataCache = new Map<string, { metadata: GroupMetadata; expiresAt: number }>();
 
-    // Pending questions: chatJid → { questionId, options }
-    // User replies with /approve, /reject, etc. to answer
-    const pendingQuestions = new Map<string, PendingQuestion>();
+    // Pending questions: chatJid → questions awaiting an answer, oldest first.
+    // User replies with /approve, /reject, etc. to answer.
+    // A list, not a single entry: nothing stops the agent asking a second
+    // question before the first is answered, and each has to stay answerable.
+    const pendingQuestions = new Map<string, PendingQuestion[]>();
 
     // Group sync tracking
     let lastGroupSync = 0;
@@ -968,7 +1113,8 @@ registerChannelAdapter('whatsapp', {
               content,
               sender,
               (...args) => setupConfig.onAction(...args),
-              (option) => sendRawMessage(chatJid, `${option.selectedLabel} by ${voterName}`),
+              (option, answered, stillOpen) =>
+                sendRawMessage(chatJid, formatAnswerConfirmation(answered, option, voterName, stillOpen)),
             );
             if (answering) {
               // Not awaited: the host may take its time, and the rest of this batch
@@ -1071,6 +1217,13 @@ registerChannelAdapter('whatsapp', {
       ): Promise<string | undefined> {
         const content = message.content as Record<string, unknown>;
 
+        // Host took a card terminal (gateway expiry/resolution) → the entry
+        // stops being answerable. WhatsApp cannot edit the sent card, so fall
+        // through and post the terminal text as a new message, as before.
+        if (content.operation === 'edit' && typeof content.questionId === 'string') {
+          dropPendingQuestion(pendingQuestions, platformId, content.questionId);
+        }
+
         // Ask question → text with slash command replies
         if (content.type === 'ask_question' && content.questionId && content.options) {
           const questionId = content.questionId as string;
@@ -1086,10 +1239,30 @@ registerChannelAdapter('whatsapp', {
           const text = `*${title}*\n\n${question}\n\nReply with:\n${optionLines}`;
           const msgId = await sendRawMessage(platformId, text);
           if (msgId) {
-            pendingQuestions.set(platformId, { questionId, options });
+            const pendings = pendingQuestions.get(platformId) ?? [];
+            pendings.push({ questionId, title: questionDetail(title), detail: questionDetail(question), options });
+            if (pendings.length > PENDING_QUESTIONS_PER_CHAT_MAX) {
+              // The dropped card stays on screen but can no longer be answered
+              // here — say so.
+              const dropped = pendings.shift()!;
+              log.warn('Pending question limit reached for chat — oldest card is no longer answerable', {
+                platformId,
+                droppedQuestionId: dropped.questionId,
+                droppedTitle: dropped.title,
+                limit: PENDING_QUESTIONS_PER_CHAT_MAX,
+              });
+            }
+            pendingQuestions.set(platformId, pendings);
             if (pendingQuestions.size > PENDING_QUESTIONS_MAX) {
               const oldest = pendingQuestions.keys().next().value!;
+              const dropped = pendingQuestions.get(oldest) ?? [];
               pendingQuestions.delete(oldest);
+              log.warn('Pending question chat limit reached — oldest chat cards are no longer answerable', {
+                platformId,
+                droppedChatJid: oldest,
+                droppedQuestionIds: dropped.map((q) => q.questionId),
+                limit: PENDING_QUESTIONS_MAX,
+              });
             }
           }
           return msgId;
