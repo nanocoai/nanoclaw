@@ -105,6 +105,7 @@ const AUTH_DIR = path.join(process.cwd(), 'store', 'auth');
 const GROUP_SYNC_INTERVAL_MS = 24 * 60 * 60 * 1000; // 24h
 const GROUP_METADATA_CACHE_TTL_MS = 60_000; // 1 min for outbound sends
 const SENT_MESSAGE_CACHE_MAX = 256;
+const OWN_MESSAGE_IDS_MAX = 2000; // ids of messages we sent, to recognise quotes of them
 const RECONNECT_DELAY_MS = 5000;
 const PENDING_QUESTIONS_MAX = 64;
 
@@ -343,6 +344,45 @@ export function extractQuotedReply(
   };
 }
 
+/** True when `jid` (phone JID or LID, device suffix ignored) is the bot's own. */
+function isBotJid(jid: string | undefined, botPhoneJid: string | undefined, botLidUser: string | undefined): boolean {
+  if (!jid) return false;
+  const bare = jid.replace(/:\d+@/, '@');
+  return bare === botPhoneJid || (!!botLidUser && bare === `${botLidUser}@lid`);
+}
+
+/**
+ * Decide whether a quoted message (from extractQuotedReply) is one the bot
+ * sent. Returns the text to show for it — with the shared-mode
+ * "<name>: " prefix stripped — or undefined when it is not the bot's.
+ *
+ * In order: (a) its id is one this adapter sent (only signal in shared mode
+ * and when 1:1 quotes carry no participant; lost on restart); (b) dedicated
+ * mode: the quoted author is the bot's phone JID or LID; (c) shared mode: the
+ * text carries the outbound "<name>:" prefix and the author is the own number
+ * (or unnamed). In shared mode the own number alone proves nothing — the
+ * human writes from it too.
+ */
+export function quotedBotText(
+  quote: { id: string; participant?: string; text: string },
+  resolvedParticipant: string | undefined,
+  bot: {
+    ownMessageIds: ReadonlySet<string>;
+    shared: boolean;
+    phoneJid: string | undefined;
+    lidUser: string | undefined;
+    name: string;
+  },
+): string | undefined {
+  const prefix = `${bot.name}:`;
+  const unprefixed =
+    bot.shared && quote.text.startsWith(prefix) ? quote.text.slice(prefix.length).trimStart() : undefined;
+  if (bot.ownMessageIds.has(quote.id)) return unprefixed ?? quote.text;
+  const byBotJid = [quote.participant, resolvedParticipant].some((jid) => isBotJid(jid, bot.phoneJid, bot.lidUser));
+  if (!bot.shared) return byBotJid ? quote.text : undefined;
+  return byBotJid || !quote.participant ? unprefixed : undefined;
+}
+
 function escapeRegex(str: string): string {
   return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
@@ -525,6 +565,15 @@ registerChannelAdapter('whatsapp', {
     // Sent message cache for retry/re-encrypt requests
     const sentMessageCache = new Map<string, any>();
 
+    // Ids of every message we sent, oldest first, so a quote of one can be
+    // recognised as the bot's (see quotedBotText). In memory only.
+    const ownMessageIds = new Set<string>();
+    function rememberOwnMessage(id: string | null | undefined): void {
+      if (!id) return;
+      ownMessageIds.add(id);
+      if (ownMessageIds.size > OWN_MESSAGE_IDS_MAX) ownMessageIds.delete(ownMessageIds.values().next().value!);
+    }
+
     // Group metadata cache with TTL
     const groupMetadataCache = new Map<string, { metadata: GroupMetadata; expiresAt: number }>();
 
@@ -642,6 +691,7 @@ registerChannelAdapter('whatsapp', {
           const payload: { text: string; mentions?: string[] } = { text: item.text };
           if (item.mentions && item.mentions.length > 0) payload.mentions = item.mentions;
           const sent = await sock.sendMessage(item.jid, payload);
+          rememberOwnMessage(sent?.key?.id);
           if (sent?.key?.id && sent.message) {
             sentMessageCache.set(sent.key.id, sent.message);
           }
@@ -726,6 +776,7 @@ registerChannelAdapter('whatsapp', {
         const payload: { text: string; mentions?: string[] } = { text };
         if (mentions && mentions.length > 0) payload.mentions = mentions;
         const sent = await sock.sendMessage(jid, payload);
+        rememberOwnMessage(sent?.key?.id);
         if (sent?.key?.id && sent.message) {
           sentMessageCache.set(sent.key.id, sent.message);
           if (sentMessageCache.size > SENT_MESSAGE_CACHE_MAX) {
@@ -1015,13 +1066,25 @@ registerChannelAdapter('whatsapp', {
 
             // Quoted reply → content.replyTo, the shape the agent-runner
             // formatter renders as <quoted_message>. The quoted author may be
-            // a LID; resolve it to a phone JID like the sender above.
+            // a LID; resolve it to a phone JID like the sender above. A quote
+            // of the bot's own message is labelled with ASSISTANT_NAME so the
+            // agent recognises itself.
             const quote = extractQuotedReply(normalized);
-            const replyTo = quote && {
-              id: quote.id,
-              ...(quote.participant && { sender: await translateJid(quote.participant) }),
-              text: quote.text,
-            };
+            const quotedSender = quote?.participant ? await translateJid(quote.participant) : undefined;
+            const botText =
+              quote &&
+              quotedBotText(quote, quotedSender, {
+                ownMessageIds,
+                shared: WHATSAPP_SHARED,
+                phoneJid: botPhoneJid,
+                lidUser: botLidUser,
+                name: ASSISTANT_NAME,
+              });
+            const replyTo =
+              quote &&
+              (botText !== undefined
+                ? { id: quote.id, sender: ASSISTANT_NAME, text: botText }
+                : { id: quote.id, ...(quotedSender && { sender: quotedSender }), text: quote.text });
 
             const inbound: InboundMessage = {
               id: msg.key.id || `wa-${Date.now()}`,
@@ -1160,6 +1223,7 @@ registerChannelAdapter('whatsapp', {
               const mediaMsg = buildMediaMessage(file.data, file.filename, ext, caption);
               if (captionMentions) mediaMsg.mentions = captionMentions;
               const sent = await sock.sendMessage(platformId, mediaMsg);
+              rememberOwnMessage(sent?.key?.id);
               if (sent?.key?.id && sent.message) {
                 sentMessageCache.set(sent.key.id, sent.message);
               }

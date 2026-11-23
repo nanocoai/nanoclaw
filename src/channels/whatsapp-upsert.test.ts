@@ -1,16 +1,17 @@
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import type { ChannelRegistration, ChannelSetup } from './adapter.js';
 
 const fixture = vi.hoisted(() => ({
   registrations: new Map<string, ChannelRegistration>(),
   handlers: new Map<string, (event: Record<string, unknown>) => unknown>(),
-  send: vi.fn(async () => ({ key: { id: 'sent' } })),
+  send: vi.fn(async (): Promise<{ key: { id: string } }> => ({ key: { id: 'sent' } })),
+  env: { WHATSAPP_ENABLED: 'true', ASSISTANT_HAS_OWN_NUMBER: 'true' } as Record<string, string>,
 }));
 vi.mock('./channel-registry.js', () => ({
   registerChannelAdapter: (name: string, registration: ChannelRegistration) =>
     fixture.registrations.set(name, registration),
 }));
-vi.mock('../env.js', () => ({ readEnvFile: () => ({ WHATSAPP_ENABLED: 'true', ASSISTANT_HAS_OWN_NUMBER: 'true' }) }));
+vi.mock('../env.js', () => ({ readEnvFile: () => fixture.env }));
 vi.mock('fs', () => ({ default: { existsSync: () => false, mkdirSync: vi.fn(), writeFileSync: vi.fn() } }));
 vi.mock('@whiskeysockets/baileys', () => ({
   downloadMediaMessage: async () => Buffer.from('ogg'),
@@ -21,6 +22,7 @@ vi.mock('@whiskeysockets/baileys', () => ({
     sendMessage: fixture.send,
     sendPresenceUpdate: async () => {},
     groupFetchAllParticipating: async () => ({}),
+    user: { id: '15550000000:7@s.whatsapp.net', lid: '9999:7@lid' },
     signalRepository: {
       lidMapping: {
         getPNForLID: async (jid: string) => (jid === '4242@lid' ? '15551234567:3@s.whatsapp.net' : null),
@@ -139,8 +141,14 @@ it('marks a push-to-talk voice note as a voice note, and leaves other audio alon
 });
 
 describe('quoted replies', () => {
-  /** Run one upsert batch through a connected adapter; return each inbound content. */
-  async function deliverUpsert(messages: Array<Record<string, unknown>>): Promise<Array<Record<string, unknown>>> {
+  /**
+   * Run one upsert batch through a connected adapter; return each inbound
+   * content. `before` runs on the connected adapter first (e.g. to send).
+   */
+  async function deliverUpsert(
+    messages: Array<Record<string, unknown>>,
+    before?: (adapter: Awaited<ReturnType<ChannelRegistration['factory']>> & object) => Promise<unknown>,
+  ): Promise<Array<Record<string, unknown>>> {
     vi.stubGlobal(
       'fetch',
       vi.fn(async () => new Response('2.3000.123456')),
@@ -153,6 +161,7 @@ describe('quoted replies', () => {
     fixture.handlers.get('connection.update')!({ connection: 'open' });
     await setup;
     try {
+      await before?.(adapter);
       await fixture.handlers.get('messages.upsert')!({
         messages: messages.map((message, i) => ({
           key: { remoteJid: 'c@g.us', participant: 'owner@s.whatsapp.net', id: `${i}` },
@@ -229,5 +238,110 @@ describe('quoted replies', () => {
     ]);
     expect(contents).toHaveLength(2);
     for (const content of contents) expect(content).not.toHaveProperty('replyTo');
+  });
+
+  describe("quoting the bot's own message", () => {
+    const quoting = (contextInfo: Record<string, unknown>) => ({ extendedTextMessage: { text: 'why?', contextInfo } });
+    const sendAsBot = (id: string, text: string) => async (adapter: { deliver: (...args: never[]) => unknown }) => {
+      fixture.send.mockResolvedValueOnce({ key: { id } });
+      await (adapter.deliver as (...args: unknown[]) => Promise<unknown>)('c@g.us', null, {
+        kind: 'chat',
+        content: { text },
+      });
+    };
+
+    it('recognises a message the adapter just sent, with or without a participant', async () => {
+      const contents = await deliverUpsert(
+        [
+          quoting({
+            stanzaId: 'BOT1',
+            participant: '15550000000@s.whatsapp.net',
+            quotedMessage: { conversation: 'hi' },
+          }),
+          quoting({ stanzaId: 'BOT1', quotedMessage: { conversation: 'hi' } }),
+        ],
+        sendAsBot('BOT1', 'hi'),
+      );
+      for (const content of contents) {
+        expect(content.replyTo).toStrictEqual({ id: 'BOT1', sender: 'Andy', text: 'hi' });
+      }
+    });
+
+    it('recognises the bot by its phone JID or LID as the quoted participant', async () => {
+      const contents = await deliverUpsert([
+        quoting({ stanzaId: 'OLD1', participant: '15550000000@s.whatsapp.net', quotedMessage: { conversation: 'a' } }),
+        quoting({
+          stanzaId: 'OLD2',
+          participant: '15550000000:7@s.whatsapp.net',
+          quotedMessage: { conversation: 'b' },
+        }),
+        quoting({ stanzaId: 'OLD3', participant: '9999@lid', quotedMessage: { conversation: 'c' } }),
+      ]);
+      expect(contents.map((c) => c.replyTo)).toStrictEqual([
+        { id: 'OLD1', sender: 'Andy', text: 'a' },
+        { id: 'OLD2', sender: 'Andy', text: 'b' },
+        { id: 'OLD3', sender: 'Andy', text: 'c' },
+      ]);
+    });
+
+    it('leaves a quote of another user, or of an unknown 1:1 author, unchanged', async () => {
+      const contents = await deliverUpsert([
+        quoting({ stanzaId: 'Q1', participant: 'friend@s.whatsapp.net', quotedMessage: { conversation: 'Andy: x' } }),
+        quoting({ stanzaId: 'Q2', quotedMessage: { conversation: 'y' } }),
+      ]);
+      expect(contents.map((c) => c.replyTo)).toStrictEqual([
+        { id: 'Q1', sender: 'friend@s.whatsapp.net', text: 'Andy: x' },
+        { id: 'Q2', text: 'y' },
+      ]);
+    });
+
+    describe('in shared mode', () => {
+      async function useSharedMode(shared: boolean) {
+        fixture.env = { WHATSAPP_ENABLED: 'true', ...(!shared && { ASSISTANT_HAS_OWN_NUMBER: 'true' }) };
+        vi.resetModules();
+        await import('./whatsapp.js');
+      }
+      beforeAll(() => useSharedMode(true));
+      afterAll(() => useSharedMode(false));
+
+      const own = '15550000000@s.whatsapp.net';
+
+      it('does not treat the own number alone as the bot', async () => {
+        const [content] = await deliverUpsert([
+          quoting({ stanzaId: 'H1', participant: own, quotedMessage: { conversation: 'from the human' } }),
+        ]);
+        expect(content.replyTo).toStrictEqual({ id: 'H1', sender: own, text: 'from the human' });
+      });
+
+      it('recognises the "Name: " prefix and strips it', async () => {
+        const contents = await deliverUpsert([
+          quoting({ stanzaId: 'B1', participant: own, quotedMessage: { conversation: 'Andy: done' } }),
+          quoting({ stanzaId: 'B2', quotedMessage: { conversation: 'Andy: done' } }),
+        ]);
+        for (const [i, content] of contents.entries()) {
+          expect(content.replyTo).toStrictEqual({ id: `B${i + 1}`, sender: 'Andy', text: 'done' });
+        }
+      });
+
+      it('ignores the prefix on a message another participant wrote', async () => {
+        const [content] = await deliverUpsert([
+          quoting({
+            stanzaId: 'F1',
+            participant: 'friend@s.whatsapp.net',
+            quotedMessage: { conversation: 'Andy: hi' },
+          }),
+        ]);
+        expect(content.replyTo).toStrictEqual({ id: 'F1', sender: 'friend@s.whatsapp.net', text: 'Andy: hi' });
+      });
+
+      it('recognises a message the adapter just sent and strips its prefix', async () => {
+        const [content] = await deliverUpsert(
+          [quoting({ stanzaId: 'BOT2', participant: own, quotedMessage: { conversation: 'Andy: sent' } })],
+          sendAsBot('BOT2', 'sent'),
+        );
+        expect(fixture.send).toHaveBeenCalledWith('c@g.us', expect.objectContaining({ text: 'Andy: sent' }));
+        expect(content.replyTo).toStrictEqual({ id: 'BOT2', sender: 'Andy', text: 'sent' });
+      });
+    });
   });
 });
