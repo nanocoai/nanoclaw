@@ -2,7 +2,7 @@
 import Foundation
 
 enum Consts {
-    static let version = "0.1.0"
+    static let version = "0.2.0"
     static let configDir = "/Library/Application Support/imsg-reader"
     static let configPath = configDir + "/config.json"
     static let readerPath = "/usr/local/libexec/imsg-reader"
@@ -21,19 +21,37 @@ struct Failure: Error, CustomStringConvertible {
     init(_ d: String) { description = d }
 }
 
+/// What add-thread showed for one chat when the owner picked it. The chat list sits in a folder any
+/// program running as the owner could rewrite, so the reader checks each chat against chat.db on every run.
+struct ChatExpect: Codable, Equatable {
+    /// The chat's name ("" for an unnamed chat). It must match exactly.
+    var name: String
+    /// Member handles shown. At least half must still be members of this chat.
+    var members: [String]
+}
+
 struct ThreadConfig: Codable, Equatable {
     var guids: [String]
     var senders: [String: String]?
     var hold_minutes: Int?
     var backfill_days: Int?
-    /// The chat name shown when you picked this thread ("" for an unnamed chat). The reader checks
-    /// chat.db against it on every run, because the chat list you picked from sits in a folder any
-    /// program running as you could rewrite.
+    /// One entry per guid, written by add-thread.
+    var expect_chats: [String: ChatExpect]?
+    /// Version 0.1 kept one name and one member list for the whole thread. Still read for a
+    /// single-chat thread, where it means the same thing; a thread with more chats must be re-added.
     var expect_name: String?
-    /// Member handles shown when you picked it. At least half must still be members.
     var expect_members: [String]?
     var hold: Int { hold_minutes ?? 15 }
     var backfill: Int { backfill_days ?? 2 }
+
+    /// The expectation for each guid, or nil if one is missing.
+    func expectations() -> [String: ChatExpect]? {
+        if let e = expect_chats { return guids.allSatisfy { e[$0] != nil } ? e : nil }
+        if guids.count == 1, expect_name != nil || expect_members != nil {
+            return [guids[0]: ChatExpect(name: expect_name ?? "", members: expect_members ?? [])]
+        }
+        return nil
+    }
 }
 
 struct AgentConfig: Codable, Equatable {
@@ -51,13 +69,27 @@ struct ReaderConfig: Codable, Equatable {
     var retain: Int { retain_days ?? 30 }
 }
 
-/// Thread and agent names end up in file names, so they are restricted to [a-z0-9-].
+private func isLowerAlnum(_ c: Unicode.Scalar) -> Bool { ("a"..."z").contains(c) || ("0"..."9").contains(c) }
+private func isAlnum(_ c: Unicode.Scalar) -> Bool { isLowerAlnum(c) || ("A"..."Z").contains(c) }
+
+/// Thread names end up in batch file names, so they are restricted to [a-z0-9-], up to 40.
 func isValidName(_ s: String) -> Bool {
     let u = Array(s.unicodeScalars)
     guard let f = u.first, u.count <= 40 else { return false }
-    func ok(_ c: Unicode.Scalar) -> Bool { ("a"..."z").contains(c) || ("0"..."9").contains(c) }
-    return ok(f) && u.allSatisfy { ok($0) || $0 == "-" }
+    return isLowerAlnum(f) && u.allSatisfy { isLowerAlnum($0) || $0 == "-" }
 }
+
+let threadNameRule = "lowercase letters, digits and dashes, starting with a letter or digit, up to 40"
+
+/// Agent names are outbox folder names. They follow NanoClaw's group folder rule, so an agent can be
+/// named exactly like its group folder: up to 63 of [A-Za-z0-9_-], a letter or digit at both ends.
+func isValidAgentName(_ s: String) -> Bool {
+    let u = Array(s.unicodeScalars)
+    guard let f = u.first, let l = u.last, u.count <= 63 else { return false }
+    return isAlnum(f) && isAlnum(l) && u.allSatisfy { isAlnum($0) || $0 == "-" || $0 == "_" }
+}
+
+let agentNameRule = "letters, digits, _ and -, a letter or digit at both ends, up to 63 (a NanoClaw group folder name works as is)"
 
 /// Names that would let a sender pass as the owner or as the reader's own labels.
 func isReservedSenderName(_ n: String) -> Bool {
@@ -65,31 +97,44 @@ func isReservedSenderName(_ n: String) -> Bool {
     return l == "you" || l == "me" || l.hasPrefix("unknown")
 }
 
+/// Nil if `n` can be a member's display name, else why not.
+func senderNameProblem(_ n: String) -> String? {
+    if n.isEmpty || n.count > 40 { return "1 to 40 characters" }
+    if cleanText(n, flatten: true).text != n { return "plain characters only" }
+    if isReservedSenderName(n) { return "You, Me and names starting with Unknown are reserved" }
+    return nil
+}
+
+private func clean(_ s: String, _ max: Int) -> Bool { !s.isEmpty && s.count <= max && cleanText(s, flatten: true).text == s }
+
 func validateConfig(_ c: ReaderConfig) throws {
     if let u = c.user, u.isEmpty || u.count > 64 || cleanText(u).text != u {
         throw Failure("config: bad user")
     }
     for (alias, t) in c.threads {
-        guard isValidName(alias) else { throw Failure("thread name '\(alias)' must be lowercase letters, digits and dashes, up to 40") }
+        guard isValidName(alias) else { throw Failure("thread name '\(alias)' must be \(threadNameRule)") }
         guard (1...4).contains(t.guids.count) else { throw Failure("thread \(alias): needs 1 to 4 guids") }
-        for g in t.guids where g.isEmpty || g.count > 200 || cleanText(g).text != g {
-            throw Failure("thread \(alias): bad guid")
-        }
+        for g in t.guids where !clean(g, 200) { throw Failure("thread \(alias): bad guid") }
+        guard Set(t.guids).count == t.guids.count else { throw Failure("thread \(alias): a guid is listed twice") }
         guard (0...1440).contains(t.hold) else { throw Failure("thread \(alias): hold_minutes must be 0 to 1440") }
         guard (0...14).contains(t.backfill) else { throw Failure("thread \(alias): backfill_days must be 0 to 14") }
         if let n = t.expect_name, n.count > 60 || cleanText(n, flatten: true).text != n { throw Failure("thread \(alias): bad expect_name") }
-        for h in t.expect_members ?? [] where h.isEmpty || h.count > 200 || cleanText(h, flatten: true).text != h {
-            throw Failure("thread \(alias): bad expect_members entry")
+        for h in t.expect_members ?? [] where !clean(h, 200) { throw Failure("thread \(alias): bad expect_members entry") }
+        for (g, e) in t.expect_chats ?? [:] {
+            guard t.guids.contains(g) else { throw Failure("thread \(alias): expect_chats names a chat that isn't in guids") }
+            guard e.name.count <= 60, cleanText(e.name, flatten: true).text == e.name else { throw Failure("thread \(alias): bad expected chat name") }
+            for h in e.members where !clean(h, 200) { throw Failure("thread \(alias): bad expected member") }
         }
         for (h, n) in t.senders ?? [:] {
-            guard !h.isEmpty, h.count <= 200, cleanText(h, flatten: true).text == h else { throw Failure("thread \(alias): bad sender handle") }
-            guard !n.isEmpty, n.count <= 40, cleanText(n, flatten: true).text == n, !isReservedSenderName(n) else {
-                throw Failure("thread \(alias): sender name '\(n)' isn't allowed (1-40 plain characters, not You/Me/Unknown...)")
-            }
+            guard clean(h, 200) else { throw Failure("thread \(alias): bad sender handle") }
+            if let why = senderNameProblem(n) { throw Failure("thread \(alias): sender name '\(n)' isn't allowed (\(why))") }
         }
     }
+    var seen: Set<String> = []
     for (agent, a) in c.agents {
-        guard isValidName(agent) else { throw Failure("agent name '\(agent)' must be lowercase letters, digits and dashes, up to 40") }
+        guard isValidAgentName(agent) else { throw Failure("agent name '\(agent)' must be \(agentNameRule)") }
+        // Outbox folders sit on a case-insensitive disk, so "Main" and "main" would share one.
+        guard seen.insert(agent.lowercased()).inserted else { throw Failure("agent names '\(agent)' and another differ only in case") }
         for t in a.threads where c.threads[t] == nil {
             throw Failure("agent \(agent) lists thread \(t), which isn't configured")
         }

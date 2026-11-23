@@ -1,6 +1,7 @@
 // The reader sandboxes itself before it reads anything. Full Disk Access then only reaches
-// ~/Library/Messages, the process can't use the network or start other programs, and it can
-// write only to its own state folder.
+// ~/Library/Messages: no other account's folder, /Users/Shared or a disk under /Volumes. The process
+// can't use the network or start other programs, and it can write only to its own state folder.
+// Later rules win, so the allow lines below re-open only the paths the reader needs.
 import Foundation
 
 let sandboxProfile = """
@@ -13,23 +14,35 @@ let sandboxProfile = """
 (allow file-write* (subpath (param "STATE")))
 (allow file-write* (subpath "/private/var/folders"))
 (allow file-write-data (literal "/dev/null"))
+(deny file-read* (subpath "/Users"))
+(deny file-read* (subpath "/Volumes"))
 (deny file-read* (subpath (param "HOME")))
+(allow file-read-metadata (literal "/Users"))
 (allow file-read-metadata (literal (param "HOME")))
+(allow file-read-metadata (literal (param "ACCOUNT_HOME")))
 (allow file-read* (subpath (string-append (param "HOME") "/Library/Messages")))
 (allow file-read* (subpath (param "STATE")))
+(allow file-read* (literal (param "CONFIG")))
+(allow file-read* (subpath (param "EXE_DIR")))
 """
 
 private typealias SandboxInit = @convention(c) (
     UnsafePointer<CChar>, UInt64, UnsafePointer<UnsafePointer<CChar>?>, UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>
 ) -> Int32
 
-func applySandbox(home: String, state: String) throws {
+func applySandbox(home: String, state: String, config: String) throws {
     // RTLD_DEFAULT is (void *)-2 on Darwin.
     guard let sym = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "sandbox_init_with_parameters") else {
         throw Failure("sandbox: sandbox_init_with_parameters isn't available")
     }
     let fn = unsafeBitCast(sym, to: SandboxInit.self)
-    let params = ["HOME", home, "STATE", state]
+    // The on-device model reports modelNotReady unless it can look up the account's home folder itself
+    // (metadata only). That's HOME in a release build; tests point HOME at a fake one, so it's passed apart.
+    // It also crashes unless it can read the program's own folder (the main bundle): /usr/local/libexec
+    // once installed, the build folder in tests.
+    guard let exe = ownExecutablePath() else { throw Failure("sandbox: can't find own executable path") }
+    let exeDir = (exe as NSString).deletingLastPathComponent
+    let params = ["HOME", home, "ACCOUNT_HOME", homeDirectory(), "STATE", state, "CONFIG", config, "EXE_DIR", exeDir]
     let cstrs: [UnsafeMutablePointer<CChar>?] = params.map { strdup($0) }
     defer { cstrs.forEach { free($0) } }
     let ptrs: [UnsafePointer<CChar>?] = cstrs.map { $0.map { UnsafePointer($0) } } + [nil]
@@ -41,7 +54,14 @@ func applySandbox(home: String, state: String) throws {
     }
 }
 
-/// True only if the network and the rest of the home folder are both blocked for this process.
+private func readBlocked(_ path: String) -> Bool {
+    let fd = open(path, O_RDONLY | O_DIRECTORY)
+    let blocked = fd < 0 && (errno == EPERM || errno == EACCES)
+    if fd >= 0 { close(fd) }
+    return blocked
+}
+
+/// True only if the network, the home folder, /Users and /Volumes are all blocked for this process.
 func sandboxIsActive(home: String) -> Bool {
     var netBlocked = false
     let s = socket(AF_INET, SOCK_STREAM, 0)
@@ -61,10 +81,26 @@ func sandboxIsActive(home: String) -> Bool {
         netBlocked = rc != 0 && (errno == EPERM || errno == EACCES)
         close(s)
     }
-    let fd = open(home, O_RDONLY | O_DIRECTORY)
-    let homeBlocked = fd < 0 && (errno == EPERM || errno == EACCES)
-    if fd >= 0 { close(fd) }
-    return netBlocked && homeBlocked
+    return netBlocked && readBlocked(home) && readBlocked("/Users") && readBlocked("/Volumes")
+}
+
+/// An access-list entry that lets someone change the file, beyond what its mode bits say.
+private func aclAllowsWrite(_ path: String) -> Bool {
+    guard let acl = acl_get_link_np(path, ACL_TYPE_EXTENDED) else { return false }
+    defer { acl_free(UnsafeMutableRawPointer(acl)) }
+    let writes: [acl_perm_t] = [ACL_WRITE_DATA, ACL_APPEND_DATA, ACL_WRITE_ATTRIBUTES, ACL_WRITE_EXTATTRIBUTES,
+                                ACL_WRITE_SECURITY, ACL_CHANGE_OWNER, ACL_DELETE, ACL_DELETE_CHILD]
+    var entry: acl_entry_t? = nil
+    var which = ACL_FIRST_ENTRY.rawValue
+    while acl_get_entry(acl, which, &entry) == 0, let e = entry {
+        which = ACL_NEXT_ENTRY.rawValue
+        var tag = acl_tag_t(rawValue: 0)
+        guard acl_get_tag_type(e, &tag) == 0, tag == ACL_EXTENDED_ALLOW else { continue }
+        var perms: acl_permset_t? = nil
+        guard acl_get_permset(e, &perms) == 0, let ps = perms else { return true }
+        if writes.contains(where: { acl_get_perm_np(ps, $0) == 1 }) { return true }
+    }
+    return false
 }
 
 /// Release builds refuse to run if their own files could be swapped by a non-root user.
@@ -72,8 +108,19 @@ func checkRootOwned(_ path: String) throws {
     var st = stat()
     guard lstat(path, &st) == 0 else { throw Failure("\(path): \(String(cString: strerror(errno)))") }
     guard (st.st_mode & S_IFMT) != S_IFLNK else { throw Failure("\(path) is a symlink") }
+    guard !aclAllowsWrite(path) else { throw Failure("\(path) has an access list that lets someone else change it") }
     guard st.st_uid == 0 else { throw Failure("\(path) isn't owned by root") }
     guard st.st_mode & 0o022 == 0 else { throw Failure("\(path) is writable by group or others") }
+}
+
+/// The same check for a folder and every folder above it: whoever can rename a parent can swap the child.
+func checkRootOwnedChain(_ dir: String) throws {
+    var p = (dir as NSString).standardizingPath
+    while true {
+        try checkRootOwned(p)
+        if p == "/" { break }
+        p = (p as NSString).deletingLastPathComponent
+    }
 }
 
 func ownExecutablePath() -> String? {

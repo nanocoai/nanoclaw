@@ -6,6 +6,8 @@ struct RecentEntry: Codable {
     var edited: Int64
     var retracted: Int64
     var released_at: Double
+    /// The message had attachments when released, so emptying it means it was unsent.
+    var had_attach: Bool?
 }
 
 struct ThreadState: Codable {
@@ -31,6 +33,8 @@ struct ThreadHealth: Codable {
     var records = 0
     var reactions = 0
     var skipped_system = 0
+    /// First run only: messages stored after the cursor but sent before the backfill window.
+    var skipped_backfill = 0
     var held = 0
     var not_summarized = 0
     var corrections = 0
@@ -54,6 +58,9 @@ struct Health: Codable {
 
 struct Record: Encodable {
     var v = 1
+    /// thread:rowid for a message, thread:rowid:edit:<time> or thread:rowid:unsend:<time> for a later
+    /// change to it. The same event always gets the same id, so agents drop repeats on id.
+    let id: String
     let thread: String
     var seq = 0
     let rowid: Int64
@@ -155,26 +162,47 @@ func writeHealth(_ h: Health, _ dir: String) throws {
     try atomicWrite(try jsonData(h), to: dir + "/health.json")
 }
 
-/// Revocation and retention: an agent no longer in the config loses its outbox; old batches expire.
-func cleanOutbox(_ cfg: ReaderConfig, stateDir: String, now: Date) {
+private let batchName = try! NSRegularExpression(pattern: #"^\d{8}T\d{6}Z-([a-z0-9][a-z0-9-]*)-r\d+-\d+\.jsonl$"#)
+
+/// The thread a batch file belongs to, from its name: <stamp>-<thread>-r<first>-<last>.jsonl.
+func batchThread(_ file: String) -> String? {
+    let ns = file as NSString
+    guard let m = batchName.firstMatch(in: file, range: NSRange(location: 0, length: ns.length)) else { return nil }
+    return ns.substring(with: m.range(at: 1))
+}
+
+/// Revocation and retention, before anything new is written. Each agent folder keeps only batches of
+/// threads that agent may read now: revoking a thread, removing it, or removing the agent deletes what
+/// it already had. Folders stay (emptied), so a mount on them keeps working. Old batches expire.
+/// Throws if a file it should delete stays, so the run fails closed and status shows it.
+func cleanOutbox(_ cfg: ReaderConfig, stateDir: String, now: Date) throws {
     let base = stateDir + "/outbox"
     let fm = FileManager.default
-    guard let agents = try? fm.contentsOfDirectory(atPath: base) else { return }
-    for a in agents {
+    guard let entries = try? fm.contentsOfDirectory(atPath: base) else { return }
+    var stuck: [String] = []
+    func remove(_ p: String) {
+        do { try fm.removeItem(atPath: p) } catch { if fm.fileExists(atPath: p) { stuck.append(p) } }
+    }
+    for a in entries {
         let dir = base + "/" + a
-        if cfg.agents[a] == nil {
-            try? fm.removeItem(atPath: dir)
-            continue
-        }
-        guard let files = try? fm.contentsOfDirectory(atPath: dir) else { continue }
+        var isDir: ObjCBool = false
+        guard fm.fileExists(atPath: dir, isDirectory: &isDir), isDir.boolValue else { remove(dir); continue }
+        let allowed = Set(cfg.agents[a]?.threads ?? [])
+        guard let files = try? fm.contentsOfDirectory(atPath: dir) else { stuck.append(dir); continue }
         for f in files {
             let p = dir + "/" + f
-            guard let m = (try? fm.attributesOfItem(atPath: p))?[.modificationDate] as? Date else { continue }
-            let age = now.timeIntervalSince(m)
-            if age > Double(cfg.retain) * 86400 || (f.hasPrefix(".tmp-") && age > 3600) {
-                try? fm.removeItem(atPath: p)
+            let age = ((try? fm.attributesOfItem(atPath: p))?[.modificationDate] as? Date).map { now.timeIntervalSince($0) } ?? 0
+            if f.hasPrefix(".tmp-") {
+                if age > 3600 { remove(p) }
+            } else if let t = batchThread(f), allowed.contains(t) {
+                if age > Double(cfg.retain) * 86400 { remove(p) }
+            } else {
+                remove(p)
             }
         }
+    }
+    if !stuck.isEmpty {
+        throw Failure("couldn't delete \(stuck.count) outbox file(s) an agent may no longer read; nothing new was written")
     }
 }
 

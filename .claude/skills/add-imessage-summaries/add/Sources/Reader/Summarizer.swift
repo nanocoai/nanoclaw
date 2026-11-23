@@ -79,22 +79,13 @@ final class AppleSummarizer: Summarizer {
         let session = LanguageModelSession(model: model, instructions: summaryInstructions + (strict ? strictNote : ""))
         let prompt = buildPrompt(days: days, context: context, message: message)
         do {
-            let r = try await session.respond(to: prompt, schema: schema, options: GenerationOptions(samplingMode: .greedy))
+            let r = try await session.respond(to: prompt, schema: schema, options: greedyOptions)
             guard let item = try? JSONDecoder().decode(ModelItem.self, from: Data(r.content.jsonString.utf8)) else {
                 throw SumError.declined("model_error")
             }
             return item
-        } catch let e as LanguageModelError {
-            // macOS 27 errors.
-            switch e {
-            case .contextSizeExceeded: throw SumError.tooLarge
-            case .guardrailViolation, .refusal, .unsupportedTranscriptContent: throw SumError.declined("model_declined")
-            case .unsupportedLanguageOrLocale: throw SumError.declined("unsupported_language")
-            case .rateLimited, .timeout: throw SumError.unavailable("on-device model: \(e)")
-            default: throw SumError.failed("on-device model: \(e)")
-            }
         } catch let e as LanguageModelSession.GenerationError {
-            // Pre-27 errors, deprecated but still declared; handled the same way in case they're thrown.
+            // macOS 26 errors (deprecated in 27, still declared and handled the same way).
             switch e {
             case .exceededContextWindowSize: throw SumError.tooLarge
             case .guardrailViolation, .refusal: throw SumError.declined("model_declined")
@@ -103,22 +94,50 @@ final class AppleSummarizer: Summarizer {
             case .assetsUnavailable, .rateLimited, .concurrentRequests: throw SumError.unavailable("on-device model: \(e)")
             default: throw SumError.failed("on-device model: \(e)")
             }
-        } catch let e as SystemLanguageModel.Error {
-            throw SumError.unavailable("on-device model: \(e)")
-        } catch let e as LanguageModelSession.Error {
-            throw SumError.unavailable("on-device model: \(e)")
         } catch let e as SumError {
             throw e
         } catch {
+            if #available(macOS 27, *), let mapped = mapMacOS27Error(error) { throw mapped }
             throw SumError.failed("on-device model: \(error)")
         }
     }
 }
 
+// Builds target macOS 26 and must compile with either SDK. FoundationModels is version 1.x in the
+// macOS 26 SDK and 2.x in the macOS 27 SDK, which renamed GenerationOptions(sampling:) to
+// GenerationOptions(samplingMode:) and added the error types below.
+#if canImport(FoundationModels, _version: 2.0)
+private let greedyOptions = GenerationOptions(samplingMode: .greedy)
+#else
+private let greedyOptions = GenerationOptions(sampling: .greedy)
+#endif
+
+/// The error types macOS 27 added. They're only checked when running on 27, and only compiled
+/// with a macOS 27 SDK, since the macOS 26 SDK doesn't declare them.
+@available(macOS 27, *)
+private func mapMacOS27Error(_ error: Error) -> SumError? {
+    #if canImport(FoundationModels, _version: 2.0)
+    if let e = error as? LanguageModelError {
+        switch e {
+        case .contextSizeExceeded: return .tooLarge
+        case .guardrailViolation, .refusal, .unsupportedTranscriptContent: return .declined("model_declined")
+        case .unsupportedLanguageOrLocale: return .declined("unsupported_language")
+        case .rateLimited, .timeout: return .unavailable("on-device model: \(e)")
+        default: return .failed("on-device model: \(e)")
+        }
+    }
+    if error is SystemLanguageModel.Error || error is LanguageModelSession.Error {
+        return .unavailable("on-device model: \(error)")
+    }
+    #endif
+    return nil
+}
+
 #if TESTING
 /// Deterministic stand-in for tests. Trigger words: DECLINEME (refuses), DROPME (empty summary),
-/// COPYME (summary copies the text), HUGECONTEXT (context window error while context is attached).
-/// It appends every prompt to STATE/fake-prompts.log so tests can check what a model would see.
+/// COPYME (summary copies the text), COPYFACTS (facts are consecutive 6-word pieces of the text),
+/// ECHOME (summary is the text, facts are its comma-separated parts), HUGECONTEXT (context window error while
+/// context is attached). It appends every prompt to STATE/fake-prompts.log so tests can check what a model would see.
 final class FakeSummarizer: Summarizer {
     let logPath: String
     init(stateDir: String) { logPath = stateDir + "/fake-prompts.log" }
@@ -133,12 +152,20 @@ final class FakeSummarizer: Summarizer {
         }
         if m.text.contains("DECLINEME") { throw SumError.declined("model_declined") }
         if !context.isEmpty, m.text.contains("HUGECONTEXT") { throw SumError.tooLarge }
-        let words = m.text.split(separator: " ").prefix(4).joined(separator: " ")
-        let summary = m.text.contains("DROPME") ? "" : m.text.contains("COPYME") ? m.text : "Fake summary: \(words)"
+        let all = m.text.split(separator: " ").map(String.init)
+        let words = all.prefix(4).joined(separator: " ")
+        let summary = m.text.contains("DROPME") ? "" : m.text.contains("COPYME") || m.text.contains("ECHOME") ? m.text : "Fake summary: \(words)"
+        var facts: [String] = m.text.contains("Rink") ? ["Rink A"] : []
+        if m.text.contains("COPYFACTS") {
+            facts = stride(from: 1, to: min(all.count, 31), by: 6).map { all[$0..<min($0 + 6, all.count)].joined(separator: " ") }
+        }
+        if m.text.contains("ECHOME") {
+            facts = m.text.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }
+        }
         return ModelItem(summary: summary, kind: m.text.contains("?") ? "question" : "info",
                          needs_action: m.text.contains("?"),
                          deadline: m.text.contains("Saturday") ? "2026-11-21" : "",
-                         facts: m.text.contains("Rink") ? ["Rink A"] : [])
+                         facts: facts)
     }
 }
 #endif

@@ -67,7 +67,7 @@ func runReader(_ o: Options) async -> Int32 {
     }
     if o.sandbox {
         do {
-            try applySandbox(home: o.home, state: o.stateDir)
+            try applySandbox(home: o.home, state: o.stateDir, config: o.configPath)
         } catch {
             health.error = "\(error)"
             try? writeHealth(health, o.stateDir)
@@ -88,10 +88,10 @@ func runReader(_ o: Options) async -> Int32 {
         if o.sandbox && !health.sandboxed { throw Failure("the sandbox didn't take effect; refusing to read anything") }
         if o.ownerCheck {
             try checkRootOwned(o.configPath)
-            try checkRootOwned((o.configPath as NSString).deletingLastPathComponent)
+            try checkRootOwnedChain((o.configPath as NSString).deletingLastPathComponent)
             guard let exe = ownExecutablePath() else { throw Failure("can't find own executable path") }
             try checkRootOwned(exe)
-            try checkRootOwned((exe as NSString).deletingLastPathComponent)
+            try checkRootOwnedChain((exe as NSString).deletingLastPathComponent)
         }
         guard let cdata = FileManager.default.contents(atPath: o.configPath) else {
             throw Failure("config missing or unreadable: \(o.configPath)")
@@ -125,7 +125,7 @@ func runReader(_ o: Options) async -> Int32 {
         } else {
             try? FileManager.default.removeItem(atPath: o.stateDir + "/setup")
         }
-        cleanOutbox(cfg, stateDir: o.stateDir, now: now)
+        try cleanOutbox(cfg, stateDir: o.stateDir, now: now)
 
         var state = loadState(o.stateDir, &health, now: now)
         for k in state.threads.keys where cfg.threads[k] == nil { state.threads[k] = nil }
@@ -251,20 +251,32 @@ final class ThreadRun {
         }
     }
 
+    private var backfillStart: Date { now.addingTimeInterval(-Double(cfg.backfill) * 86400) }
+
+    /// First run: start just before the oldest message sent inside the backfill window. Picked by date,
+    /// not ROWID, because ROWID order isn't send order: iCloud can store an old message after newer ones.
     private func initialCursor() throws -> Int64 {
-        let rows = try db.rows("SELECT m.ROWID, m.date FROM message m WHERE \(chatFilter) ORDER BY m.ROWID DESC LIMIT 2000")
-        let since = now.addingTimeInterval(-Double(cfg.backfill) * 86400)
-        var cursor: Int64 = rows.first?.int(0) ?? 0
+        let newest = try db.rows("SELECT MAX(m.ROWID) FROM message m WHERE \(chatFilter)").first?.int(0) ?? 0
+        let rows = try db.rows("SELECT m.ROWID, m.date FROM message m WHERE \(chatFilter) ORDER BY m.date DESC LIMIT 2000")
+        var oldest: Int64? = nil
         for r in rows {
-            if appleDate(r.int(1)) >= since { cursor = r.int(0) - 1 } else { break }
+            guard appleDate(r.int(1)) >= backfillStart else { break }
+            oldest = min(oldest ?? r.int(0), r.int(0))
         }
-        return max(cursor, 0)
+        guard let oldest else { return newest }
+        return max(oldest - 1, 0)
     }
 
     private func textOf(_ m: Msg) -> String? {
         if let t = m.text, !cleanText(t).text.isEmpty { return t }
         if let b = m.body, let t = textFromAttributedBody(b), !cleanText(t).text.isEmpty { return t }
         return nil
+    }
+
+    private func attachmentCount(_ m: Msg) throws -> Int {
+        guard m.hasAttach else { return 0 }
+        guard hasAttachTables else { return 1 }
+        return Int(try db.rows("SELECT COUNT(*) FROM message_attachment_join WHERE message_id = ?", [.int(m.rowid)]).first?.int(0) ?? 0)
     }
 
     private func attachments(_ m: Msg) throws -> String {
@@ -312,10 +324,19 @@ final class ThreadRun {
         cleanText(s, flatten: true).text.replacingOccurrences(of: "[", with: "(").replacingOccurrences(of: "]", with: ")")
     }
 
+    /// Record ids come from chat.db values, so a batch written twice (a crash before state is saved)
+    /// repeats the same ids, while each later edit or unsend of a message gets a new one.
+    private func eventID(_ m: Msg, corrects: Int64?, kind: String) -> String {
+        guard corrects != nil else { return "\(alias):\(m.rowid)" }
+        if kind == "retraction" { return "\(alias):\(m.rowid):unsend:\(m.retracted > 0 ? m.retracted : m.edited)" }
+        return "\(alias):\(m.rowid):edit:\(m.edited)"
+    }
+
     private func record(_ m: Msg, kind: String, summary: String, status: String = "ok", reason: String? = nil,
                         needs: Bool = false, deadline: String? = nil, facts: [String] = [], attach: String = "none",
                         corrects: Int64? = nil, truncated: Bool = false) -> Record {
-        Record(thread: alias, rowid: m.rowid, sender: sender(m.fromMe, m.handle), sent_at: iso(appleDate(m.date)),
+        Record(id: eventID(m, corrects: corrects, kind: kind), thread: alias, rowid: m.rowid,
+               sender: sender(m.fromMe, m.handle), sent_at: iso(appleDate(m.date)),
                kind: kind, needs_action: needs, deadline: deadline, summary: summary, facts: facts, attachments: attach,
                status: status, reason: reason, corrects: corrects, truncated: truncated ? true : nil)
     }
@@ -336,21 +357,28 @@ final class ThreadRun {
                       status: "not_summarized", reason: reason, attach: attach, corrects: corrects)
     }
 
-    /// The guid came from a chat list in the user's folder. Check it still names the chat the owner saw:
-    /// same display name, and at least half the members he saw. Otherwise refuse the thread.
-    private func checkExpected(names: [String]) throws {
-        guard cfg.expect_name != nil || cfg.expect_members != nil else {
-            throw Failure("thread has no expect_name/expect_members; add it with imsg-reader-config add-thread so the reader can check it's the chat you picked")
+    /// Each guid came from a chat list in the user's folder. Check every chat on its own against what the
+    /// owner saw for that chat: the same name, and at least half the same members. One chat can't vouch
+    /// for another. Any mismatch refuses the whole thread before a message is read.
+    private func checkExpected(_ chats: [(guid: String, id: Int64, name: String)]) throws {
+        guard let expected = cfg.expectations(), expected.values.allSatisfy({ !$0.name.isEmpty || !$0.members.isEmpty }) else {
+            if cfg.guids.count > 1 && cfg.expect_chats == nil && (cfg.expect_name != nil || cfg.expect_members != nil) {
+                throw Failure("this thread's \(cfg.guids.count) chats were recorded together, so they can't be checked one by one. Nothing was read. Run imsg-reader-config remove-thread, then add-thread again")
+            }
+            throw Failure("this thread has no recorded chat name and members for each chat; add it with imsg-reader-config add-thread so the reader can check it's the chat you picked")
         }
-        if let want = cfg.expect_name, !want.isEmpty, !names.contains(want) {
-            throw Failure("this thread's chat isn't named \"\(want)\" in chat.db. It may have been renamed, or the chat list was tampered with. Nothing was read. Re-add it with imsg-reader-config")
-        }
-        if let want = cfg.expect_members, !want.isEmpty, hasHandleJoin {
-            let actual = Set(try db.rows("SELECT h.id FROM chat_handle_join j JOIN handle h ON h.ROWID = j.handle_id WHERE j.chat_id IN (\(chatIDs.map(String.init).joined(separator: ",")))")
+        for (n, chat) in chats.enumerated() {
+            let want = expected[chat.guid]!
+            let which = chats.count > 1 ? "chat \(n + 1) of \(chats.count) in this thread" : "this thread's chat"
+            if chat.name != want.name {
+                throw Failure("\(which) isn't named \"\(want.name)\" in chat.db. It may have been renamed, or the chat list was tampered with. Nothing was read. Re-add it with imsg-reader-config")
+            }
+            guard !want.members.isEmpty, hasHandleJoin else { continue }
+            let actual = Set(try db.rows("SELECT h.id FROM chat_handle_join j JOIN handle h ON h.ROWID = j.handle_id WHERE j.chat_id = ?", [.int(chat.id)])
                 .compactMap { $0.text(0) }.map { cleanText($0, maxChars: 200, flatten: true).text.lowercased() })
-            let kept = want.filter { actual.contains($0.lowercased()) }.count
-            if kept * 2 < want.count {
-                throw Failure("fewer than half the members you saw when you picked this thread are in its chat. Nothing was read. Re-add it with imsg-reader-config")
+            let kept = want.members.filter { actual.contains($0.lowercased()) }.count
+            if kept * 2 < want.members.count {
+                throw Failure("fewer than half the members you saw for \(which) when you picked it are in it. Nothing was read. Re-add it with imsg-reader-config")
             }
         }
     }
@@ -358,15 +386,16 @@ final class ThreadRun {
     // MARK: the run
 
     func process(state: inout ReaderState, health th: inout ThreadHealth) async throws {
-        var names: [String] = []
+        var chats: [(guid: String, id: Int64, name: String)] = []
         for g in cfg.guids {
             for r in try db.rows("SELECT ROWID, display_name FROM chat WHERE guid = ?", [.text(g)]) {
                 chatIDs.append(r.int(0))
-                names.append(cleanText(r.text(1) ?? "", maxChars: 60, flatten: true).text)
+                chats.append((g, r.int(0), cleanText(r.text(1) ?? "", maxChars: 60, flatten: true).text))
             }
         }
         guard !chatIDs.isEmpty else { throw Failure("no chat in chat.db has this thread's guid") }
-        try checkExpected(names: names)
+        try checkExpected(chats)
+        let names = chats.map(\.name)
         th.chats = chatIDs.count
         if hasHandleJoin {
             th.members = Int(try db.rows("SELECT COUNT(DISTINCT handle_id) FROM chat_handle_join WHERE chat_id IN (\(chatIDs.map(String.init).joined(separator: ",")))").first?.int(0) ?? 0)
@@ -375,7 +404,9 @@ final class ThreadRun {
         let joinedNames = names.joined(separator: " | ")
         log.notice("resolve thread=\(self.alias, privacy: .public) chats=\(self.chatIDs.count, privacy: .public) members=\(members, privacy: .public) name=\(joinedNames, privacy: .public)")
 
-        if let existing = state.threads[alias] { ts = existing } else { ts.cursor = try initialCursor() }
+        // A first run delivers only messages sent inside the backfill window, whatever order they were stored in.
+        var skipBefore: Date? = nil
+        if let existing = state.threads[alias] { ts = existing } else { ts.cursor = try initialCursor(); skipBefore = backfillStart }
 
         // New messages, oldest first, released once they're past the hold.
         let rows = try fetch("m.ROWID > ? ORDER BY m.ROWID LIMIT 200", [.int(ts.cursor)])
@@ -389,7 +420,10 @@ final class ThreadRun {
 
         var records: [Record] = []
         var pending: [Pending] = []
+        // Released messages their sender could still edit or unsend: text, attachments, unreadable ones.
+        var watch: [Msg] = []
         for m in release {
+            if let s = skipBefore, appleDate(m.date) < s { th.skipped_backfill += 1; continue }
             if m.assocType != 0 { th.reactions += 1; continue }
             if m.itemType != 0 {
                 let who = sender(m.fromMe, m.handle)
@@ -413,6 +447,7 @@ final class ThreadRun {
                 records.append(record(m, kind: "retraction", summary: "\(sender(m.fromMe, m.handle)) unsent a message."))
                 continue
             }
+            watch.append(m)
             guard let raw else {
                 if attach != "none" {
                     records.append(record(m, kind: "info", summary: "\(sender(m.fromMe, m.handle)) sent \(attach).", attach: attach))
@@ -431,7 +466,11 @@ final class ThreadRun {
             for m in try fetch("m.ROWID IN (\(recentIDs.map(String.init).joined(separator: ",")))", []) {
                 guard var e = ts.recent[String(m.rowid)] else { continue }
                 let raw = textOf(m)
-                if (m.retracted > 0 && m.retracted != e.retracted) || (m.edited != e.edited && raw == nil && !m.hasAttach) {
+                // An unsent photo can keep its attachment flag, so a message that had attachments and now
+                // has neither text nor attachments counts as unsent too.
+                var emptied = false
+                if raw == nil && e.had_attach == true { emptied = try attachmentCount(m) == 0 }
+                if (m.retracted > 0 && m.retracted != e.retracted) || (m.edited != e.edited && raw == nil && !m.hasAttach) || emptied {
                     records.append(record(m, kind: "retraction", summary: "\(sender(m.fromMe, m.handle)) unsent a message they'd sent earlier.", corrects: m.rowid))
                     ts.recent[String(m.rowid)] = nil
                     th.corrections += 1
@@ -481,8 +520,9 @@ final class ThreadRun {
             log.notice("release thread=\(self.alias, privacy: .public) agents=\(self.agents.joined(separator: ","), privacy: .public) rows=\(first, privacy: .public)-\(last, privacy: .public) records=\(records.count, privacy: .public) sha256=\(sha256Hex(data), privacy: .public)")
         }
 
-        for p in pending where p.corrects == nil {
-            ts.recent[String(p.msg.rowid)] = RecentEntry(edited: p.msg.edited, retracted: p.msg.retracted, released_at: now.timeIntervalSince1970)
+        for m in watch {
+            ts.recent[String(m.rowid)] = RecentEntry(edited: m.edited, retracted: m.retracted, released_at: now.timeIntervalSince1970,
+                                                     had_attach: m.hasAttach ? true : nil)
         }
         if ts.recent.count > 500 {
             for k in ts.recent.sorted(by: { $0.value.released_at < $1.value.released_at }).prefix(ts.recent.count - 500).map(\.key) { ts.recent[k] = nil }
@@ -548,33 +588,74 @@ final class ThreadRun {
             if !context.isEmpty { return try await runOne(p, context: [], strict: strict) }
             return .failed(reason)
         }
-        let v = validate(item, p)
-        if case .failed("copied_text") = v, !strict { return try await runOne(p, context: context, strict: true) }
+        let v = validate(item, p, strict: strict)
+        if case .failed(let why) = v, why == "copied_text" || why == "copied_facts", !strict {
+            return try await runOne(p, context: context, strict: true)
+        }
         return v
     }
 
-    private func validate(_ it: ModelItem, _ p: Pending) -> Outcome {
+    private func validate(_ it: ModelItem, _ p: Pending, strict: Bool) -> Outcome {
         let s = capWords(cleanText(it.summary, flatten: true).text, 280)
         if s.isEmpty { return .failed("empty_summary") }
         // The copy check is for long messages: a short text can only be summarized in roughly its own
         // words, but a long one must not leave the Mac verbatim. Over 40 words, no 10-word run may survive.
         let sourceTokens = tokens(p.text)
-        if sourceTokens.count > 40 && sharesRun(s, p.text, 10) { return .failed("copied_text") }
+        let long = sourceTokens.count > 40
+        if long && sharesRun(s, p.text, 10) { return .failed("copied_text") }
         let kind = modelKinds.contains(it.kind ?? "") ? it.kind! : "info"
         // Facts must come from this message, not from the earlier messages shown as context.
         let known = Set(sourceTokens)
-        let facts = (it.facts ?? []).map { capWords(cleanText($0, flatten: true).text, 40) }.filter { f in
+        var facts = Array((it.facts ?? []).map { capWords(cleanText($0, flatten: true).text, 40) }.filter { f in
             let t = tokens(f)
             return !t.isEmpty && t.filter { known.contains($0) }.count * 2 >= t.count
-        }.prefix(5)
+        }.prefix(5))
+        // Facts carry message words too, so the copy rule covers the summary and facts together.
+        // After the strict retry, a summary that passes on its own keeps going without its facts.
+        if long && !facts.isEmpty && sharesRun(([s] + facts).joined(separator: " "), p.text, 10) {
+            if !strict { return .failed("copied_facts") }
+            facts = []
+        }
+        // Phone numbers and email addresses typed into a message stay on the Mac like the senders' own.
+        facts = facts.map(redactContacts).filter { !tokens($0.replacingOccurrences(of: redactedPhone, with: "")
+            .replacingOccurrences(of: redactedEmail, with: "")).isEmpty }
         // A deadline has to be a real date near the message: a day before it to six months after.
         var deadline: String? = nil
         if let d = it.deadline, let day = isoDay(d) {
             let sent = appleDate(p.msg.date)
             if day >= sent.addingTimeInterval(-2 * 86400) && day <= sent.addingTimeInterval(183 * 86400) { deadline = d }
         }
-        return .ok(Validated(summary: s, kind: kind, needsAction: it.needs_action ?? false, deadline: deadline, facts: Array(facts)))
+        return .ok(Validated(summary: redactContacts(s), kind: kind, needsAction: it.needs_action ?? false, deadline: deadline, facts: facts))
     }
+}
+
+let redactedPhone = "(phone number)"
+let redactedEmail = "(email address)"
+private let emailPattern = try! NSRegularExpression(pattern: #"[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}"#)
+private let longNumberPattern = try! NSRegularExpression(pattern: #"(?<![\w+])\+?\(?\d[\d ().-]{6,}\d(?!\w)"#)
+private let localNumberPattern = try! NSRegularExpression(pattern: #"(?<![\w.-])\d{3}[-.]\d{4}(?![\w-])"#)
+private let isoDatePattern = try! NSRegularExpression(pattern: #"\d{4}-\d{2}-\d{2}"#)
+
+/// Replaces email addresses and phone numbers (10 to 15 digits with any separators, or a 7-digit
+/// 555-0142 style number). Dates such as 2026-11-21 and times such as 7:45 are left alone.
+func redactContacts(_ s: String) -> String {
+    var out = s
+    func replace(_ re: NSRegularExpression, _ with: String, _ keep: (String) -> Bool = { _ in false }) {
+        let ns = out as NSString
+        for m in re.matches(in: out, range: NSRange(location: 0, length: ns.length)).reversed() {
+            let hit = ns.substring(with: m.range)
+            if keep(hit) { continue }
+            out = (out as NSString).replacingCharacters(in: m.range, with: with)
+        }
+    }
+    replace(emailPattern, redactedEmail)
+    replace(longNumberPattern, redactedPhone) { hit in
+        let digits = hit.filter(\.isNumber).count
+        let range = NSRange(location: 0, length: (hit as NSString).length)
+        return digits < 10 || digits > 15 || isoDatePattern.firstMatch(in: hit, range: range) != nil
+    }
+    replace(localNumberPattern, redactedPhone)
+    return out
 }
 
 func tokens(_ s: String) -> [String] {
