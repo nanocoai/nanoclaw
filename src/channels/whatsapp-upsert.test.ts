@@ -4,7 +4,7 @@ import type { ChannelRegistration, ChannelSetup } from './adapter.js';
 const fixture = vi.hoisted(() => ({
   registrations: new Map<string, ChannelRegistration>(),
   handlers: new Map<string, (event: Record<string, unknown>) => unknown>(),
-  send: vi.fn(async (): Promise<{ key: { id: string } }> => ({ key: { id: 'sent' } })),
+  send: vi.fn(async () => ({ key: { id: 'sent' } })),
   env: { WHATSAPP_ENABLED: 'true', ASSISTANT_HAS_OWN_NUMBER: 'true' } as Record<string, string>,
 }));
 vi.mock('./channel-registry.js', () => ({
@@ -143,12 +143,14 @@ it('marks a push-to-talk voice note as a voice note, and leaves other audio alon
 describe('quoted replies', () => {
   /**
    * Run one upsert batch through a connected adapter; return each inbound
-   * content. `before` runs on the connected adapter first (e.g. to send).
+   * content. `chat` is the remote JID: a group by default, a 1:1 chat when it
+   * is a user JID (the key then carries no participant, as WhatsApp sends it).
    */
   async function deliverUpsert(
     messages: Array<Record<string, unknown>>,
-    before?: (adapter: Awaited<ReturnType<ChannelRegistration['factory']>> & object) => Promise<unknown>,
+    { chat = 'c@g.us' }: { chat?: string } = {},
   ): Promise<Array<Record<string, unknown>>> {
+    fixture.handlers.clear(); // a previous call in the same test left its handlers
     vi.stubGlobal(
       'fetch',
       vi.fn(async () => new Response('2.3000.123456')),
@@ -161,10 +163,13 @@ describe('quoted replies', () => {
     fixture.handlers.get('connection.update')!({ connection: 'open' });
     await setup;
     try {
-      await before?.(adapter);
       await fixture.handlers.get('messages.upsert')!({
         messages: messages.map((message, i) => ({
-          key: { remoteJid: 'c@g.us', participant: 'owner@s.whatsapp.net', id: `${i}` },
+          key: {
+            remoteJid: chat,
+            ...(chat.endsWith('@g.us') && { participant: 'owner@s.whatsapp.net' }),
+            id: `${i}`,
+          },
           messageTimestamp: 1,
           message,
         })),
@@ -242,93 +247,54 @@ describe('quoted replies', () => {
 
   describe("quoting the bot's own message", () => {
     const quoting = (contextInfo: Record<string, unknown>) => ({ extendedTextMessage: { text: 'why?', contextInfo } });
-    const sendAsBot = (id: string, text: string) => async (adapter: { deliver: (...args: never[]) => unknown }) => {
-      fixture.send.mockResolvedValueOnce({ key: { id } });
-      await (adapter.deliver as (...args: unknown[]) => Promise<unknown>)('c@g.us', null, {
-        kind: 'chat',
-        content: { text },
-      });
-    };
 
-    it('recognises a message the adapter just sent, with or without a participant', async () => {
-      const contents = await deliverUpsert(
-        [
-          quoting({
-            stanzaId: 'BOT1',
-            participant: '15550000000@s.whatsapp.net',
-            quotedMessage: { conversation: 'hi' },
-          }),
-          quoting({ stanzaId: 'BOT1', quotedMessage: { conversation: 'hi' } }),
-        ],
-        sendAsBot('BOT1', 'hi'),
-      );
-      for (const content of contents) {
-        expect(content.replyTo).toStrictEqual({ id: 'BOT1', sender: 'Andy', text: 'hi' });
-      }
+    // Real traffic (dedicated number): a quote of a bot message always names
+    // the bot's own LID as participant, in groups and in 1:1 chats.
+    it('recognises the bot LID as the quoted participant, in a group and in a 1:1 chat', async () => {
+      const lidQuotes = [
+        quoting({ stanzaId: 'L1', participant: '9999@lid', quotedMessage: { conversation: 'a' } }),
+        quoting({ stanzaId: 'L2', participant: '9999:7@lid', quotedMessage: { conversation: 'b' } }),
+      ];
+      const expected = [
+        { id: 'L1', sender: 'Andy', text: 'a' },
+        { id: 'L2', sender: 'Andy', text: 'b' },
+      ];
+      const inGroup = await deliverUpsert(lidQuotes);
+      const inDm = await deliverUpsert(lidQuotes, { chat: '15557777777@s.whatsapp.net' });
+      expect(inGroup.map((c) => c.replyTo)).toStrictEqual(expected);
+      expect(inDm.map((c) => c.replyTo)).toStrictEqual(expected);
     });
 
-    // No participant on these quotes, so only the recorded id can identify the
-    // bot: each test fails if that send path stops calling rememberOwnMessage.
-    it('recognises a media message the adapter sent', async () => {
-      const [content] = await deliverUpsert(
-        [quoting({ stanzaId: 'MEDIA1', quotedMessage: { imageMessage: { caption: 'chart' } } })],
-        async (adapter) => {
-          fixture.send.mockResolvedValueOnce({ key: { id: 'MEDIA1' } });
-          await (adapter.deliver as (...args: unknown[]) => Promise<unknown>)('c@g.us', null, {
-            kind: 'chat',
-            content: { text: 'chart' },
-            files: [{ filename: 'chart.png', data: Buffer.from('png') }],
-          });
-        },
-      );
-      expect(fixture.send).toHaveBeenCalledWith('c@g.us', expect.objectContaining({ caption: 'chart' }));
-      expect(content.replyTo).toStrictEqual({ id: 'MEDIA1', sender: 'Andy', text: 'chart' });
-    });
-
-    it('recognises a queued message the adapter sent on reconnect', async () => {
-      const [content] = await deliverUpsert(
-        [quoting({ stanzaId: 'QUEUED1', quotedMessage: { conversation: 'later' } })],
-        async (adapter) => {
-          // The first send fails, so the text is queued; the next open flushes it.
-          const before = fixture.send.mock.calls.length;
-          fixture.send.mockRejectedValueOnce(new Error('offline'));
-          fixture.send.mockResolvedValueOnce({ key: { id: 'QUEUED1' } });
-          await (adapter.deliver as (...args: unknown[]) => Promise<unknown>)('c@g.us', null, {
-            kind: 'chat',
-            content: { text: 'later' },
-          });
-          fixture.handlers.get('connection.update')!({ connection: 'open' });
-          await vi.waitFor(() => expect(fixture.send).toHaveBeenCalledTimes(before + 2));
-        },
-      );
-      expect(content.replyTo).toStrictEqual({ id: 'QUEUED1', sender: 'Andy', text: 'later' });
-    });
-
-    it('recognises the bot by its phone JID or LID as the quoted participant', async () => {
+    it('recognises the bot phone JID as the quoted participant', async () => {
       const contents = await deliverUpsert([
-        quoting({ stanzaId: 'OLD1', participant: '15550000000@s.whatsapp.net', quotedMessage: { conversation: 'a' } }),
+        quoting({ stanzaId: 'P1', participant: '15550000000@s.whatsapp.net', quotedMessage: { conversation: 'a' } }),
         quoting({
-          stanzaId: 'OLD2',
+          stanzaId: 'P2',
           participant: '15550000000:7@s.whatsapp.net',
           quotedMessage: { conversation: 'b' },
         }),
-        quoting({ stanzaId: 'OLD3', participant: '9999@lid', quotedMessage: { conversation: 'c' } }),
       ]);
       expect(contents.map((c) => c.replyTo)).toStrictEqual([
-        { id: 'OLD1', sender: 'Andy', text: 'a' },
-        { id: 'OLD2', sender: 'Andy', text: 'b' },
-        { id: 'OLD3', sender: 'Andy', text: 'c' },
+        { id: 'P1', sender: 'Andy', text: 'a' },
+        { id: 'P2', sender: 'Andy', text: 'b' },
       ]);
     });
 
     it('leaves a quote of another user, or of an unknown 1:1 author, unchanged', async () => {
       const contents = await deliverUpsert([
         quoting({ stanzaId: 'Q1', participant: 'friend@s.whatsapp.net', quotedMessage: { conversation: 'Andy: x' } }),
-        quoting({ stanzaId: 'Q2', quotedMessage: { conversation: 'y' } }),
+        quoting({ stanzaId: 'Q2', participant: '4242@lid', quotedMessage: { conversation: 'z' } }),
+        quoting({ stanzaId: 'Q3', quotedMessage: { conversation: 'y' } }),
       ]);
-      expect(contents.map((c) => c.replyTo)).toStrictEqual([
+      const inDm = await deliverUpsert(
+        [quoting({ stanzaId: 'Q4', participant: '15557777777@s.whatsapp.net', quotedMessage: { conversation: 'w' } })],
+        { chat: '15557777777@s.whatsapp.net' },
+      );
+      expect([...contents, ...inDm].map((c) => c.replyTo)).toStrictEqual([
         { id: 'Q1', sender: 'friend@s.whatsapp.net', text: 'Andy: x' },
-        { id: 'Q2', text: 'y' },
+        { id: 'Q2', sender: '15551234567@s.whatsapp.net', text: 'z' },
+        { id: 'Q3', text: 'y' },
+        { id: 'Q4', sender: '15557777777@s.whatsapp.net', text: 'w' },
       ]);
     });
 
@@ -369,15 +335,6 @@ describe('quoted replies', () => {
           }),
         ]);
         expect(content.replyTo).toStrictEqual({ id: 'F1', sender: 'friend@s.whatsapp.net', text: 'Andy: hi' });
-      });
-
-      it('recognises a message the adapter just sent and strips its prefix', async () => {
-        const [content] = await deliverUpsert(
-          [quoting({ stanzaId: 'BOT2', participant: own, quotedMessage: { conversation: 'Andy: sent' } })],
-          sendAsBot('BOT2', 'sent'),
-        );
-        expect(fixture.send).toHaveBeenCalledWith('c@g.us', expect.objectContaining({ text: 'Andy: sent' }));
-        expect(content.replyTo).toStrictEqual({ id: 'BOT2', sender: 'Andy', text: 'sent' });
       });
     });
   });

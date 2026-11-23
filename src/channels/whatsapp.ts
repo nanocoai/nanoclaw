@@ -105,7 +105,6 @@ const AUTH_DIR = path.join(process.cwd(), 'store', 'auth');
 const GROUP_SYNC_INTERVAL_MS = 24 * 60 * 60 * 1000; // 24h
 const GROUP_METADATA_CACHE_TTL_MS = 60_000; // 1 min for outbound sends
 const SENT_MESSAGE_CACHE_MAX = 256;
-const OWN_MESSAGE_IDS_MAX = 2000; // ids of messages we sent, to recognise quotes of them
 const RECONNECT_DELAY_MS = 5000;
 const PENDING_QUESTIONS_MAX = 64;
 
@@ -356,18 +355,16 @@ function isBotJid(jid: string | undefined, botPhoneJid: string | undefined, botL
  * sent. Returns the text to show for it — with the shared-mode
  * "<name>: " prefix stripped — or undefined when it is not the bot's.
  *
- * In order: (a) its id is one this adapter sent (only signal in shared mode
- * and when 1:1 quotes carry no participant; lost on restart); (b) dedicated
- * mode: the quoted author is the bot's phone JID or LID; (c) shared mode: the
- * text carries the outbound "<name>:" prefix and the author is the own number
- * (or unnamed). In shared mode the own number alone proves nothing — the
- * human writes from it too.
+ * Dedicated mode: the quoted author (`contextInfo.participant`) is the bot's
+ * phone JID or LID — WhatsApp sets it to the bot's own LID on quotes of a bot
+ * message, in groups and 1:1 alike. Shared mode: the text carries the
+ * outbound "<name>:" prefix and the author is the own number (or unnamed);
+ * the own number alone proves nothing there — the human writes from it too.
  */
 export function quotedBotText(
   quote: { id: string; participant?: string; text: string },
   resolvedParticipant: string | undefined,
   bot: {
-    ownMessageIds: ReadonlySet<string>;
     shared: boolean;
     phoneJid: string | undefined;
     lidUser: string | undefined;
@@ -377,7 +374,6 @@ export function quotedBotText(
   const prefix = `${bot.name}:`;
   const unprefixed =
     bot.shared && quote.text.startsWith(prefix) ? quote.text.slice(prefix.length).trimStart() : undefined;
-  if (bot.ownMessageIds.has(quote.id)) return unprefixed ?? quote.text;
   const byBotJid = [quote.participant, resolvedParticipant].some((jid) => isBotJid(jid, bot.phoneJid, bot.lidUser));
   if (!bot.shared) return byBotJid ? quote.text : undefined;
   return byBotJid || !quote.participant ? unprefixed : undefined;
@@ -565,15 +561,6 @@ registerChannelAdapter('whatsapp', {
     // Sent message cache for retry/re-encrypt requests
     const sentMessageCache = new Map<string, any>();
 
-    // Ids of every message we sent, oldest first, so a quote of one can be
-    // recognised as the bot's (see quotedBotText). In memory only.
-    const ownMessageIds = new Set<string>();
-    function rememberOwnMessage(id: string | null | undefined): void {
-      if (!id) return;
-      ownMessageIds.add(id);
-      if (ownMessageIds.size > OWN_MESSAGE_IDS_MAX) ownMessageIds.delete(ownMessageIds.values().next().value!);
-    }
-
     // Group metadata cache with TTL
     const groupMetadataCache = new Map<string, { metadata: GroupMetadata; expiresAt: number }>();
 
@@ -691,7 +678,6 @@ registerChannelAdapter('whatsapp', {
           const payload: { text: string; mentions?: string[] } = { text: item.text };
           if (item.mentions && item.mentions.length > 0) payload.mentions = item.mentions;
           const sent = await sock.sendMessage(item.jid, payload);
-          rememberOwnMessage(sent?.key?.id);
           if (sent?.key?.id && sent.message) {
             sentMessageCache.set(sent.key.id, sent.message);
           }
@@ -776,7 +762,6 @@ registerChannelAdapter('whatsapp', {
         const payload: { text: string; mentions?: string[] } = { text };
         if (mentions && mentions.length > 0) payload.mentions = mentions;
         const sent = await sock.sendMessage(jid, payload);
-        rememberOwnMessage(sent?.key?.id);
         if (sent?.key?.id && sent.message) {
           sentMessageCache.set(sent.key.id, sent.message);
           if (sentMessageCache.size > SENT_MESSAGE_CACHE_MAX) {
@@ -1074,7 +1059,6 @@ registerChannelAdapter('whatsapp', {
             const botText =
               quote &&
               quotedBotText(quote, quotedSender, {
-                ownMessageIds,
                 shared: WHATSAPP_SHARED,
                 phoneJid: botPhoneJid,
                 lidUser: botLidUser,
@@ -1223,7 +1207,6 @@ registerChannelAdapter('whatsapp', {
               const mediaMsg = buildMediaMessage(file.data, file.filename, ext, caption);
               if (captionMentions) mediaMsg.mentions = captionMentions;
               const sent = await sock.sendMessage(platformId, mediaMsg);
-              rememberOwnMessage(sent?.key?.id);
               if (sent?.key?.id && sent.message) {
                 sentMessageCache.set(sent.key.id, sent.message);
               }
