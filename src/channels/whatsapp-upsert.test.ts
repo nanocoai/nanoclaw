@@ -1,4 +1,4 @@
-import { afterEach, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { ChannelRegistration, ChannelSetup } from './adapter.js';
 
 const fixture = vi.hoisted(() => ({
@@ -21,6 +21,11 @@ vi.mock('@whiskeysockets/baileys', () => ({
     sendMessage: fixture.send,
     sendPresenceUpdate: async () => {},
     groupFetchAllParticipating: async () => ({}),
+    signalRepository: {
+      lidMapping: {
+        getPNForLID: async (jid: string) => (jid === '4242@lid' ? '15551234567:3@s.whatsapp.net' : null),
+      },
+    },
     end: vi.fn(),
   }),
   useMultiFileAuthState: async () => ({ state: { creds: { me: { id: 'bot' } }, keys: {} }, saveCreds: vi.fn() }),
@@ -131,4 +136,98 @@ it('marks a push-to-talk voice note as a voice note, and leaves other audio alon
   } finally {
     await adapter.teardown();
   }
+});
+
+describe('quoted replies', () => {
+  /** Run one upsert batch through a connected adapter; return each inbound content. */
+  async function deliverUpsert(messages: Array<Record<string, unknown>>): Promise<Array<Record<string, unknown>>> {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => new Response('2.3000.123456')),
+    );
+    vi.spyOn(globalThis, 'setInterval').mockImplementation(() => 0 as never);
+    const adapter = (await fixture.registrations.get('whatsapp')!.factory())!;
+    const onInbound = vi.fn<ChannelSetup['onInbound']>();
+    const setup = adapter.setup({ onAction: vi.fn(), onInbound, onMetadata: vi.fn() } as unknown as ChannelSetup);
+    await vi.waitFor(() => expect(fixture.handlers.has('messages.upsert')).toBe(true));
+    fixture.handlers.get('connection.update')!({ connection: 'open' });
+    await setup;
+    try {
+      await fixture.handlers.get('messages.upsert')!({
+        messages: messages.map((message, i) => ({
+          key: { remoteJid: 'c@g.us', participant: 'owner@s.whatsapp.net', id: `${i}` },
+          messageTimestamp: 1,
+          message,
+        })),
+      });
+      return onInbound.mock.calls.map(([, , inbound]) => inbound.content as Record<string, unknown>);
+    } finally {
+      await adapter.teardown();
+    }
+  }
+
+  const contextInfo = (quotedMessage: Record<string, unknown>, participant = 'friend@s.whatsapp.net') => ({
+    stanzaId: 'QUOTED1',
+    participant,
+    quotedMessage,
+  });
+
+  it('passes a quoted text message as replyTo', async () => {
+    const [content] = await deliverUpsert([
+      { extendedTextMessage: { text: 'agreed', contextInfo: contextInfo({ conversation: 'lunch at noon?' }) } },
+    ]);
+    expect(content.text).toBe('agreed');
+    expect(content.replyTo).toStrictEqual({ id: 'QUOTED1', sender: 'friend@s.whatsapp.net', text: 'lunch at noon?' });
+  });
+
+  it('uses the caption of a quoted media message, and a placeholder when it has none', async () => {
+    const contents = await deliverUpsert([
+      { extendedTextMessage: { text: 'nice', contextInfo: contextInfo({ imageMessage: { caption: 'the view' } }) } },
+      { extendedTextMessage: { text: 'nice', contextInfo: contextInfo({ imageMessage: {} }) } },
+      { extendedTextMessage: { text: 'catchy', contextInfo: contextInfo({ audioMessage: { ptt: true } }) } },
+      { extendedTextMessage: { text: 'lol', contextInfo: contextInfo({ stickerMessage: {} }) } },
+    ]);
+    expect(contents.map((c) => (c.replyTo as { text: string }).text)).toStrictEqual([
+      'the view',
+      '[image]',
+      '[audio]',
+      '[sticker]',
+    ]);
+  });
+
+  it('reads the quote from a captioned media reply', async () => {
+    const [content] = await deliverUpsert([
+      { videoMessage: { caption: 'like this', contextInfo: contextInfo({ conversation: 'how?' }) } },
+    ]);
+    expect(content.replyTo).toStrictEqual({ id: 'QUOTED1', sender: 'friend@s.whatsapp.net', text: 'how?' });
+  });
+
+  it('resolves a LID quoted participant to its phone JID', async () => {
+    const [content] = await deliverUpsert([
+      { extendedTextMessage: { text: 'yes', contextInfo: contextInfo({ conversation: 'ok?' }, '4242@lid') } },
+    ]);
+    expect(content.replyTo).toStrictEqual({ id: 'QUOTED1', sender: '15551234567@s.whatsapp.net', text: 'ok?' });
+  });
+
+  it('omits the sender, rather than guessing, when the quote names no participant', async () => {
+    const [content] = await deliverUpsert([
+      {
+        extendedTextMessage: {
+          text: 'yes',
+          contextInfo: { stanzaId: 'QUOTED1', quotedMessage: { conversation: 'ok?' } },
+        },
+      },
+    ]);
+    expect(content.replyTo).toStrictEqual({ id: 'QUOTED1', text: 'ok?' });
+  });
+
+  it('sets no replyTo on a message that quotes nothing', async () => {
+    const contents = await deliverUpsert([
+      { conversation: 'plain' },
+      // A mention carries contextInfo too, but no stanzaId.
+      { extendedTextMessage: { text: '@someone hi', contextInfo: { mentionedJid: ['x@s.whatsapp.net'] } } },
+    ]);
+    expect(contents).toHaveLength(2);
+    for (const content of contents) expect(content).not.toHaveProperty('replyTo');
+  });
 });

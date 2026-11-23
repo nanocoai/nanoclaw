@@ -293,6 +293,56 @@ export function hasMentionPills(normalized: MentionContextSource): boolean {
   return collectMentionedJids(normalized).length > 0;
 }
 
+/** Placeholder text for a quoted message that has no text of its own. */
+const QUOTED_MEDIA_PLACEHOLDERS: Array<[keyof proto.IMessage, string]> = [
+  ['imageMessage', '[image]'],
+  ['videoMessage', '[video]'],
+  ['audioMessage', '[audio]'],
+  ['documentMessage', '[document]'],
+  ['stickerMessage', '[sticker]'],
+];
+
+/**
+ * Pull the quoted (replied-to) message out of an inbound message's
+ * `contextInfo`. WhatsApp carries the quote on every message type that can
+ * reply: `stanzaId` is the quoted message's id, `participant` its author
+ * (a phone JID or a LID — the caller resolves LIDs), `quotedMessage` a copy
+ * of its content. Returns undefined when the message quotes nothing.
+ *
+ * `participant` may be missing (seen on some 1:1 quotes); the caller then
+ * leaves `replyTo.sender` unset rather than guessing who wrote it.
+ */
+export function extractQuotedReply(
+  normalized: proto.IMessage,
+): { id: string; participant?: string; text: string } | undefined {
+  const contextInfo =
+    normalized.extendedTextMessage?.contextInfo ||
+    normalized.imageMessage?.contextInfo ||
+    normalized.videoMessage?.contextInfo ||
+    normalized.audioMessage?.contextInfo ||
+    normalized.documentMessage?.contextInfo ||
+    normalized.stickerMessage?.contextInfo;
+  if (!contextInfo?.stanzaId) return undefined;
+
+  const quoted = contextInfo.quotedMessage ? normalizeMessageContent(contextInfo.quotedMessage) : undefined;
+  let text =
+    quoted?.conversation ||
+    quoted?.extendedTextMessage?.text ||
+    quoted?.imageMessage?.caption ||
+    quoted?.videoMessage?.caption ||
+    quoted?.documentMessage?.caption ||
+    '';
+  if (!text && quoted) {
+    text = QUOTED_MEDIA_PLACEHOLDERS.find(([key]) => quoted[key])?.[1] ?? '';
+  }
+
+  return {
+    id: contextInfo.stanzaId,
+    ...(contextInfo.participant && { participant: contextInfo.participant }),
+    text,
+  };
+}
+
 function escapeRegex(str: string): string {
   return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
@@ -963,6 +1013,16 @@ registerChannelAdapter('whatsapp', {
                   !hasMentionPills(normalized) &&
                   isBotTypedMention(content, ASSISTANT_NAME, botPhoneJid)));
 
+            // Quoted reply → content.replyTo, the shape the agent-runner
+            // formatter renders as <quoted_message>. The quoted author may be
+            // a LID; resolve it to a phone JID like the sender above.
+            const quote = extractQuotedReply(normalized);
+            const replyTo = quote && {
+              id: quote.id,
+              ...(quote.participant && { sender: await translateJid(quote.participant) }),
+              text: quote.text,
+            };
+
             const inbound: InboundMessage = {
               id: msg.key.id || `wa-${Date.now()}`,
               kind: 'chat',
@@ -979,6 +1039,7 @@ registerChannelAdapter('whatsapp', {
                 sender,
                 senderName,
                 ...(attachments.length > 0 && { attachments }),
+                ...(replyTo && { replyTo }),
                 fromMe,
                 isBotMessage,
                 isGroup,
