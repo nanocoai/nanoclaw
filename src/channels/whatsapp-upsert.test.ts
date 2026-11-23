@@ -267,6 +267,43 @@ describe('quoted replies', () => {
       }
     });
 
+    // No participant on these quotes, so only the recorded id can identify the
+    // bot: each test fails if that send path stops calling rememberOwnMessage.
+    it('recognises a media message the adapter sent', async () => {
+      const [content] = await deliverUpsert(
+        [quoting({ stanzaId: 'MEDIA1', quotedMessage: { imageMessage: { caption: 'chart' } } })],
+        async (adapter) => {
+          fixture.send.mockResolvedValueOnce({ key: { id: 'MEDIA1' } });
+          await (adapter.deliver as (...args: unknown[]) => Promise<unknown>)('c@g.us', null, {
+            kind: 'chat',
+            content: { text: 'chart' },
+            files: [{ filename: 'chart.png', data: Buffer.from('png') }],
+          });
+        },
+      );
+      expect(fixture.send).toHaveBeenCalledWith('c@g.us', expect.objectContaining({ caption: 'chart' }));
+      expect(content.replyTo).toStrictEqual({ id: 'MEDIA1', sender: 'Andy', text: 'chart' });
+    });
+
+    it('recognises a queued message the adapter sent on reconnect', async () => {
+      const [content] = await deliverUpsert(
+        [quoting({ stanzaId: 'QUEUED1', quotedMessage: { conversation: 'later' } })],
+        async (adapter) => {
+          // The first send fails, so the text is queued; the next open flushes it.
+          const before = fixture.send.mock.calls.length;
+          fixture.send.mockRejectedValueOnce(new Error('offline'));
+          fixture.send.mockResolvedValueOnce({ key: { id: 'QUEUED1' } });
+          await (adapter.deliver as (...args: unknown[]) => Promise<unknown>)('c@g.us', null, {
+            kind: 'chat',
+            content: { text: 'later' },
+          });
+          fixture.handlers.get('connection.update')!({ connection: 'open' });
+          await vi.waitFor(() => expect(fixture.send).toHaveBeenCalledTimes(before + 2));
+        },
+      );
+      expect(content.replyTo).toStrictEqual({ id: 'QUEUED1', sender: 'Andy', text: 'later' });
+    });
+
     it('recognises the bot by its phone JID or LID as the quoted participant', async () => {
       const contents = await deliverUpsert([
         quoting({ stanzaId: 'OLD1', participant: '15550000000@s.whatsapp.net', quotedMessage: { conversation: 'a' } }),
