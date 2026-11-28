@@ -2,7 +2,7 @@
 import Foundation
 
 enum Consts {
-    static let version = "0.2.1"
+    static let version = "0.2.2"
     static let configDir = "/Library/Application Support/imsg-reader"
     static let configPath = configDir + "/config.json"
     static let readerPath = "/usr/local/libexec/imsg-reader"

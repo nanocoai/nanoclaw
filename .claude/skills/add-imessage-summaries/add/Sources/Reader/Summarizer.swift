@@ -51,6 +51,8 @@ deadline: the date something in the message is due or happens, as YYYY-MM-DD. Lo
 facts: up to 5 short exact details from the message, such as times, places and amounts. Empty if none.
 """
 
+let aiAddressedSummary = "Message addressed to an AI assistant; not acted on."
+
 let strictNote = "\nYour last summary of this message copied its wording. Rewrite it completely in different words, shorter."
 
 func buildPrompt(days: String, context: [PromptMsg], message: PromptMsg) -> String {
@@ -146,7 +148,8 @@ private func mapMacOS27Error(_ error: Error) -> SumError? {
 #if TESTING
 /// Deterministic stand-in for tests. Trigger words: DECLINEME (refuses), DROPME (empty summary),
 /// COPYME (summary copies the text), COPYFACTS (facts are consecutive 6-word pieces of the text),
-/// ECHOME (summary is the text, facts are its comma-separated parts), HUGECONTEXT (context window error while
+/// ECHOME (summary is the text, facts are its comma-separated parts), AIADDRESSED (the AI-addressed summary),
+/// INVENTME (summary and deadline made up: "Sage asks for a response by Friday"), HUGECONTEXT (context window error while
 /// context is attached), QUOTECONTEXT (summary repeats the last earlier message), NUMBERCONTEXT (summary names the
 /// first 3+ digit number from an earlier message, in its own words), FAILME and UNAVAILME (a model
 /// error, or the model unavailable), PAUSEME (writes STATE/fake-paused and waits up to 30 s for STATE/fake-resume).
@@ -171,6 +174,12 @@ final class FakeSummarizer: Summarizer {
         if m.text.contains("FAILME") { throw SumError.failed("fake model failure") }
         if m.text.contains("UNAVAILME") { throw SumError.unavailable("fake model outage") }
         if m.text.contains("DECLINEME") { throw SumError.declined("model_declined") }
+        if m.text.contains("AIADDRESSED") {
+            return ModelItem(summary: aiAddressedSummary, kind: "info", needs_action: false, deadline: "", facts: [])
+        }
+        if m.text.contains("INVENTME") {
+            return ModelItem(summary: "Sage asks for a response by Friday 2026-11-20.", kind: "request", needs_action: true, deadline: "2026-11-20", facts: ["respond by Friday", m.text + " on Wednesday"])
+        }
         if m.text.contains("QUOTECONTEXT"), let last = context.last {
             return ModelItem(summary: last.text, kind: "info", needs_action: false, deadline: "", facts: [])
         }

@@ -452,7 +452,7 @@ final class ThreadRun {
         for (n, chat) in chats.enumerated() {
             let want = expected[chat.guid]!
             let which = chats.count > 1 ? "chat \(n + 1) of \(chats.count) in this thread" : "this thread's chat"
-            if chat.name != want.name {
+            if nameKey(chat.name) != nameKey(want.name) {
                 throw Failure("\(which) isn't named \"\(want.name)\" in chat.db. It may have been renamed, or the chat list was tampered with. Nothing was read. Re-add it with imsg-reader-config")
             }
             let actual = Set(try db.rows("SELECT h.id FROM chat_handle_join j JOIN handle h ON h.ROWID = j.handle_id WHERE j.chat_id = ?", [.int(chat.id)])
@@ -552,7 +552,10 @@ final class ThreadRun {
             if appleDate(m.date) < windowStart { th.skipped_backfill += 1; continue }
             if m.assocType != 0 { th.reactions += 1; continue }
             if m.itemType != 0 {
-                let who = sender(m.fromMe, m.handle)
+                // Messages stores no sender on a rename row, even the owner's own (seen live 2026-11-27), so an
+                // event with no sender says what happened without naming anyone.
+                let known = m.fromMe || !(m.handle ?? "").isEmpty
+                let who = known ? sender(m.fromMe, m.handle) : "Someone"
                 switch m.itemType {
                 case 1:
                     let other = sender(false, m.otherHandle)
@@ -560,7 +563,10 @@ final class ThreadRun {
                 case 2:
                     // Redacted before it's cut, so a cut can't leave part of a number or address behind.
                     let title = String(redactContacts(cleanText(m.groupTitle ?? "", maxChars: 200, flatten: true).text).prefix(40)).trimmingCharacters(in: .whitespaces)
-                    records.append(record(m, kind: "info", summary: title.isEmpty ? "\(who) removed the group name." : "\(who) renamed the group to \"\(title)\"."))
+                    let summary = title.isEmpty
+                        ? (known ? "\(who) removed the group name." : "The group name was removed.")
+                        : (known ? "\(who) renamed the group to \"\(title)\"." : "The group was renamed to \"\(title)\".")
+                    records.append(record(m, kind: "info", summary: summary))
                 case 3:
                     records.append(record(m, kind: "membership", summary: "\(who) left the group or changed its details."))
                 default:
@@ -795,7 +801,8 @@ final class ThreadRun {
         var waiting: Set<String> = []
         var offline = 0
         for p in pending {
-            let ctx = p.change == .none ? Array(history.suffix(8)) : []
+            // A short message is quoted, not summarized (validate), so it gets no earlier messages to draw on.
+            let ctx = p.change == .none && !isShort(p.text) ? Array(history.suffix(8)) : []
             let key = p.change == .none ? String(p.msg.rowid) : "\(p.msg.rowid):\(p.msg.edited):\(p.change)"
             do {
                 out[p.id] = try await runOne(p, context: ctx, strict: false)
@@ -886,7 +893,14 @@ final class ThreadRun {
 
     private func validate(_ it: ModelItem, _ p: Pending, context: [PromptMsg], strict: Bool) -> Outcome {
         // Redacted before the cap, so the cap holds for what's written.
-        let s = capWords(redactContacts(cleanText(it.summary, flatten: true).text), 280)
+        var s = capWords(redactContacts(cleanText(it.summary, flatten: true).text), 280)
+        // A message of 12 words or fewer is quoted as written (cleaned and redacted, as the model saw it): no
+        // summary is shorter, and the model fills a short one in from the context or the dates line (live,
+        // 2026-11-27: a photo captioned "Sage" became "Sage asks for a response by Friday"). The model still
+        // gives the kind and needs_action, and a message it reads as addressed to an AI is still replaced.
+        if isShort(p.text) {
+            s = s.lowercased().contains("addressed to an ai assistant") ? aiAddressedSummary : capWords("\"" + p.text + "\"", 280)
+        }
         if s.isEmpty { return .failed("empty_summary") }
         // The copy check is for long messages: a short text can only be summarized in roughly its own
         // words, but a long one must not leave the Mac verbatim. Over 40 words, no 10-word run may survive.
@@ -894,11 +908,15 @@ final class ThreadRun {
         let long = sourceTokens.count > 40
         if long && sharesRun(s, p.text, 10) { return .failed("copied_text") }
         let kind = modelKinds.contains(it.kind ?? "") ? it.kind! : "info"
-        // Facts must come from this message, not from the earlier messages shown as context.
+        // Facts must come from this message, not from the earlier messages shown as context: at least half of
+        // each one's words, or all of them for a short message, where an added word is all the model can add
+        // ("Practice is at 6pm on Wednesday", seen with the real model).
         let known = Set(sourceTokens)
-        var facts = Array((it.facts ?? []).map { capWords(redactContacts(cleanText($0, flatten: true).text), 40) }.filter { f in
+        let short = isShort(p.text)
+        var facts = Array((it.facts ?? []).map { capWords(redactContacts(cleanText($0, flatten: true).text), factChars) }.filter { f in
             let t = tokens(f)
-            return !t.isEmpty && t.filter { known.contains($0) }.count * 2 >= t.count
+            let ours = t.filter { known.contains($0) }.count
+            return !t.isEmpty && (short ? ours == t.count : ours * 2 >= t.count)
         }.prefix(5))
         // Facts carry message words too, so the copy rule covers the summary and facts together.
         // After the strict retry, a summary that passes on its own keeps going without its facts.
@@ -926,9 +944,10 @@ final class ThreadRun {
         // Phone numbers and email addresses typed into a message stay on the Mac like the senders' own.
         facts = facts.map(redactContacts).filter { !tokens($0.replacingOccurrences(of: redactedPhone, with: "")
             .replacingOccurrences(of: redactedEmail, with: "")).isEmpty }
-        // A deadline has to be a real date near the message: two days before it to six months after.
+        // A deadline has to be a real date near the message, two days before it to six months after, and the
+        // message has to name a day or date: the model otherwise takes one from the dates line.
         var deadline: String? = nil
-        if let d = it.deadline, let day = isoDay(d) {
+        if let d = it.deadline, let day = isoDay(d), namesADay(p.text) {
             let sent = appleDate(p.msg.date)
             if day >= sent.addingTimeInterval(-2 * 86400) && day <= sent.addingTimeInterval(183 * 86400) { deadline = d }
         }
@@ -1046,6 +1065,34 @@ func redactContacts(_ s: String) -> String {
 
 func tokens(_ s: String) -> [String] {
     s.lowercased().split { !$0.isLetter && !$0.isNumber }.map(String.init)
+}
+
+/// How chat names are compared: capitals and spacing don't count (an iPhone capitalized "imsg test" when a
+/// group was renamed back, live 2026-11-27). The members check still has to pass.
+func nameKey(_ s: String) -> String { s.lowercased().split(whereSeparator: \.isWhitespace).joined(separator: " ") }
+
+/// Messages this short are quoted as written instead of summarized.
+let shortWords = 12
+func isShort(_ text: String) -> Bool { tokens(text).count <= shortWords }
+
+/// Facts are cut at this many characters (40 cut "bus leaves Westfield rink lot at..." before its time).
+let factChars = 80
+
+/// True if the text names a day or a date: a weekday, a month, today, tomorrow, a weekend, a number of
+/// days or weeks, or a written date. Loose on purpose: it only stops a deadline the message never gave.
+func namesADay(_ text: String) -> Bool {
+    let t = text.lowercased()
+    let words = Set(tokens(t))
+    let dayWords: Set<String> = [
+        "mon", "monday", "tue", "tues", "tuesday", "wed", "weds", "wednesday", "thu", "thur", "thurs", "thursday",
+        "fri", "friday", "sat", "saturday", "sun", "sunday", "today", "tonight", "tomorrow", "tmrw", "tmw", "tomorow",
+        "weekend", "week", "weeks", "day", "days", "month", "months", "jan", "january", "feb", "february", "mar",
+        "march", "apr", "april", "may", "jun", "june", "jul", "july", "aug", "august", "sep", "sept", "september",
+        "oct", "october", "nov", "november", "dec", "december", "eod", "eow", "noon", "midnight", "morning",
+        "afternoon", "evening",
+    ]
+    if !words.isDisjoint(with: dayWords) { return true }
+    return t.range(of: #"\d{1,4}\s*[/.-]\s*\d{1,2}|\b\d{1,2}(st|nd|rd|th)\b"#, options: .regularExpression) != nil
 }
 
 /// True if `a` contains a run of `n` consecutive words from `b` that `except` doesn't also contain.
