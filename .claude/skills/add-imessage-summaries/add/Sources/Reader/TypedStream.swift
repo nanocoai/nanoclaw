@@ -6,8 +6,10 @@ import Foundation
 func textFromAttributedBody(_ b: [UInt8]) -> String? {
     let n = b.count
     guard n > 0, n <= 20_000_000 else { return nil }
-    for marker in [Array("NSString".utf8), Array("NSMutableString".utf8)] {
-        guard let start = indexOf(b, marker) else { continue }
+    // The string's class name comes first in the stream; either name can also turn up later, as an
+    // attribute key, so start from whichever appears first.
+    let found = [Array("NSString".utf8), Array("NSMutableString".utf8)].compactMap { m in indexOf(b, m).map { (m, $0) } }
+    for (marker, start) in found.sorted(by: { $0.1 < $1.1 }) {
         var i = start + marker.count
         let end = min(n, i + 16)
         var plus: Int? = nil

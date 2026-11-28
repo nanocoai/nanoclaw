@@ -1,6 +1,8 @@
-// The reader sandboxes itself before it reads anything. Full Disk Access then only reaches
-// ~/Library/Messages: no other account's folder, /Users/Shared or a disk under /Volumes. The process
-// can't use the network or start other programs, and it can write only to its own state folder.
+// The reader sandboxes itself before it reads anything. In the home folder it can then read only
+// ~/Library/Messages, its state folder and its config, and it can't read any other account's folder,
+// /Users/Shared or a disk under /Volumes. System locations such as /System and /Library stay readable,
+// because the on-device model needs them. The process can't use the network or start other programs,
+// and it can write only to its own state folder (and the system temp folder the model uses).
 // Later rules win, so the allow lines below re-open only the paths the reader needs.
 import Foundation
 
@@ -101,6 +103,21 @@ private func aclAllowsWrite(_ path: String) -> Bool {
         if writes.contains(where: { acl_get_perm_np(ps, $0) == 1 }) { return true }
     }
     return false
+}
+
+/// The accounts a file's access list lets read it. Anyone can read a file's access list, so another
+/// account's run can tell the config isn't for it without being able to read the config.
+func readersAllowedByACL(_ path: String) -> [String] {
+    guard let acl = acl_get_link_np(path, ACL_TYPE_EXTENDED) else { return [] }
+    defer { acl_free(UnsafeMutableRawPointer(acl)) }
+    guard let t = acl_to_text(acl, nil) else { return [] }
+    defer { acl_free(UnsafeMutableRawPointer(t)) }
+    // Lines look like: user:<uuid>:<name>:<uid>:allow:read
+    return String(cString: t).split(separator: "\n").compactMap { line in
+        let f = line.split(separator: ":", omittingEmptySubsequences: false).map(String.init)
+        guard f.count >= 6, f[0] == "user", f[4] == "allow", f[5].split(separator: ",").contains("read") else { return nil }
+        return f[2]
+    }
 }
 
 /// Release builds refuse to run if their own files could be swapped by a non-root user.

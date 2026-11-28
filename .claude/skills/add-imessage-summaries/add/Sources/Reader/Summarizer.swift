@@ -20,8 +20,18 @@ struct ModelItem: Decodable {
 enum SumError: Error {
     case declined(String)    // the model refused or couldn't handle this text
     case tooLarge            // over the context window
-    case unavailable(String) // model not usable right now: fail the run, retry next time
+    case unavailable(String) // the model failed on this message for now: retried, counted toward giving up
+    case offline(String)     // no model at all this run (Apple Intelligence off, still downloading): just wait
     case failed(String)
+}
+
+/// Stands in when the on-device model can't be loaded at all. Records that need no model (retractions,
+/// attachments, membership) still go out; messages wait, without counting toward giving up.
+struct OfflineSummarizer: Summarizer {
+    let why: String
+    func summarize(days: String, context: [PromptMsg], message: PromptMsg, strict: Bool) async throws -> ModelItem {
+        throw SumError.offline(why)
+    }
 }
 
 protocol Summarizer {
@@ -63,7 +73,7 @@ final class AppleSummarizer: Summarizer {
     init() throws {
         switch model.availability {
         case .available: break
-        case .unavailable(let reason): throw SumError.unavailable("on-device model unavailable: \(reason)")
+        case .unavailable(let reason): throw SumError.offline("on-device model unavailable: \(reason)")
         }
         let root = DynamicGenerationSchema(name: "Summary", properties: [
             .init(name: "summary", schema: .init(type: String.self)),
@@ -137,7 +147,10 @@ private func mapMacOS27Error(_ error: Error) -> SumError? {
 /// Deterministic stand-in for tests. Trigger words: DECLINEME (refuses), DROPME (empty summary),
 /// COPYME (summary copies the text), COPYFACTS (facts are consecutive 6-word pieces of the text),
 /// ECHOME (summary is the text, facts are its comma-separated parts), HUGECONTEXT (context window error while
-/// context is attached). It appends every prompt to STATE/fake-prompts.log so tests can check what a model would see.
+/// context is attached), QUOTECONTEXT (summary repeats the last earlier message), NUMBERCONTEXT (summary names the
+/// first 3+ digit number from an earlier message, in its own words), FAILME and UNAVAILME (a model
+/// error, or the model unavailable), PAUSEME (writes STATE/fake-paused and waits up to 30 s for STATE/fake-resume).
+/// It appends every prompt to STATE/fake-prompts.log so tests can check what a model would see.
 final class FakeSummarizer: Summarizer {
     let logPath: String
     init(stateDir: String) { logPath = stateDir + "/fake-prompts.log" }
@@ -150,7 +163,20 @@ final class FakeSummarizer: Summarizer {
             h.write(Data(("--- strict=\(strict)\n" + prompt).utf8))
             try? h.close()
         }
+        let dir = (logPath as NSString).deletingLastPathComponent
+        if m.text.contains("PAUSEME") {
+            FileManager.default.createFile(atPath: dir + "/fake-paused", contents: nil)
+            for _ in 0..<300 where !FileManager.default.fileExists(atPath: dir + "/fake-resume") { usleep(100_000) }
+        }
+        if m.text.contains("FAILME") { throw SumError.failed("fake model failure") }
+        if m.text.contains("UNAVAILME") { throw SumError.unavailable("fake model outage") }
         if m.text.contains("DECLINEME") { throw SumError.declined("model_declined") }
+        if m.text.contains("QUOTECONTEXT"), let last = context.last {
+            return ModelItem(summary: last.text, kind: "info", needs_action: false, deadline: "", facts: [])
+        }
+        if m.text.contains("NUMBERCONTEXT"), let n = context.flatMap({ $0.text.split(separator: " ") }).first(where: { $0.filter(\.isNumber).count >= 3 }) {
+            return ModelItem(summary: "Asks again about the number, which is \(n.filter(\.isNumber)).", kind: "question", needs_action: false, deadline: "", facts: [])
+        }
         if !context.isEmpty, m.text.contains("HUGECONTEXT") { throw SumError.tooLarge }
         let all = m.text.split(separator: " ").map(String.init)
         let words = all.prefix(4).joined(separator: " ")

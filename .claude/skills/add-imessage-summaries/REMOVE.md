@@ -15,7 +15,7 @@ ncl groups restart --id <group-id>
 
 ## 3. Remove the allowlist root
 
-Read `~/.config/nanoclaw/mount-allowlist.json`, drop the `~/Library/Application Support/imsg-reader/outbox` entry, keep the rest, and write it back:
+Read `~/.config/nanoclaw/mount-allowlist.json`, drop the `~/Library/Application Support/imsg-reader/outbox/<agent>` entry (or an older `~/Library/Application Support/imsg-reader/outbox` one), keep the rest and the blocked patterns, and write it back:
 
 ```bash
 pnpm exec tsx setup/index.ts --step mounts --force -- --json '<config without the imsg-reader root>'

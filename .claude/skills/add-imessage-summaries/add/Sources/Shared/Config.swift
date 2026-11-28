@@ -2,7 +2,7 @@
 import Foundation
 
 enum Consts {
-    static let version = "0.2.0"
+    static let version = "0.2.1"
     static let configDir = "/Library/Application Support/imsg-reader"
     static let configPath = configDir + "/config.json"
     static let readerPath = "/usr/local/libexec/imsg-reader"
@@ -26,7 +26,8 @@ struct Failure: Error, CustomStringConvertible {
 struct ChatExpect: Codable, Equatable {
     /// The chat's name ("" for an unnamed chat). It must match exactly.
     var name: String
-    /// Member handles shown. At least half must still be members of this chat.
+    /// Member handles shown. For a named chat, its members now and these must overlap by at least 75%
+    /// (shared members over all members of either); an unnamed chat's members must match exactly.
     var members: [String]
 }
 
@@ -41,7 +42,11 @@ struct ThreadConfig: Codable, Equatable {
     /// single-chat thread, where it means the same thing; a thread with more chats must be re-added.
     var expect_name: String?
     var expect_members: [String]?
+    /// When add-thread saved the thread (ISO 8601). Nothing sent more than backfill_days before this is
+    /// ever released, whatever the user-writable state file says. install.sh's init sets it for older threads.
+    var added_at: String?
     var hold: Int { hold_minutes ?? 15 }
+    var addedAt: Date? { added_at.flatMap(isoDate) }
     var backfill: Int { backfill_days ?? 2 }
 
     /// The expectation for each guid, or nil if one is missing.
@@ -65,8 +70,33 @@ struct ReaderConfig: Codable, Equatable {
     var threads: [String: ThreadConfig]
     var agents: [String: AgentConfig]
     var setup: Bool?
+    /// When setup was turned on (ISO 8601). The chat list is written for an hour, then setup counts as off.
+    var setup_since: String?
     var retain_days: Int?
     var retain: Int { retain_days ?? 30 }
+
+    static let setupHours = 1.0
+
+    /// Setup is on, and was turned on less than an hour ago.
+    func setupActive(now: Date) -> Bool {
+        guard setup == true, let since = setup_since.flatMap(isoDate) else { return false }
+        let age = now.timeIntervalSince(since)
+        return age >= -300 && age < ReaderConfig.setupHours * 3600
+    }
+}
+
+/// Parses the ISO 8601 times the config and health files use, like 2026-11-23T14:40:43-05:00.
+func isoDate(_ s: String) -> Date? {
+    let f = ISO8601DateFormatter()
+    f.formatOptions = [.withInternetDateTime]
+    return f.date(from: s)
+}
+
+func isoString(_ d: Date) -> String {
+    let f = ISO8601DateFormatter()
+    f.timeZone = TimeZone.current
+    f.formatOptions = [.withInternetDateTime]
+    return f.string(from: d)
 }
 
 private func isLowerAlnum(_ c: Unicode.Scalar) -> Bool { ("a"..."z").contains(c) || ("0"..."9").contains(c) }
@@ -118,6 +148,7 @@ func validateConfig(_ c: ReaderConfig) throws {
         guard Set(t.guids).count == t.guids.count else { throw Failure("thread \(alias): a guid is listed twice") }
         guard (0...1440).contains(t.hold) else { throw Failure("thread \(alias): hold_minutes must be 0 to 1440") }
         guard (0...14).contains(t.backfill) else { throw Failure("thread \(alias): backfill_days must be 0 to 14") }
+        if let a = t.added_at, isoDate(a) == nil { throw Failure("thread \(alias): added_at isn't a time") }
         if let n = t.expect_name, n.count > 60 || cleanText(n, flatten: true).text != n { throw Failure("thread \(alias): bad expect_name") }
         for h in t.expect_members ?? [] where !clean(h, 200) { throw Failure("thread \(alias): bad expect_members entry") }
         for (g, e) in t.expect_chats ?? [:] {
@@ -140,6 +171,7 @@ func validateConfig(_ c: ReaderConfig) throws {
         }
     }
     guard (1...365).contains(c.retain) else { throw Failure("retain_days must be 1 to 365") }
+    if let s = c.setup_since, isoDate(s) == nil { throw Failure("setup_since isn't a time") }
 }
 
 func decodeConfig(_ d: Data) throws -> ReaderConfig {
