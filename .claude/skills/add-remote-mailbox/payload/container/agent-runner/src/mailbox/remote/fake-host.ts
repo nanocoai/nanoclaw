@@ -8,7 +8,7 @@ export interface FakeHost {
   session: string;
   ctl<T = any>(body: Record<string, unknown>): Promise<T>;
   dump(): Promise<{
-    log: Array<{ op: string; args: unknown[]; session: string | null; id: number }>;
+    log: Array<{ op: string; args: unknown[]; session: string | null; id: number; requestId: string | null }>;
     inboxReads: number;
     outbound: Array<Record<string, any>>;
     outbox: Record<string, { data: string; complete: boolean; chunks: number }>;

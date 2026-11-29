@@ -2,7 +2,7 @@
  * Worker half of the synchronous RPC channel (see sync-rpc.ts).
  *
  * Loop: wait for state=1 (request) → perform the HTTP exchange (with
- * connection-level retry) → write the raw response → state=2 and notify.
+ * connection-level retry, and a retry of an attempt that got no answer) → write the raw response → state=2 and notify.
  * All policy about ids/JSON lives on the main thread; this thread only moves
  * bytes and decides whether a failed attempt is worth repeating.
  */
@@ -28,14 +28,19 @@ const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve,
 interface Envelope {
   body: string;
   session: string;
+  requestId: string;
   timeoutMs: number;
+  attemptTimeoutMs: number;
   retryBudgetMs: number;
 }
 
 async function exchange(env: Envelope): Promise<{ status: number; text: string }> {
   const started = Date.now();
   let delay = 50;
+  let attemptMs = env.attemptTimeoutMs;
   for (;;) {
+    const left = env.timeoutMs - (Date.now() - started);
+    if (left <= 0) return { status: STATUS_TIMEOUT, text: `no response within ${env.timeoutMs}ms` };
     try {
       const response = await fetch(url, {
         method: 'POST',
@@ -43,20 +48,21 @@ async function exchange(env: Envelope): Promise<{ status: number; text: string }
         headers: {
           authorization: `Bearer ${token}`,
           'content-type': 'application/json',
-          // No pooled connections: after a host restart a kept-alive socket
-          // (notably through OpenShell's network proxy) can go dead without
-          // the guest seeing it, and the next call hangs until it times out.
-          connection: 'close',
           'x-nanoclaw-session': env.session,
+          // Same id on every attempt: the host replays a write it already ran.
+          'x-nanoclaw-request': env.requestId,
         },
-        signal: AbortSignal.timeout(env.timeoutMs),
-        keepalive: false,
+        signal: AbortSignal.timeout(Math.min(attemptMs, left)),
       });
       return { status: response.status, text: await response.text() };
     } catch (error) {
       const name = (error as { name?: string })?.name;
       if (name === 'TimeoutError' || name === 'AbortError') {
-        return { status: STATUS_TIMEOUT, text: `no response within ${env.timeoutMs}ms` };
+        // No answer (e.g. a kept-alive socket that went dead behind a proxy
+        // after a host restart): the aborted socket is dropped, so the retry
+        // gets a fresh connection.
+        attemptMs *= 2;
+        continue;
       }
       const message = error instanceof Error ? error.message : String(error);
       // Connection refused / reset: the host may be restarting. Retry with backoff.

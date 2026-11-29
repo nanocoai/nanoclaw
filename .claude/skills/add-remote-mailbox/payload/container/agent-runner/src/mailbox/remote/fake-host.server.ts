@@ -16,7 +16,7 @@ const outbox = new Map<string, { chunks: Buffer[]; complete: boolean }>();
 const state = new Map<string, { value: string; updatedAt: string }>();
 const outbound: Array<Record<string, unknown>> = [];
 let pending: Array<Record<string, unknown>> = [];
-const log: Array<{ op: string; args: unknown[]; session: string | null; id: number }> = [];
+const log: Array<{ op: string; args: unknown[]; session: string | null; id: number; requestId: string | null }> = [];
 let nextSeq = 1;
 let delayNextMs = 0;
 let wrongIdNext = false;
@@ -188,7 +188,7 @@ const start = () =>
       if (!KNOWN.has(body.op)) {
         return Response.json({ ok: false, error: { code: 'unknown_op', message: body.op } }, { status: 400 });
       }
-      log.push({ op: body.op, args: body.args, session, id: body.id });
+      log.push({ op: body.op, args: body.args, session, id: body.id, requestId: req.headers.get('x-nanoclaw-request') });
       if (delayNextMs) {
         const ms = delayNextMs;
         delayNextMs = 0;

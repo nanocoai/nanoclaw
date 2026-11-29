@@ -108,6 +108,29 @@ const HANDLERS: Record<string, Handler> = {
 
 export const REMOTE_MAILBOX_OPS: readonly string[] = Object.keys(HANDLERS);
 
+/**
+ * Ops that change state. The runner retries a call whose connection hung
+ * (Docker Desktop occasionally stalls a container-to-host connection), and
+ * the first attempt may already have run; a retry of one of these carries the
+ * same request id and gets the stored reply instead of running again. Reads
+ * simply run again.
+ */
+const WRITE_OPS = new Set([
+  'markMessages',
+  'markScriptSkipped',
+  'writeMessageOut',
+  'setState',
+  'deleteState',
+  'setContainerToolInFlight',
+  'clearContainerToolInFlight',
+  'clearStaleProcessingAcks',
+  'outboxWrite',
+]);
+const REQUEST_ID = /^[A-Za-z0-9_-]{8,64}$/;
+/** Long enough to outlast any retry of a call; replies stored are small. */
+const REPLAY_TTL_MS = 10 * 60_000;
+const REPLAY_MAX = 2000;
+
 /** Executes one op for one session. Replaceable in tests. */
 export type RemoteMailboxExecutor = (key: RemoteSessionKey, op: string, args: unknown[]) => unknown | Promise<unknown>;
 
@@ -132,12 +155,13 @@ function send(res: http.ServerResponse, status: number, body: unknown): void {
   res.writeHead(status, {
     'content-type': 'application/json',
     'content-length': Buffer.byteLength(payload),
-    connection: 'close',
   });
   res.end(payload);
 }
 
-function failure(id: unknown, code: string, message: string) {
+type Outcome = { id?: number; ok: boolean; result?: unknown; error?: { code: string; message: string } };
+
+function failure(id: unknown, code: string, message: string): Outcome {
   return { ...(typeof id === 'number' ? { id } : {}), ok: false, error: { code, message } };
 }
 
@@ -146,6 +170,22 @@ export function startRemoteMailboxService(options: RemoteMailboxServiceOptions =
   const port = options.port ?? (Number.isInteger(envPort) && envPort >= 0 ? envPort : DEFAULT_MAILBOX_PORT);
   const execute = options.executor ?? defaultExecutor;
   const tails = new Map<string, Promise<unknown>>();
+  const replies = new Map<string, { at: number; reply: Promise<Outcome> }>();
+
+  /** The stored reply for a retried write, or run it once and store the reply. */
+  function once(name: string | undefined, run: () => Promise<Outcome>): Promise<Outcome> {
+    if (!name) return run();
+    const now = Date.now();
+    const hit = replies.get(name);
+    if (hit && now - hit.at < REPLAY_TTL_MS) return hit.reply;
+    for (const [k, v] of replies) {
+      if (replies.size < REPLAY_MAX && now - v.at < REPLAY_TTL_MS) break;
+      replies.delete(k);
+    }
+    const reply = run();
+    replies.set(name, { at: now, reply });
+    return reply;
+  }
 
   /** Run `task` after every earlier task for the same session finished. */
   function serialize<T>(key: RemoteSessionKey, task: () => Promise<T>): Promise<T> {
@@ -203,11 +243,22 @@ export function startRemoteMailboxService(options: RemoteMailboxServiceOptions =
     });
     req.on('end', () => {
       if (rejected) return;
-      void handle(key, Buffer.concat(chunks).toString('utf8'), res);
+      const requestId = req.headers['x-nanoclaw-request'];
+      void handle(
+        key,
+        Buffer.concat(chunks).toString('utf8'),
+        res,
+        typeof requestId === 'string' && REQUEST_ID.test(requestId) ? requestId : undefined,
+      );
     });
   });
 
-  async function handle(key: RemoteSessionKey, raw: string, res: http.ServerResponse): Promise<void> {
+  async function handle(
+    key: RemoteSessionKey,
+    raw: string,
+    res: http.ServerResponse,
+    requestId: string | undefined,
+  ): Promise<void> {
     let message: { id?: unknown; op?: unknown; args?: unknown };
     try {
       message = JSON.parse(raw) as typeof message;
@@ -232,17 +283,22 @@ export function startRemoteMailboxService(options: RemoteMailboxServiceOptions =
       send(res, 400, failure(id, 'bad_request', 'args must be an array'));
       return;
     }
+    const session = `${key.agentGroupId}/${key.sessionId}`;
+    const replayName = requestId && WRITE_OPS.has(op) ? `${session}|${requestId}` : undefined;
+    const outcome = await once(replayName, () => run(key, id, op, args));
+    send(res, 200, outcome);
+  }
+
+  async function run(key: RemoteSessionKey, id: number, op: string, args: unknown[]): Promise<Outcome> {
     try {
       const result = await serialize(key, async () => execute(key, op, args));
-      send(res, 200, { id, ok: true, result: result === undefined ? null : result });
+      return { id, ok: true, result: result === undefined ? null : result };
     } catch (err) {
-      if (err instanceof InvalidArgsError) send(res, 200, failure(id, 'invalid_args', err.message));
-      else if (err instanceof PathRejectedError) send(res, 200, failure(id, 'path_rejected', err.message));
-      else if (err instanceof SessionUnavailableError) send(res, 200, failure(id, 'session_unavailable', err.message));
-      else {
-        log.error('Remote mailbox op failed', { op, session: `${key.agentGroupId}/${key.sessionId}`, err });
-        send(res, 200, failure(id, 'op_failed', err instanceof Error ? err.message : String(err)));
-      }
+      if (err instanceof InvalidArgsError) return failure(id, 'invalid_args', err.message);
+      if (err instanceof PathRejectedError) return failure(id, 'path_rejected', err.message);
+      if (err instanceof SessionUnavailableError) return failure(id, 'session_unavailable', err.message);
+      log.error('Remote mailbox op failed', { op, session: `${key.agentGroupId}/${key.sessionId}`, err });
+      return failure(id, 'op_failed', err instanceof Error ? err.message : String(err));
     }
   }
 

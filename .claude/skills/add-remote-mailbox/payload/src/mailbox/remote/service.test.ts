@@ -32,9 +32,10 @@ interface Reply {
 async function rpc(
   op: string,
   args: unknown[] = [],
-  opts: { token?: string | null; session?: string | null; id?: number; port?: number } = {},
+  opts: { token?: string | null; session?: string | null; id?: number; port?: number; requestId?: string } = {},
 ): Promise<Reply> {
   const headers: Record<string, string> = { 'content-type': 'application/json' };
+  if (opts.requestId) headers['x-nanoclaw-request'] = opts.requestId;
   const t = opts.token === undefined ? token : opts.token;
   const s = opts.session === undefined ? `${key.agentGroupId}/${key.sessionId}` : opts.session;
   if (t !== null) headers.authorization = `Bearer ${t}`;
@@ -263,14 +264,18 @@ describe('body limit and network exposure', () => {
           res.resume();
         },
       );
+      // The service answers 413 and closes while the client is still
+      // uploading; the client may see the reset before it reads the 413.
+      // Either way the body was refused.
       req.on('error', (err) => {
-        if (!['ECONNRESET', 'EPIPE'].includes((err as NodeJS.ErrnoException).code ?? '')) reject(err);
+        if (['ECONNRESET', 'EPIPE'].includes((err as NodeJS.ErrnoException).code ?? '')) resolve(-1);
+        else reject(err);
       });
       const chunk = Buffer.alloc(1024 * 1024, 0x61);
       for (let i = 0; i < 9; i++) req.write(chunk);
       req.end();
     });
-    expect(status).toBe(413);
+    expect([413, -1]).toContain(status);
     expect((await rpc('hello')).status).toBe(200);
   });
 
@@ -578,5 +583,51 @@ describe('outbox', () => {
     expect(fs.readFileSync(victim, 'utf8')).toBe('original');
     expect(fs.lstatSync(path.join(dir, 'outbox', 'm', 'f.txt')).isFile()).toBe(true);
     expect(fs.readFileSync(path.join(dir, 'outbox', 'm', 'f.txt'), 'utf8')).toBe('new');
+  });
+});
+
+describe('retried calls', () => {
+  it('runs a write once per request id and replays its reply; reads and new ids run again', async () => {
+    const calls: string[] = [];
+    await boot((_k, op) => {
+      calls.push(op);
+      return calls.length;
+    });
+    const requestId = 'req-aaaaaaaa';
+    const first = await rpc('writeMessageOut', [{ id: 'o1', kind: 'chat', content: 'x' }], { id: 5, requestId });
+    const retry = await rpc('writeMessageOut', [{ id: 'o1', kind: 'chat', content: 'x' }], { id: 5, requestId });
+    expect(retry.body).toEqual(first.body);
+    expect(calls).toEqual(['writeMessageOut']);
+
+    await rpc('getDestinations', [], { requestId: 'req-bbbbbbbb' });
+    await rpc('getDestinations', [], { requestId: 'req-bbbbbbbb' });
+    await rpc('setState', ['k', 'v'], { requestId: 'req-cccccccc' });
+    await rpc('setState', ['k', 'v']);
+    await rpc('setState', ['k', 'v']);
+    expect(calls).toEqual([
+      'writeMessageOut',
+      'getDestinations',
+      'getDestinations',
+      'setState',
+      'setState',
+      'setState',
+    ]);
+  });
+
+  it('keeps replies per session', async () => {
+    const calls: string[] = [];
+    await boot((k) => {
+      calls.push(k.sessionId);
+      return null;
+    });
+    const other = createTestSession('ag-2', 'sess-2');
+    const otherToken = issueMailboxToken(other.key);
+    await rpc('setState', ['k', 'v'], { requestId: 'req-shared1' });
+    await rpc('setState', ['k', 'v'], {
+      requestId: 'req-shared1',
+      token: otherToken,
+      session: `${other.key.agentGroupId}/${other.key.sessionId}`,
+    });
+    expect(calls).toEqual([key.sessionId, other.key.sessionId]);
   });
 });

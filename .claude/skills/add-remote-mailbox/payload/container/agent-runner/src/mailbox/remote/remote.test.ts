@@ -196,6 +196,31 @@ describe('transport hardening', () => {
     expect(m.getState('slow')?.value).toBe('ok');
   });
 
+  test('a hung attempt is retried on a fresh connection with the same request id', async () => {
+    const m = make({ timeoutMs: 3000, attemptTimeoutMs: 200 });
+    await host.ctl({ cmd: 'delayNext', ms: 2500 });
+    const before = (await host.dump()).log.length;
+    const started = Date.now();
+    m.setState('hung', 'ok');
+    expect(Date.now() - started).toBeLessThan(1500);
+    const calls = (await host.dump()).log.slice(before).filter((c) => c.op === 'setState');
+    expect(calls).toHaveLength(2);
+    expect(calls[0].requestId).toMatch(/^[0-9a-f-]{36}$/);
+    expect(calls[1].requestId).toBe(calls[0].requestId);
+    expect(calls[1].id).toBe(calls[0].id);
+    await Bun.sleep(2500);
+    m.setState('next', 'x');
+    const last = (await host.dump()).log.at(-1)!;
+    expect(last.requestId).not.toBe(calls[0].requestId);
+  });
+
+  test('a hung poll read is retried instead of failing the poll', async () => {
+    const m = make({ readTimeoutMs: 3000, attemptTimeoutMs: 200 });
+    await host.ctl({ cmd: 'delayNext', ms: 2500 });
+    expect(Array.isArray(m.getPendingMessages(10, false))).toBe(true);
+    await Bun.sleep(2500);
+  });
+
   test('retries connection refused until the host comes up', async () => {
     const late = await startFakeHost({ startDelayMs: 1000, waitReady: false });
     try {
