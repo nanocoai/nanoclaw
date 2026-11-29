@@ -22,6 +22,13 @@ export function parseArgv(argv: string[]): ParsedArgv {
       continue;
     }
     if (arg.startsWith('--')) {
+      // `--name=value` is the same flag as `--name value`. Split on the first
+      // `=` only, so the value may itself contain `=`.
+      const eq = arg.indexOf('=');
+      if (eq !== -1) {
+        args[arg.slice(2, eq)] = arg.slice(eq + 1);
+        continue;
+      }
       const key = arg.slice(2);
       const next = argv[i + 1];
       if (next === undefined || next.startsWith('--')) {

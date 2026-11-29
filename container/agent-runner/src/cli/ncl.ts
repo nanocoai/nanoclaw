@@ -106,6 +106,13 @@ function parseArgv(argv: string[]): {
       continue;
     }
     if (a.startsWith('--')) {
+      // `--name=value` is the same flag as `--name value`. Split on the first
+      // `=` only, so the value may itself contain `=`.
+      const eq = a.indexOf('=');
+      if (eq !== -1) {
+        args[a.slice(2, eq)] = a.slice(eq + 1);
+        continue;
+      }
       const key = a.slice(2);
       const next = argv[i + 1];
       if (next === undefined || next.startsWith('--')) {
