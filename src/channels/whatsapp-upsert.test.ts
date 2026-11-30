@@ -235,6 +235,13 @@ describe('quoted replies', () => {
     expect(content.replyTo).toStrictEqual({ id: 'QUOTED1', text: 'ok?' });
   });
 
+  it("rewrites a tag of the bot's LID inside the quoted text to @<assistant name>", async () => {
+    const [content] = await deliverUpsert([
+      { extendedTextMessage: { text: 'same', contextInfo: contextInfo({ conversation: '@9999 status?' }) } },
+    ]);
+    expect(content.replyTo).toStrictEqual({ id: 'QUOTED1', sender: 'friend@s.whatsapp.net', text: '@Andy status?' });
+  });
+
   it('sets no replyTo on a message that quotes nothing', async () => {
     const contents = await deliverUpsert([
       { conversation: 'plain' },
@@ -324,6 +331,17 @@ describe('quoted replies', () => {
         for (const [i, content] of contents.entries()) {
           expect(content.replyTo).toStrictEqual({ id: `B${i + 1}`, sender: 'Andy', text: 'done' });
         }
+      });
+
+      it("leaves a tag of the own LID in the quoted text alone — it is the owner's", async () => {
+        const [content] = await deliverUpsert([
+          quoting({
+            stanzaId: 'F2',
+            participant: 'friend@s.whatsapp.net',
+            quotedMessage: { conversation: '@9999 status?' },
+          }),
+        ]);
+        expect(content.replyTo).toStrictEqual({ id: 'F2', sender: 'friend@s.whatsapp.net', text: '@9999 status?' });
       });
 
       it('ignores the prefix on a message another participant wrote', async () => {

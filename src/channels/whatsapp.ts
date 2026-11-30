@@ -1064,11 +1064,16 @@ registerChannelAdapter('whatsapp', {
                 lidUser: botLidUser,
                 name: ASSISTANT_NAME,
               });
+            // The quoted text tags the bot by its raw LID, as the inbound text
+            // did before its rewrite; normalize it the same way so the agent
+            // reads "@<name>" rather than a bare number.
+            const quotedText = (text: string) =>
+              rewriteBotLidMention(text, WHATSAPP_SHARED, botLidUser, ASSISTANT_NAME);
             const replyTo =
               quote &&
               (botText !== undefined
-                ? { id: quote.id, sender: ASSISTANT_NAME, text: botText }
-                : { id: quote.id, ...(quotedSender && { sender: quotedSender }), text: quote.text });
+                ? { id: quote.id, sender: ASSISTANT_NAME, text: quotedText(botText) }
+                : { id: quote.id, ...(quotedSender && { sender: quotedSender }), text: quotedText(quote.text) });
 
             const inbound: InboundMessage = {
               id: msg.key.id || `wa-${Date.now()}`,
