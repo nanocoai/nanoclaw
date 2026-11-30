@@ -1,16 +1,17 @@
-import { afterEach, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import type { ChannelRegistration, ChannelSetup } from './adapter.js';
 
 const fixture = vi.hoisted(() => ({
   registrations: new Map<string, ChannelRegistration>(),
   handlers: new Map<string, (event: Record<string, unknown>) => unknown>(),
   send: vi.fn(async () => ({ key: { id: 'sent' } })),
+  env: { WHATSAPP_ENABLED: 'true', ASSISTANT_HAS_OWN_NUMBER: 'true' } as Record<string, string>,
 }));
 vi.mock('./channel-registry.js', () => ({
   registerChannelAdapter: (name: string, registration: ChannelRegistration) =>
     fixture.registrations.set(name, registration),
 }));
-vi.mock('../env.js', () => ({ readEnvFile: () => ({ WHATSAPP_ENABLED: 'true', ASSISTANT_HAS_OWN_NUMBER: 'true' }) }));
+vi.mock('../env.js', () => ({ readEnvFile: () => fixture.env }));
 vi.mock('fs', () => ({ default: { existsSync: () => false, mkdirSync: vi.fn(), writeFileSync: vi.fn() } }));
 vi.mock('@whiskeysockets/baileys', () => ({
   downloadMediaMessage: async () => Buffer.from('ogg'),
@@ -21,6 +22,12 @@ vi.mock('@whiskeysockets/baileys', () => ({
     sendMessage: fixture.send,
     sendPresenceUpdate: async () => {},
     groupFetchAllParticipating: async () => ({}),
+    user: { id: '15550000000:7@s.whatsapp.net', lid: '9999:7@lid' },
+    signalRepository: {
+      lidMapping: {
+        getPNForLID: async (jid: string) => (jid === '4242@lid' ? '15551234567:3@s.whatsapp.net' : null),
+      },
+    },
     end: vi.fn(),
   }),
   useMultiFileAuthState: async () => ({ state: { creds: { me: { id: 'bot' } }, keys: {} }, saveCreds: vi.fn() }),
@@ -131,4 +138,222 @@ it('marks a push-to-talk voice note as a voice note, and leaves other audio alon
   } finally {
     await adapter.teardown();
   }
+});
+
+describe('quoted replies', () => {
+  /**
+   * Run one upsert batch through a connected adapter; return each inbound
+   * content. `chat` is the remote JID: a group by default, a 1:1 chat when it
+   * is a user JID (the key then carries no participant, as WhatsApp sends it).
+   */
+  async function deliverUpsert(
+    messages: Array<Record<string, unknown>>,
+    { chat = 'c@g.us' }: { chat?: string } = {},
+  ): Promise<Array<Record<string, unknown>>> {
+    fixture.handlers.clear(); // a previous call in the same test left its handlers
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => new Response('2.3000.123456')),
+    );
+    vi.spyOn(globalThis, 'setInterval').mockImplementation(() => 0 as never);
+    const adapter = (await fixture.registrations.get('whatsapp')!.factory())!;
+    const onInbound = vi.fn<ChannelSetup['onInbound']>();
+    const setup = adapter.setup({ onAction: vi.fn(), onInbound, onMetadata: vi.fn() } as unknown as ChannelSetup);
+    await vi.waitFor(() => expect(fixture.handlers.has('messages.upsert')).toBe(true));
+    fixture.handlers.get('connection.update')!({ connection: 'open' });
+    await setup;
+    try {
+      await fixture.handlers.get('messages.upsert')!({
+        messages: messages.map((message, i) => ({
+          key: {
+            remoteJid: chat,
+            ...(chat.endsWith('@g.us') && { participant: 'owner@s.whatsapp.net' }),
+            id: `${i}`,
+          },
+          messageTimestamp: 1,
+          message,
+        })),
+      });
+      return onInbound.mock.calls.map(([, , inbound]) => inbound.content as Record<string, unknown>);
+    } finally {
+      await adapter.teardown();
+    }
+  }
+
+  const contextInfo = (quotedMessage: Record<string, unknown>, participant = 'friend@s.whatsapp.net') => ({
+    stanzaId: 'QUOTED1',
+    participant,
+    quotedMessage,
+  });
+
+  it('passes a quoted text message as replyTo', async () => {
+    const [content] = await deliverUpsert([
+      { extendedTextMessage: { text: 'agreed', contextInfo: contextInfo({ conversation: 'lunch at noon?' }) } },
+    ]);
+    expect(content.text).toBe('agreed');
+    expect(content.replyTo).toStrictEqual({ id: 'QUOTED1', sender: 'friend@s.whatsapp.net', text: 'lunch at noon?' });
+  });
+
+  it('uses the caption of a quoted media message, and a placeholder when it has none', async () => {
+    const contents = await deliverUpsert([
+      { extendedTextMessage: { text: 'nice', contextInfo: contextInfo({ imageMessage: { caption: 'the view' } }) } },
+      { extendedTextMessage: { text: 'nice', contextInfo: contextInfo({ imageMessage: {} }) } },
+      { extendedTextMessage: { text: 'catchy', contextInfo: contextInfo({ audioMessage: { ptt: true } }) } },
+      { extendedTextMessage: { text: 'lol', contextInfo: contextInfo({ stickerMessage: {} }) } },
+    ]);
+    expect(contents.map((c) => (c.replyTo as { text: string }).text)).toStrictEqual([
+      'the view',
+      '[image]',
+      '[audio]',
+      '[sticker]',
+    ]);
+  });
+
+  it('reads the quote from a captioned media reply', async () => {
+    const [content] = await deliverUpsert([
+      { videoMessage: { caption: 'like this', contextInfo: contextInfo({ conversation: 'how?' }) } },
+    ]);
+    expect(content.replyTo).toStrictEqual({ id: 'QUOTED1', sender: 'friend@s.whatsapp.net', text: 'how?' });
+  });
+
+  it('resolves a LID quoted participant to its phone JID', async () => {
+    const [content] = await deliverUpsert([
+      { extendedTextMessage: { text: 'yes', contextInfo: contextInfo({ conversation: 'ok?' }, '4242@lid') } },
+    ]);
+    expect(content.replyTo).toStrictEqual({ id: 'QUOTED1', sender: '15551234567@s.whatsapp.net', text: 'ok?' });
+  });
+
+  it('omits the sender, rather than guessing, when the quote names no participant', async () => {
+    const [content] = await deliverUpsert([
+      {
+        extendedTextMessage: {
+          text: 'yes',
+          contextInfo: { stanzaId: 'QUOTED1', quotedMessage: { conversation: 'ok?' } },
+        },
+      },
+    ]);
+    expect(content.replyTo).toStrictEqual({ id: 'QUOTED1', text: 'ok?' });
+  });
+
+  it("rewrites a tag of the bot's LID inside the quoted text to @<assistant name>", async () => {
+    const [content] = await deliverUpsert([
+      { extendedTextMessage: { text: 'same', contextInfo: contextInfo({ conversation: '@9999 status?' }) } },
+    ]);
+    expect(content.replyTo).toStrictEqual({ id: 'QUOTED1', sender: 'friend@s.whatsapp.net', text: '@Andy status?' });
+  });
+
+  it('sets no replyTo on a message that quotes nothing', async () => {
+    const contents = await deliverUpsert([
+      { conversation: 'plain' },
+      // A mention carries contextInfo too, but no stanzaId.
+      { extendedTextMessage: { text: '@someone hi', contextInfo: { mentionedJid: ['x@s.whatsapp.net'] } } },
+    ]);
+    expect(contents).toHaveLength(2);
+    for (const content of contents) expect(content).not.toHaveProperty('replyTo');
+  });
+
+  describe("quoting the bot's own message", () => {
+    const quoting = (contextInfo: Record<string, unknown>) => ({ extendedTextMessage: { text: 'why?', contextInfo } });
+
+    // Real traffic (dedicated number): a quote of a bot message always names
+    // the bot's own LID as participant, in groups and in 1:1 chats.
+    it('recognises the bot LID as the quoted participant, in a group and in a 1:1 chat', async () => {
+      const lidQuotes = [
+        quoting({ stanzaId: 'L1', participant: '9999@lid', quotedMessage: { conversation: 'a' } }),
+        quoting({ stanzaId: 'L2', participant: '9999:7@lid', quotedMessage: { conversation: 'b' } }),
+      ];
+      const expected = [
+        { id: 'L1', sender: 'Andy', text: 'a' },
+        { id: 'L2', sender: 'Andy', text: 'b' },
+      ];
+      const inGroup = await deliverUpsert(lidQuotes);
+      const inDm = await deliverUpsert(lidQuotes, { chat: '15557777777@s.whatsapp.net' });
+      expect(inGroup.map((c) => c.replyTo)).toStrictEqual(expected);
+      expect(inDm.map((c) => c.replyTo)).toStrictEqual(expected);
+    });
+
+    it('recognises the bot phone JID as the quoted participant', async () => {
+      const contents = await deliverUpsert([
+        quoting({ stanzaId: 'P1', participant: '15550000000@s.whatsapp.net', quotedMessage: { conversation: 'a' } }),
+        quoting({
+          stanzaId: 'P2',
+          participant: '15550000000:7@s.whatsapp.net',
+          quotedMessage: { conversation: 'b' },
+        }),
+      ]);
+      expect(contents.map((c) => c.replyTo)).toStrictEqual([
+        { id: 'P1', sender: 'Andy', text: 'a' },
+        { id: 'P2', sender: 'Andy', text: 'b' },
+      ]);
+    });
+
+    it('leaves a quote of another user, or of an unknown 1:1 author, unchanged', async () => {
+      const contents = await deliverUpsert([
+        quoting({ stanzaId: 'Q1', participant: 'friend@s.whatsapp.net', quotedMessage: { conversation: 'Andy: x' } }),
+        quoting({ stanzaId: 'Q2', participant: '4242@lid', quotedMessage: { conversation: 'z' } }),
+        quoting({ stanzaId: 'Q3', quotedMessage: { conversation: 'y' } }),
+      ]);
+      const inDm = await deliverUpsert(
+        [quoting({ stanzaId: 'Q4', participant: '15557777777@s.whatsapp.net', quotedMessage: { conversation: 'w' } })],
+        { chat: '15557777777@s.whatsapp.net' },
+      );
+      expect([...contents, ...inDm].map((c) => c.replyTo)).toStrictEqual([
+        { id: 'Q1', sender: 'friend@s.whatsapp.net', text: 'Andy: x' },
+        { id: 'Q2', sender: '15551234567@s.whatsapp.net', text: 'z' },
+        { id: 'Q3', text: 'y' },
+        { id: 'Q4', sender: '15557777777@s.whatsapp.net', text: 'w' },
+      ]);
+    });
+
+    describe('in shared mode', () => {
+      async function useSharedMode(shared: boolean) {
+        fixture.env = { WHATSAPP_ENABLED: 'true', ...(!shared && { ASSISTANT_HAS_OWN_NUMBER: 'true' }) };
+        vi.resetModules();
+        await import('./whatsapp.js');
+      }
+      beforeAll(() => useSharedMode(true));
+      afterAll(() => useSharedMode(false));
+
+      const own = '15550000000@s.whatsapp.net';
+
+      it('does not treat the own number alone as the bot', async () => {
+        const [content] = await deliverUpsert([
+          quoting({ stanzaId: 'H1', participant: own, quotedMessage: { conversation: 'from the human' } }),
+        ]);
+        expect(content.replyTo).toStrictEqual({ id: 'H1', sender: own, text: 'from the human' });
+      });
+
+      it('recognises the "Name: " prefix and strips it', async () => {
+        const contents = await deliverUpsert([
+          quoting({ stanzaId: 'B1', participant: own, quotedMessage: { conversation: 'Andy: done' } }),
+          quoting({ stanzaId: 'B2', quotedMessage: { conversation: 'Andy: done' } }),
+        ]);
+        for (const [i, content] of contents.entries()) {
+          expect(content.replyTo).toStrictEqual({ id: `B${i + 1}`, sender: 'Andy', text: 'done' });
+        }
+      });
+
+      it("leaves a tag of the own LID in the quoted text alone — it is the owner's", async () => {
+        const [content] = await deliverUpsert([
+          quoting({
+            stanzaId: 'F2',
+            participant: 'friend@s.whatsapp.net',
+            quotedMessage: { conversation: '@9999 status?' },
+          }),
+        ]);
+        expect(content.replyTo).toStrictEqual({ id: 'F2', sender: 'friend@s.whatsapp.net', text: '@9999 status?' });
+      });
+
+      it('ignores the prefix on a message another participant wrote', async () => {
+        const [content] = await deliverUpsert([
+          quoting({
+            stanzaId: 'F1',
+            participant: 'friend@s.whatsapp.net',
+            quotedMessage: { conversation: 'Andy: hi' },
+          }),
+        ]);
+        expect(content.replyTo).toStrictEqual({ id: 'F1', sender: 'friend@s.whatsapp.net', text: 'Andy: hi' });
+      });
+    });
+  });
 });

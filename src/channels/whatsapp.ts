@@ -293,6 +293,92 @@ export function hasMentionPills(normalized: MentionContextSource): boolean {
   return collectMentionedJids(normalized).length > 0;
 }
 
+/** Placeholder text for a quoted message that has no text of its own. */
+const QUOTED_MEDIA_PLACEHOLDERS: Array<[keyof proto.IMessage, string]> = [
+  ['imageMessage', '[image]'],
+  ['videoMessage', '[video]'],
+  ['audioMessage', '[audio]'],
+  ['documentMessage', '[document]'],
+  ['stickerMessage', '[sticker]'],
+];
+
+/**
+ * Pull the quoted (replied-to) message out of an inbound message's
+ * `contextInfo`. WhatsApp carries the quote on every message type that can
+ * reply: `stanzaId` is the quoted message's id, `participant` its author
+ * (a phone JID or a LID — the caller resolves LIDs), `quotedMessage` a copy
+ * of its content. Returns undefined when the message quotes nothing.
+ *
+ * `participant` may be missing (seen on some 1:1 quotes); the caller then
+ * leaves `replyTo.sender` unset rather than guessing who wrote it.
+ */
+export function extractQuotedReply(
+  normalized: proto.IMessage,
+): { id: string; participant?: string; text: string } | undefined {
+  const contextInfo =
+    normalized.extendedTextMessage?.contextInfo ||
+    normalized.imageMessage?.contextInfo ||
+    normalized.videoMessage?.contextInfo ||
+    normalized.audioMessage?.contextInfo ||
+    normalized.documentMessage?.contextInfo ||
+    normalized.stickerMessage?.contextInfo;
+  if (!contextInfo?.stanzaId) return undefined;
+
+  const quoted = contextInfo.quotedMessage ? normalizeMessageContent(contextInfo.quotedMessage) : undefined;
+  let text =
+    quoted?.conversation ||
+    quoted?.extendedTextMessage?.text ||
+    quoted?.imageMessage?.caption ||
+    quoted?.videoMessage?.caption ||
+    quoted?.documentMessage?.caption ||
+    '';
+  if (!text && quoted) {
+    text = QUOTED_MEDIA_PLACEHOLDERS.find(([key]) => quoted[key])?.[1] ?? '';
+  }
+
+  return {
+    id: contextInfo.stanzaId,
+    ...(contextInfo.participant && { participant: contextInfo.participant }),
+    text,
+  };
+}
+
+/** True when `jid` (phone JID or LID, device suffix ignored) is the bot's own. */
+function isBotJid(jid: string | undefined, botPhoneJid: string | undefined, botLidUser: string | undefined): boolean {
+  if (!jid) return false;
+  const bare = jid.replace(/:\d+@/, '@');
+  return bare === botPhoneJid || (!!botLidUser && bare === `${botLidUser}@lid`);
+}
+
+/**
+ * Decide whether a quoted message (from extractQuotedReply) is one the bot
+ * sent. Returns the text to show for it — with the shared-mode
+ * "<name>: " prefix stripped — or undefined when it is not the bot's.
+ *
+ * Dedicated mode: the quoted author (`contextInfo.participant`) is the bot's
+ * phone JID or LID — WhatsApp sets it to the bot's own LID on quotes of a bot
+ * message, in groups and 1:1 alike. Shared mode: the text carries the
+ * outbound "<name>:" prefix and the author is the own number (or unnamed);
+ * the own number alone proves nothing there — the human writes from it too.
+ */
+export function quotedBotText(
+  quote: { id: string; participant?: string; text: string },
+  resolvedParticipant: string | undefined,
+  bot: {
+    shared: boolean;
+    phoneJid: string | undefined;
+    lidUser: string | undefined;
+    name: string;
+  },
+): string | undefined {
+  const prefix = `${bot.name}:`;
+  const unprefixed =
+    bot.shared && quote.text.startsWith(prefix) ? quote.text.slice(prefix.length).trimStart() : undefined;
+  const byBotJid = [quote.participant, resolvedParticipant].some((jid) => isBotJid(jid, bot.phoneJid, bot.lidUser));
+  if (!bot.shared) return byBotJid ? quote.text : undefined;
+  return byBotJid || !quote.participant ? unprefixed : undefined;
+}
+
 function escapeRegex(str: string): string {
   return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
@@ -963,6 +1049,32 @@ registerChannelAdapter('whatsapp', {
                   !hasMentionPills(normalized) &&
                   isBotTypedMention(content, ASSISTANT_NAME, botPhoneJid)));
 
+            // Quoted reply → content.replyTo, the shape the agent-runner
+            // formatter renders as <quoted_message>. The quoted author may be
+            // a LID; resolve it to a phone JID like the sender above. A quote
+            // of the bot's own message is labelled with ASSISTANT_NAME so the
+            // agent recognises itself.
+            const quote = extractQuotedReply(normalized);
+            const quotedSender = quote?.participant ? await translateJid(quote.participant) : undefined;
+            const botText =
+              quote &&
+              quotedBotText(quote, quotedSender, {
+                shared: WHATSAPP_SHARED,
+                phoneJid: botPhoneJid,
+                lidUser: botLidUser,
+                name: ASSISTANT_NAME,
+              });
+            // The quoted text tags the bot by its raw LID, as the inbound text
+            // did before its rewrite; normalize it the same way so the agent
+            // reads "@<name>" rather than a bare number.
+            const quotedText = (text: string) =>
+              rewriteBotLidMention(text, WHATSAPP_SHARED, botLidUser, ASSISTANT_NAME);
+            const replyTo =
+              quote &&
+              (botText !== undefined
+                ? { id: quote.id, sender: ASSISTANT_NAME, text: quotedText(botText) }
+                : { id: quote.id, ...(quotedSender && { sender: quotedSender }), text: quotedText(quote.text) });
+
             const inbound: InboundMessage = {
               id: msg.key.id || `wa-${Date.now()}`,
               kind: 'chat',
@@ -979,6 +1091,7 @@ registerChannelAdapter('whatsapp', {
                 sender,
                 senderName,
                 ...(attachments.length > 0 && { attachments }),
+                ...(replyTo && { replyTo }),
                 fromMe,
                 isBotMessage,
                 isGroup,
