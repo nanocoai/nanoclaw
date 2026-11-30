@@ -18,12 +18,17 @@ import {
   appendMediaFailureNote,
   computeIsMention,
   computeWhatsappDefaults,
+  createTtlCache,
+  DELIVERY_SEND_RETRY_DELAYS_MS,
+  DisconnectedDuringRetry,
   hasMentionPills,
   isBotMentionedInGroup,
   isBotTypedMention,
+  isTransientRefusal,
   parseWhatsAppMentions,
   resolveSharedMode,
   rewriteBotLidMention,
+  sendWithRetry,
 } from './whatsapp.js';
 
 const BOT_PHONE_JID = '15550009999@s.whatsapp.net';
@@ -518,5 +523,124 @@ describe('appendMediaFailureNote', () => {
     expect(appendMediaFailureNote('', ['image', 'document'])).toBe(
       '[image could not be downloaded] [document could not be downloaded]',
     );
+  });
+});
+
+describe('sendWithRetry (a refused send must reach the host as an error)', () => {
+  const noSleep = async (): Promise<void> => {};
+
+  it('returns the first success without waiting', async () => {
+    const waits: number[] = [];
+    const id = await sendWithRetry({
+      send: async () => 'id-1',
+      isConnected: () => true,
+      delaysMs: [10, 20],
+      sleep: async (ms) => void waits.push(ms),
+    });
+    expect(id).toBe('id-1');
+    expect(waits).toEqual([]);
+  });
+
+  it('retries a refused send and returns the later id', async () => {
+    let calls = 0;
+    const waits: number[] = [];
+    const id = await sendWithRetry({
+      send: async () => {
+        calls++;
+        if (calls < 3) throw new Error('not-acceptable');
+        return 'id-3';
+      },
+      isConnected: () => true,
+      delaysMs: [10, 20, 30],
+      sleep: async (ms) => void waits.push(ms),
+    });
+    expect(id).toBe('id-3');
+    expect(waits).toEqual([10, 20]);
+  });
+
+  it('throws the last refusal once the delays run out, instead of returning undefined', async () => {
+    let calls = 0;
+    await expect(
+      sendWithRetry({
+        send: async () => {
+          calls++;
+          throw Object.assign(new Error(`refused ${calls}`), { data: 406 });
+        },
+        isConnected: () => true,
+        delaysMs: [1, 1],
+        sleep: noSleep,
+      }),
+    ).rejects.toThrow('refused 3');
+    expect(calls).toBe(3);
+  });
+
+  it('does not retry an error that is not a transient refusal', async () => {
+    let calls = 0;
+    await expect(
+      sendWithRetry({
+        send: async () => {
+          calls++;
+          throw new Error('forbidden');
+        },
+        isConnected: () => true,
+        delaysMs: [1, 1],
+        sleep: noSleep,
+      }),
+    ).rejects.toThrow('forbidden');
+    expect(calls).toBe(1);
+  });
+
+  it('keeps the default retry window inside the host 60s delivery deadline', () => {
+    const total = DELIVERY_SEND_RETRY_DELAYS_MS.reduce((a, b) => a + b, 0);
+    expect(total).toBeLessThan(45_000);
+  });
+
+  it('stops and says so when the socket drops between attempts', async () => {
+    let connected = true;
+    const err = await sendWithRetry({
+      send: async () => {
+        connected = false;
+        // Refused, and the socket drops during the backoff.
+        throw new Error('not-acceptable');
+      },
+      isConnected: () => connected,
+      delaysMs: [1, 1],
+      sleep: noSleep,
+    }).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(DisconnectedDuringRetry);
+  });
+});
+
+describe('isTransientRefusal', () => {
+  it("matches Baileys' not-acceptable prekey refusal", () => {
+    expect(isTransientRefusal(Object.assign(new Error('not-acceptable'), { data: 406 }))).toBe(true);
+    expect(isTransientRefusal(new Error('not-acceptable'))).toBe(true);
+  });
+
+  it('does not match other failures', () => {
+    expect(isTransientRefusal(new Error('forbidden'))).toBe(false);
+    expect(isTransientRefusal(Object.assign(new Error('rate-overlimit'), { data: 429 }))).toBe(false);
+    expect(isTransientRefusal(new Error('Timed Out'))).toBe(false);
+    expect(isTransientRefusal('not-acceptable')).toBe(false);
+  });
+});
+
+describe('createTtlCache (the device-list cache handed to Baileys)', () => {
+  it('returns a value until it expires', () => {
+    let t = 0;
+    const cache = createTtlCache(1000, () => t);
+    cache.set('user', ['0', '45']);
+    expect(cache.get('user')).toEqual(['0', '45']);
+    t = 1000;
+    expect(cache.get('user')).toBeUndefined();
+  });
+
+  it('forgets everything on flushAll, so the next send refetches device lists', () => {
+    const cache = createTtlCache(60_000);
+    cache.set('a', 1);
+    cache.set('b', 2);
+    cache.flushAll();
+    expect(cache.get('a')).toBeUndefined();
+    expect(cache.get('b')).toBeUndefined();
   });
 });
