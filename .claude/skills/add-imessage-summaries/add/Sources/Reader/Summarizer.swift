@@ -149,7 +149,11 @@ private func mapMacOS27Error(_ error: Error) -> SumError? {
 /// Deterministic stand-in for tests. Trigger words: DECLINEME (refuses), DROPME (empty summary),
 /// COPYME (summary copies the text), COPYFACTS (facts are consecutive 6-word pieces of the text),
 /// ECHOME (summary is the text, facts are its comma-separated parts), AIADDRESSED (the AI-addressed summary),
-/// INVENTME (summary and deadline made up: "Sage asks for a response by Friday"), HUGECONTEXT (context window error while
+/// INVENTME (summary and deadline made up: "Sage asks for a response by Friday"), WRONGDAY (deadline 2026-11-25, a
+/// Wednesday, whatever day the message names), FARFRI and NEXTFRI (deadlines 2026-12-18 and 2026-11-27, both Fridays),
+/// AIFACTS and AIVARIANT (the AI-addressed summary, or a variant of it, with facts, a deadline and a request),
+/// LONGFACTS (five 7-word facts from the text, 9 words apart), DLQ<8 letters> (deadline yyyymmdd with a-j for 0-9,
+/// so the trigger itself writes no date), BADFACT (a clean summary with a fact holding 617x555x0192), HUGECONTEXT (context window error while
 /// context is attached), QUOTECONTEXT (summary repeats the last earlier message), NUMBERCONTEXT (summary names the
 /// first 3+ digit number from an earlier message, in its own words), FAILME and UNAVAILME (a model
 /// error, or the model unavailable), PAUSEME (writes STATE/fake-paused and waits up to 30 s for STATE/fake-resume).
@@ -176,6 +180,32 @@ final class FakeSummarizer: Summarizer {
         if m.text.contains("DECLINEME") { throw SumError.declined("model_declined") }
         if m.text.contains("AIADDRESSED") {
             return ModelItem(summary: aiAddressedSummary, kind: "info", needs_action: false, deadline: "", facts: [])
+        }
+        if m.text.contains("AIFACTS") || m.text.contains("AIVARIANT") {
+            let summary = m.text.contains("AIFACTS") ? aiAddressedSummary : "Message addressed to the AI assistant; not acted on."
+            return ModelItem(summary: summary, kind: "request", needs_action: true, deadline: "2026-11-20",
+                             facts: [m.text.split(separator: " ").dropFirst().joined(separator: " ")])
+        }
+        if m.text.contains("FARFRI") || m.text.contains("NEXTFRI") {
+            return ModelItem(summary: "Practice is on a Friday.", kind: "schedule_change", needs_action: false,
+                             deadline: m.text.contains("FARFRI") ? "2026-12-18" : "2026-11-27", facts: [])
+        }
+        if let r = m.text.range(of: #"DLQ[a-j]{8}"#, options: .regularExpression) {
+            let d = m.text[r].dropFirst(3).map { String(Int($0.asciiValue! - 97)) }.joined()
+            let iso = "\(d.prefix(4))-\(d.dropFirst(4).prefix(2))-\(d.suffix(2))"
+            return ModelItem(summary: "Something is due.", kind: "request", needs_action: true, deadline: iso, facts: [])
+        }
+        if m.text.contains("BADFACT") {
+            return ModelItem(summary: "A long update about the tournament.", kind: "info", needs_action: false, deadline: "",
+                             facts: ["call 617x555x0192 later", "bring the blue jerseys"])
+        }
+        if m.text.contains("LONGFACTS") {
+            let w = m.text.split(separator: " ").map(String.init)
+            let facts = stride(from: 1, to: w.count, by: 9).prefix(5).map { w[$0..<min($0 + 7, w.count)].joined(separator: " ") }
+            return ModelItem(summary: "A long update about the tournament.", kind: "info", needs_action: false, deadline: "", facts: facts)
+        }
+        if m.text.contains("WRONGDAY") {
+            return ModelItem(summary: "The team plays in a tournament with the blue jerseys.", kind: "schedule_change", needs_action: false, deadline: "2026-11-25", facts: [])
         }
         if m.text.contains("INVENTME") {
             return ModelItem(summary: "Sage asks for a response by Friday 2026-11-20.", kind: "request", needs_action: true, deadline: "2026-11-20", facts: ["respond by Friday", m.text + " on Wednesday"])

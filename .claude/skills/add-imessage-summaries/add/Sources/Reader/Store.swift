@@ -91,6 +91,8 @@ struct Record: Encodable {
     let needs_action: Bool
     let deadline: String?
     let summary: String
+    /// True when the summary is the message itself, quoted (12 words or fewer, up to 80 characters).
+    let quoted: Bool
     let facts: [String]
     let attachments: String
     let status: String
