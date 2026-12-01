@@ -42,7 +42,7 @@ import {
 } from './db/coordination.js';
 import { getHostInstanceId } from './host-instance.js';
 import { getDb, hasTable } from './db/connection.js';
-import { getRunningSessions, getSession } from './db/sessions.js';
+import { clearStaleContainerStatus, getRunningSessions, getSession } from './db/sessions.js';
 import { getSessionDriver, isSessionEventsDriver } from './drivers/index.js';
 import type { SupervisedHandle, SupervisedSnapshot } from './drivers/session-events.js';
 import { GROUP_FOLDER_LABEL, labelValueLegal, specInvalid } from './drivers/types.js';
@@ -925,10 +925,14 @@ export async function adoptRunningSessions(): Promise<{ adopted: number; stopped
 
   let adopted = 0;
   let stopped = 0;
-  // Sessions whose container is left running without this process adopting
-  // it (claim write failed, or another live process holds the claim). Their
-  // `container_status` is still true, so the reconcile below must skip them.
+  // Sessions whose container may still be running without this process
+  // adopting it (claim write failed, a live peer holds the claim, or its
+  // teardown failed). Their `container_status` may still be true, so the
+  // reconcile below must skip them.
   const liveUnadopted = new Set<string>();
+  const keepIfStopFails = (sessionId: string | undefined) => () => {
+    if (sessionId) liveUnadopted.add(sessionId);
+  };
   for (const { handle, phase } of snapshots) {
     const session = handle.key.sessionId ? await getSession(handle.key.sessionId) : undefined;
     const agentGroup = session ? await getAgentGroup(session.agent_group_id) : undefined;
@@ -937,7 +941,7 @@ export async function adoptRunningSessions(): Promise<{ adopted: number; stopped
     // no per-handle status() round trip. `stop()` on a corpse is still full
     // teardown — a self-exited runtime needs its residue cleaned up.
     if (!session || !agentGroup || session.status !== 'active' || phase !== 'running') {
-      await handle.stop('orphan-at-startup').catch(() => {});
+      await handle.stop('orphan-at-startup').catch(keepIfStopFails(handle.key.sessionId));
       stopped += 1;
       continue;
     }
@@ -980,7 +984,7 @@ export async function adoptRunningSessions(): Promise<{ adopted: number; stopped
       });
     } catch (err) {
       log.error('Gateway could not adopt running session; stopping it', { sessionId: session.id, err });
-      await handle.stop('gateway-adoption-failed').catch(() => {});
+      await handle.stop('gateway-adoption-failed').catch(keepIfStopFails(session.id));
       await releaseClaimQuietly(session.id, claimIncarnation);
       stopped += 1;
       continue;
@@ -1021,19 +1025,25 @@ export async function adoptRunningSessions(): Promise<{ adopted: number; stopped
   // container exited while no host was watching (so no exit handler recorded
   // it), or was just stopped above as an orphan. Left alone it never clears —
   // the sweep closes spent sessions without touching `container_status` — and
-  // delivery keeps polling it (`getRunningSessions`).
-  const self = getHostInstanceId();
-  for (const row of await getRunningSessions()) {
-    if (isContainerRunning(row.id) || liveUnadopted.has(row.id)) continue;
-    // A live peer process may be mid-spawn for this session: not ours to clear.
-    const claimedBy = (await getSessionClaim(row.id))?.claimed_by;
-    if (claimedBy && claimedBy !== self && (await getLiveHostInstance(claimedBy, new Date().toISOString()))) continue;
-    await markContainerStopped(row.id);
-    log.info('Cleared stale container status at startup', {
-      sessionId: row.id,
-      containerStatus: row.container_status,
-    });
+  // delivery keeps polling it (`getRunningSessions`). The write itself skips a
+  // row a live peer has claimed (it may be mid-spawn), in the same statement as
+  // the check. Fail-soft like the listing above: a stale row costs a wasted
+  // poll, a failed startup costs every session.
+  /* eslint-disable no-catch-all/no-catch-all -- fail soft: never block startup on bookkeeping */
+  try {
+    const self = claimantId();
+    for (const row of await getRunningSessions()) {
+      if (isContainerRunning(row.id) || liveUnadopted.has(row.id)) continue;
+      if (!(await clearStaleContainerStatus(row.id, self, new Date().toISOString()))) continue;
+      log.info('Cleared stale container status at startup', {
+        sessionId: row.id,
+        containerStatus: row.container_status,
+      });
+    }
+  } catch (err) {
+    log.warn('Failed to clear stale container statuses at startup', { err });
   }
+  /* eslint-enable no-catch-all/no-catch-all */
 
   return { adopted, stopped };
 }

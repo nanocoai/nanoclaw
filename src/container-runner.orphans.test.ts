@@ -214,4 +214,19 @@ describe('adoptRunningSessions: stale container_status', () => {
     await adoptRunningSessions();
     expect(await containerStatus('sess-1')).toBe('running');
   });
+
+  it('keeps the status when an orphan teardown fails, since the container may still run', async () => {
+    await getDb().run("UPDATE sessions SET status = 'closed' WHERE id = ?", 'sess-1');
+    const { handle, stop } = fakeHandle('sess-1');
+    stop.mockRejectedValueOnce(new Error('docker stop failed'));
+    snapshots.push({ handle, phase: 'running' } as SupervisedSnapshot);
+    expect((await adoptRunningSessions()).stopped).toBe(1);
+    expect(await containerStatus('sess-1')).toBe('running');
+  });
+
+  it('does not block startup when the stale-status pass fails', async () => {
+    await getDb().run('DROP TABLE session_claims');
+    await expect(adoptRunningSessions()).resolves.toEqual({ adopted: 0, stopped: 0 });
+    expect(await containerStatus('sess-1')).toBe('running');
+  });
 });
