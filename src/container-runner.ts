@@ -42,7 +42,7 @@ import {
 } from './db/coordination.js';
 import { getHostInstanceId } from './host-instance.js';
 import { getDb, hasTable } from './db/connection.js';
-import { getSession } from './db/sessions.js';
+import { getRunningSessions, getSession } from './db/sessions.js';
 import { getSessionDriver, isSessionEventsDriver } from './drivers/index.js';
 import type { SupervisedHandle, SupervisedSnapshot } from './drivers/session-events.js';
 import { GROUP_FOLDER_LABEL, labelValueLegal, specInvalid } from './drivers/types.js';
@@ -925,6 +925,10 @@ export async function adoptRunningSessions(): Promise<{ adopted: number; stopped
 
   let adopted = 0;
   let stopped = 0;
+  // Sessions whose container is left running without this process adopting
+  // it (claim write failed, or another live process holds the claim). Their
+  // `container_status` is still true, so the reconcile below must skip them.
+  const liveUnadopted = new Set<string>();
   for (const { handle, phase } of snapshots) {
     const session = handle.key.sessionId ? await getSession(handle.key.sessionId) : undefined;
     const agentGroup = session ? await getAgentGroup(session.agent_group_id) : undefined;
@@ -954,11 +958,13 @@ export async function adoptRunningSessions(): Promise<{ adopted: number; stopped
         err,
       });
       pendingAdoptions.add(session.id);
+      liveUnadopted.add(session.id);
       continue;
     }
     /* eslint-enable no-catch-all/no-catch-all */
     if (claimIncarnation === null) {
       log.warn('Session adoption skipped — another live host process holds the claim', { sessionId: session.id });
+      liveUnadopted.add(session.id);
       continue;
     }
     pendingAdoptions.delete(session.id);
@@ -1010,6 +1016,24 @@ export async function adoptRunningSessions(): Promise<{ adopted: number; stopped
   }
 
   await honorPendingStopIntents();
+
+  // A row still marked running or idle with no live runtime here is stale: its
+  // container exited while no host was watching (so no exit handler recorded
+  // it), or was just stopped above as an orphan. Left alone it never clears —
+  // the sweep closes spent sessions without touching `container_status` — and
+  // delivery keeps polling it (`getRunningSessions`).
+  const self = getHostInstanceId();
+  for (const row of await getRunningSessions()) {
+    if (isContainerRunning(row.id) || liveUnadopted.has(row.id)) continue;
+    // A live peer process may be mid-spawn for this session: not ours to clear.
+    const claimedBy = (await getSessionClaim(row.id))?.claimed_by;
+    if (claimedBy && claimedBy !== self && (await getLiveHostInstance(claimedBy, new Date().toISOString()))) continue;
+    await markContainerStopped(row.id);
+    log.info('Cleared stale container status at startup', {
+      sessionId: row.id,
+      containerStatus: row.container_status,
+    });
+  }
 
   return { adopted, stopped };
 }
