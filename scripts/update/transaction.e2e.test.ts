@@ -1406,16 +1406,15 @@ describe('update-nanoclaw transaction end to end', () => {
     expect(state.phase).toBe('cutover');
   });
 
-  it('a snapshot that fails midway on a RETRY never lets the automatic rollback restore a partial copy', async () => {
+  it('a retried cutover that cannot finish its own snapshot leaves live state alone (#4605)', async () => {
     const fixture = createForkFixture();
     previousUpdateDir = process.env.NANOCLAW_UPDATE_DIR;
     process.env.NANOCLAW_UPDATE_DIR = temp('nanoclaw-update-state-');
 
     // Attempt 1: target build fails AND the rollback health-check refuses, so
-    // the phase stays `validated` with a COMPLETE snapshot on disk — the
-    // state a second attempt starts from.
+    // the phase stays `validated` with a complete snapshot and its entry list.
     let failTargetBuild = true;
-    const { runtime } = fakeRuntime(fixture.install, { health: [false, true] });
+    const { runtime, events } = fakeRuntime(fixture.install, { health: [false, true] });
     const baseRun = runtime.runner.run.bind(runtime.runner);
     runtime.runner.run = (command, args, cwd = fixture.install) => {
       if (command === 'pnpm' && args[1] === 'build' && failTargetBuild) {
@@ -1428,33 +1427,36 @@ describe('update-nanoclaw transaction end to end', () => {
 
     let state = prepareUpdate({ projectRoot: fixture.install, upstreamRef: 'upstream/main' }, runtime);
     state = await validateUpdate(fixture.install, state.id, runtime);
-    await expect(cutoverUpdate(fixture.install, state.id, runtime)).rejects.toThrow();
+    await expect(cutoverUpdate(fixture.install, state.id, runtime)).rejects.toThrow('target build failed');
     state = loadState(fixture.install, state.id);
     expect(state.phase).toBe('validated');
+    expect(state.snapshot).toHaveLength(6);
+    expect(fs.readFileSync(path.join(fixture.install, 'data/v2.db'), 'utf8')).toBe('old-schema');
 
-    // Attempt 2's snapshot dies midway: an unreadable file that sorts BEFORE
-    // v2.db makes copyEntry throw with the copy incomplete. The persisted
-    // state still carries attempt 1's entry list, so the failure path will
-    // run an automatic rollback — which must see a COMPLETE snapshot.
+    // The old service keeps running and mutates live state before the retry.
+    fs.writeFileSync(path.join(fixture.install, 'data/v2.db'), 'newer-live-state');
     failTargetBuild = false;
-    write(fixture.install, 'data/aaa-unreadable', 'secret');
-    fs.chmodSync(path.join(fixture.install, 'data/aaa-unreadable'), 0o000);
-    try {
-      await expect(cutoverUpdate(fixture.install, state.id, runtime)).rejects.toThrow(/EACCES|permission denied/i);
 
-      // Live mutable state survived: the rollback restored the re-instated
-      // complete prior snapshot, not the partial one.
-      expect(fs.readFileSync(path.join(fixture.install, 'data/v2.db'), 'utf8')).toBe('old-schema');
-      state = loadState(fixture.install, state.id);
-      const snapshotDb = path.join(state.transactionRoot, 'snapshot', 'data/v2.db');
-      expect(fs.existsSync(snapshotDb)).toBe(true);
-      expect(fs.existsSync(path.join(state.transactionRoot, 'snapshot.prev'))).toBe(false);
+    // Attempt 2's snapshot dies before it can replace the previous one.
+    const copyFile = fs.copyFileSync;
+    vi.spyOn(fs, 'copyFileSync').mockImplementation((source, destination, mode) => {
+      if (String(destination).startsWith(path.join(state.transactionRoot, 'snapshot.new'))) {
+        throw Object.assign(new Error('ENOSPC: no space left on device'), { code: 'ENOSPC' });
+      }
+      copyFile(source, destination, mode);
+    });
+    const beforeRetry = events.length;
+    try {
+      await expect(cutoverUpdate(fixture.install, state.id, runtime)).rejects.toThrow('ENOSPC');
     } finally {
-      // A successful rollback legitimately removes the planted file (the
-      // prior snapshot never contained it); re-chmod only if it survived.
-      const planted = path.join(fixture.install, 'data/aaa-unreadable');
-      if (fs.existsSync(planted)) fs.chmodSync(planted, 0o644);
+      vi.restoreAllMocks();
     }
+
+    expect(fs.readFileSync(path.join(fixture.install, 'data/v2.db'), 'utf8')).toBe('newer-live-state');
+    state = loadState(fixture.install, state.id);
+    expect(state.phase).toBe('validated');
+    expect(events.slice(beforeRetry).at(-1)).toBe('service start');
+    expect(exec(fixture.install, 'git', ['rev-parse', 'HEAD'])).toBe(fixture.originalHead);
   });
 });
 

@@ -1017,9 +1017,15 @@ export async function cutoverUpdate(
   // replacement, so the drain (which stops the labeled set itself) is
   // race-free. If it fails the catch below restarts the old service.
   await runtime.stopService(state.service);
+  // A retry can inherit snapshot entries from an earlier attempt whose
+  // rollback failed. Automatic rollback is safe only once this attempt
+  // completes its own snapshot; before then the live tree is untouched and
+  // the old service can simply restart.
+  let tookSnapshot = false;
   try {
     await runtime.drainContainers(state.projectRoot);
     state.snapshot = createSnapshot(state);
+    tookSnapshot = true;
     saveState(state);
     git(runtime, state.projectRoot, ['reset', '--hard', state.targetHead]);
     // From the live checkout, now exactly the validated commit, and before
@@ -1035,7 +1041,7 @@ export async function cutoverUpdate(
   } catch (err) {
     state.lastError = err instanceof Error ? err.message : String(err);
     saveState(state);
-    if (state.snapshot) await rollbackAfter(err, state, runtime);
+    if (tookSnapshot) await rollbackAfter(err, state, runtime);
     else if (state.service.active) runtime.startService(state.service, state.projectRoot);
     throw err;
   }
