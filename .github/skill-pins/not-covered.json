@@ -84,6 +84,12 @@
       "kind": "version",
       "source": ".claude/skills/add-onecli/versions.json",
       "why": "read by the skill's own scripts; Dependabot does not read versions.json"
+    },
+    {
+      "pin": "requirements.txt",
+      "kind": "pip manifest",
+      "source": ".claude/skills/add-webrouter-tool/requirements.txt",
+      "why": "Dependabot can read this file itself (package-ecosystem pip); not configured"
     }
   ]
 }
