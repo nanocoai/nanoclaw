@@ -18,8 +18,9 @@
 #     whatever answers on loopback.
 set -euo pipefail
 umask 077
-IMAGE=${PROTON_BRIDGE_IMAGE:-nanoclaw-proton-bridge:latest}
-VOLUME=${PROTON_BRIDGE_VOLUME:-nanoclaw-proton-bridge}
+# The names owner-check.sh checks, so the vault read is the one it passed.
+VOLUME=${PROTON_BRIDGE_NAME:-nanoclaw-proton-bridge}
+IMAGE=$VOLUME:latest
 ENV_FILE=.env
 CERT=store/proton-mail/bridge-cert.pem
 REREAD=

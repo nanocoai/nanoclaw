@@ -193,6 +193,12 @@ printf '%s\\n' "$val"
     expect(r.status).toBe(0);
     expect(r.stdout).toBe(`${KEY}=${project.slug}\n`);
     expect(r.stderr).toContain('taking it over');
+    // It sticks (a volume cannot be relabelled), for that owner and this checkout only.
+    expect(run(all('deadbeef')).status).toBe(0);
+    expect(run(all('0ther000')).status).toBe(3);
+    expect(run({ ...all('deadbeef'), NANOCLAW_INSTALL_ID: 'a-copy' }).status).toBe(3);
+    rmSync(join(project.root, 'store'), { recursive: true, force: true });
+    expect(run(all('deadbeef')).status).toBe(3);
   });
 
   it('refuses when docker cannot be asked, instead of treating everything as absent', () => {
@@ -541,7 +547,8 @@ case "$*" in *"secrets password") printf '%s\\n' '${password}';; *) echo not-a-c
   it('a --reread that cannot read the vault keeps the old password', () => {
     const env = `PROTON_MAIL_BRIDGE_PASSWORD=${OLD}\n`;
     const r = store('mine', env, ['--reread'], 'short');
-    expect(r.status).not.toBe(0);
+    expect(r.status).toBe(1);
+    expect(r.stderr).toContain('could not read the bridge password');
     expect(r.env).toBe(env);
   });
 });
@@ -554,7 +561,7 @@ describe('what only the user can decide', () => {
   });
 
   it('a refusal tells an agent to stop and ask, not to adopt', () => {
-    expect(readFileSync(ownerCheck, 'utf8')).toMatch(/Agents: stop here and tell the user/);
+    expect(readFileSync(ownerCheck, 'utf8')).toMatch(/Agents: tell the user\. When setting up, stop here/);
     expect(skill).toMatch(/\*\*If the check refuses, stop\*\*/);
     expect(remove).toMatch(/An agent never sets it on its own/);
   });

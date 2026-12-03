@@ -22,7 +22,9 @@
 # "no such object" (daemon down, socket denied) stop the caller too.
 #
 # PROTON_BRIDGE_ADOPT=1 takes over a Bridge whose owner no longer exists (the
-# checkout was moved or deleted). Then re-run Run Bridge to relabel it. Only the
+# checkout was moved or deleted). Docker cannot relabel a volume or network, so
+# the old owner is noted in store/proton-mail/adopted-owners, for this checkout's
+# slug only: later checks pass without the override. Only the
 # user can say that it is gone (the label is a hash of its path), so an agent
 # sets this only after they have said so.
 #
@@ -31,6 +33,7 @@
 set -euo pipefail
 NAME=${PROTON_BRIDGE_NAME:-nanoclaw-proton-bridge}
 NETWORK=${PROTON_BRIDGE_NETWORK:-nanoclaw-mail}
+ADOPTED=store/proton-mail/adopted-owners
 KEY=nanoclaw-proton-owner
 
 if [[ -n "${NANOCLAW_INSTALL_ID:-}" ]]; then
@@ -60,13 +63,17 @@ configured_here() {
   grep -Eq '^PROTON_MAIL_BRIDGE_PASSWORD=.+' .env 2>/dev/null
 }
 
-refuse() {
-  echo "owner-check: $1" >&2
+refuse() { # owner reason
+  # A copy of this checkout carries the file too, but has another slug.
+  grep -Fqx "$mine $1" "$ADOPTED" 2>/dev/null && return 0
+  echo "owner-check: $2" >&2
   if [[ "${PROTON_BRIDGE_ADOPT:-}" == 1 ]]; then
     echo "owner-check: PROTON_BRIDGE_ADOPT=1 — taking it over for this checkout ($mine)." >&2
+    mkdir -p "$(dirname "$ADOPTED")"
+    printf '%s %s\n' "$mine" "$1" >>"$ADOPTED"
     return 0
   fi
-  echo "owner-check: one Proton Mail Bridge serves one checkout. Remove Proton Mail from that checkout first (its REMOVE.md), or keep using it there. Agents: stop here and tell the user; run no later step of the skill. Only the user can say whether that checkout is gone (moved or deleted). If they confirm it is, PROTON_BRIDGE_ADOPT=1 takes over its Bridge, with the Proton login in it." >&2
+  echo "owner-check: one Proton Mail Bridge serves one checkout. Remove Proton Mail from that checkout first (its REMOVE.md), or keep using it there. Agents: tell the user. When setting up, stop here; when removing, REMOVE.md says how to carry on. Only the user can say whether that checkout is gone (moved or deleted). If they confirm it is, PROTON_BRIDGE_ADOPT=1 takes over its Bridge, with the Proton login in it." >&2
   exit 3
 }
 
@@ -84,9 +91,9 @@ check() { # kind name format
     "$mine") return 0 ;;
     "" | "<no value>")
       configured_here && return 0
-      refuse "the $1 '$2' predates ownership labels and this checkout's .env has no Proton Mail Bridge setup, so it belongs to another checkout."
+      refuse unlabelled "the $1 '$2' predates ownership labels and this checkout's .env has no Proton Mail Bridge setup, so it belongs to another checkout."
       ;;
-    *) refuse "the $1 '$2' belongs to another NanoClaw checkout on this host (install $owner; this one is $mine)." ;;
+    *) refuse "$owner" "the $1 '$2' belongs to another NanoClaw checkout on this host (install $owner; this one is $mine)." ;;
   esac
 }
 
