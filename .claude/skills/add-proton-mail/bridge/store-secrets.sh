@@ -58,19 +58,17 @@ else
   [[ $pw =~ ^[A-Za-z0-9+/_-]{20,}$ ]] || { echo "could not read the bridge password from the vault" >&2; exit 1; }
   if grep -q '^PROTON_MAIL_BRIDGE_PASSWORD=' "$ENV_FILE"; then
     # The old line goes only now that the new password is in hand, and .env
-    # (other secrets live there) is replaced whole, by a finished file.
-    new=$(mktemp "$ENV_FILE.XXXXXX")
+    # (other secrets live there) is replaced whole, by a finished file beside
+    # it: beside the real file when .env is a symlink, which stays one.
+    target=$ENV_FILE
+    if [[ -L "$ENV_FILE" ]]; then target=$(readlink -f "$ENV_FILE"); fi
+    new=$(mktemp "$target.XXXXXX")
     if ! PW=$pw awk '/^PROTON_MAIL_BRIDGE_PASSWORD=/ { if (!done++) print "PROTON_MAIL_BRIDGE_PASSWORD=" ENVIRON["PW"]; next } { print }' "$ENV_FILE" >"$new"; then
       rm -f -- "${new:?}"
       echo "could not rewrite $ENV_FILE — left as it was" >&2
       exit 1
     fi
-    if [[ -L "$ENV_FILE" ]]; then
-      cat "$new" >"$ENV_FILE"
-      rm -f -- "${new:?}"
-    else
-      mv -f -- "$new" "$ENV_FILE"
-    fi
+    mv -f -- "$new" "$target"
   else
     append PROTON_MAIL_BRIDGE_PASSWORD "$pw"
   fi

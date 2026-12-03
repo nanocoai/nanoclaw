@@ -8,6 +8,8 @@ import {
   chmodSync,
   copyFileSync,
   existsSync,
+  linkSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -493,7 +495,7 @@ describe('store-secrets.sh and the owner check', () => {
   const OLD = 'old'.repeat(8);
   const NEW = 'new'.repeat(8);
   /** A checkout whose docker answers inspect with `owner` and the vault read with `password`; returns what it did. */
-  function store(owner: string | undefined, envFile: string, args: string[] = [], password = NEW) {
+  function store(owner: string | undefined, envFile: string, args: string[] = [], password = NEW, symlinked = false) {
     const project = scratchProject();
     const bin = mkdtempSync(join(tmpdir(), 'pm-store-bin-'));
     const reads = join(bin, 'reads');
@@ -508,7 +510,12 @@ case "$*" in *"secrets password") printf '%s\\n' '${password}';; *) echo not-a-c
     );
     chmodSync(join(bin, 'docker'), 0o755);
     try {
-      writeFileSync(join(project.root, '.env'), envFile);
+      const envPath = join(project.root, '.env');
+      const real = symlinked ? join(bin, 'real.env') : envPath;
+      writeFileSync(real, envFile);
+      if (symlinked) symlinkSync(real, envPath);
+      // A second name for the file as it was: it changes only if the file is written in place.
+      linkSync(real, join(bin, 'before.env'));
       const r = spawnSync('bash', [join(skillDir, 'bridge', 'store-secrets.sh'), ...args], {
         cwd: project.root,
         encoding: 'utf8',
@@ -517,7 +524,9 @@ case "$*" in *"secrets password") printf '%s\\n' '${password}';; *) echo not-a-c
       return {
         ...r,
         read: existsSync(reads),
-        env: readFileSync(join(project.root, '.env'), 'utf8'),
+        env: readFileSync(envPath, 'utf8'),
+        before: readFileSync(join(bin, 'before.env'), 'utf8'),
+        linked: lstatSync(envPath).isSymbolicLink(),
         stored: existsSync(join(project.root, 'store')),
       };
     } finally {
@@ -542,6 +551,18 @@ case "$*" in *"secrets password") printf '%s\\n' '${password}';; *) echo not-a-c
     const r = store(undefined, env, ['--reread']);
     expect(r.env).toBe(`A=1\nPROTON_MAIL_BRIDGE_PASSWORD=${NEW}\nB=2\n`);
     expect(r.stdout + r.stderr).not.toContain(NEW);
+  });
+
+  it('--reread never writes over .env in place, also when it is a symlink, which stays one', () => {
+    const env = `A=1\nPROTON_MAIL_BRIDGE_PASSWORD=${OLD}\n`;
+    for (const symlinked of [false, true]) {
+      const r = store('mine', env, ['--reread'], NEW, symlinked);
+      expect(r).toMatchObject({
+        env: `A=1\nPROTON_MAIL_BRIDGE_PASSWORD=${NEW}\n`,
+        before: env,
+        linked: symlinked,
+      });
+    }
   });
 
   it('a --reread that cannot read the vault keeps the old password', () => {
