@@ -28,6 +28,7 @@ import {
   type Logger,
   type Message as ChatMessage,
 } from 'chat';
+import { getGatewayWebhookPort } from '../config.js';
 import { log } from '../log.js';
 import { SqliteStateAdapter } from '../state-sqlite.js';
 import { registerWebhookAdapter } from '../webhook-server.js';
@@ -870,6 +871,7 @@ export function createChatSdkBridge(config: ChatSdkBridgeConfig): ChannelAdapter
   let state: SqliteStateAdapter;
   let setupConfig: ChannelSetup;
   let gatewayAbort: AbortController | null = null;
+  let gatewayServer: http.Server | null = null;
 
   async function messageToInbound(
     message: ChatMessage,
@@ -1109,7 +1111,9 @@ export function createChatSdkBridge(config: ChatSdkBridgeConfig): ChannelAdapter
         gatewayAbort = new AbortController();
 
         // Start local HTTP server to receive forwarded Gateway events (including interactions)
-        const webhookUrl = await startLocalWebhookServer(gatewayAdapter, config.botToken, resolveClick);
+        const local = await startLocalWebhookServer(gatewayAdapter, config.botToken, resolveClick);
+        gatewayServer = local.server;
+        const webhookUrl = local.url;
 
         // Exponential backoff capped at 1h. Without this, an unrecoverable
         // failure (e.g., TokenInvalid) restarts ~10×/sec and Discord's
@@ -1386,6 +1390,8 @@ export function createChatSdkBridge(config: ChatSdkBridgeConfig): ChannelAdapter
 
     async teardown() {
       gatewayAbort?.abort();
+      gatewayServer?.close();
+      gatewayServer = null;
       await chat.shutdown();
       log.info('Chat SDK bridge shut down', { adapter: adapter.name });
     },
@@ -1525,13 +1531,15 @@ function removeButtonsAfter(edit: Promise<unknown>, removeButtons: () => void): 
  *
  * Loopback is not a trust boundary, so only our own Gateway listener may post
  * here: it sends the bot token in x-discord-gateway-token on every forward.
+ * Port: GATEWAY_WEBHOOK_PORT, default 0 (any free port). A fixed port lets a
+ * host firewall allow it; it serves one Gateway adapter per process.
  */
 function startLocalWebhookServer(
   adapter: GatewayAdapter,
   botToken: string | undefined,
   resolveClick: ResolveClick,
-): Promise<string> {
-  return new Promise((resolve) => {
+): Promise<{ url: string; server: http.Server }> {
+  return new Promise((resolve, reject) => {
     const server = http.createServer((req, res) => {
       if (!gatewayTokenMatches(req.headers['x-discord-gateway-token'], botToken)) {
         res.writeHead(401, { 'Content-Type': 'application/json' });
@@ -1555,11 +1563,12 @@ function startLocalWebhookServer(
       });
     });
 
-    server.listen(0, '127.0.0.1', () => {
+    server.once('error', reject);
+    server.listen(getGatewayWebhookPort(), '127.0.0.1', () => {
       const addr = server.address() as { port: number };
       const url = `http://127.0.0.1:${addr.port}/webhook`;
       log.info('Local webhook server started', { port: addr.port });
-      resolve(url);
+      resolve({ url, server });
     });
   });
 }
