@@ -86,7 +86,7 @@ function buildReadingSection(): string {
     '',
     '- `<message>` — the message you are answering. `<dm-history>` and `<channel-history>` are this thread\'s own earlier timeline.',
     '- Any other tagged block carries an `about` attribute that says what it holds.',
-    '- `<cross-session-context>` — a copy of something from elsewhere in this conversation: another thread, or a message you or a scheduled task posted here. Its `from` says where; `sender="you"` marks your own. If you can\'t tell whether the current message refers to it or to this thread, ask.',
+    '- `<cross-session-context>` — a copy of something from elsewhere in this conversation: another thread, or a message you or a scheduled task posted here. Its `from` says where; `sender="you"` marks your own. If you can\'t tell whether the current message refers to it or to this thread, ask. Use it only when the current message refers to it: never mention, summarize or act on another thread\'s work unprompted.',
   ].join('\n');
 }
 
