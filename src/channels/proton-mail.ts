@@ -144,6 +144,12 @@ const CARD_TTL_MS = 7 * 24 * 60 * 60_000;
 const ATTACHMENT_MAX_BYTES = 15 * 1024 * 1024;
 const ATTACHMENTS_TOTAL_MAX_BYTES = 25 * 1024 * 1024;
 const MESSAGE_MAX_BYTES = 40 * 1024 * 1024;
+/**
+ * Proton's limits on one outgoing mail's attachments (25 MB in all, 100 files).
+ * Over either, Bridge uploads the files one by one until Proton refuses the mail.
+ */
+const OUTGOING_FILES_MAX_BYTES = 25 * 1024 * 1024;
+const OUTGOING_FILES_MAX = 100;
 const BODY_MAX_CHARS = 50_000;
 const SUBJECT_MAX_CHARS = 300;
 /** RFC 5322 caps a header line at 998 characters; a real Message-ID is far shorter. */
@@ -2287,6 +2293,15 @@ registerChannelAdapter('proton-mail', {
       files: Array<{ filename: string; content: Buffer }> = [],
       opts: SendOptions = {},
     ): Promise<string | undefined> {
+      const bytes = files.reduce((sum, f) => sum + f.content.length, 0);
+      if (files.length > OUTGOING_FILES_MAX || bytes > OUTGOING_FILES_MAX_BYTES) {
+        // Throw rather than send part of it: core records the mail as failed.
+        throw new Error(
+          `Proton Mail: attachments over Proton's limit — ${files.length} files, ` +
+            `${Math.ceil((bytes / (1024 * 1024)) * 10) / 10} MB; one mail takes ${OUTGOING_FILES_MAX} files and ` +
+            `${OUTGOING_FILES_MAX_BYTES / (1024 * 1024)} MB in all`,
+        );
+      }
       const addr = normalizeAddress(to);
       const own = opts.thread === 'own';
       const thread = own ? undefined : state.threads[addr];

@@ -3010,3 +3010,32 @@ describe('review 5 of #4218', () => {
     }, 30_000);
   });
 });
+
+describe("attachments over Proton's limit", () => {
+  const MB = 1024 * 1024;
+  const file = (n: number, size: number) => ({ filename: `f${n}.pdf`, data: Buffer.alloc(size) });
+  const reply = (files: ReturnType<typeof file>[]) => ({ kind: 'chat', content: { text: 'Here they are.' }, files });
+
+  it('a mail over 25 MB in all is refused before it is sent, and the error says why', async () => {
+    const { adapter } = await start();
+    await expect(adapter.deliver(OWNER, null, reply([file(1, 13 * MB), file(2, 12 * MB + 1)]))).rejects.toThrow(
+      /2 files, 25\.1 MB; one mail takes 100 files and 25 MB in all/,
+    );
+    expect(h.sent).toHaveLength(0);
+  });
+
+  it('a mail with more than 100 files is refused', async () => {
+    const { adapter } = await start();
+    const files = Array.from({ length: 101 }, (_, n) => file(n, 1));
+    await expect(adapter.deliver(OWNER, null, reply(files))).rejects.toThrow(/101 files/);
+    expect(h.sent).toHaveLength(0);
+  });
+
+  it('a mail at both limits is sent whole', async () => {
+    const { adapter } = await start();
+    const files = [file(0, 25 * MB - 99), ...Array.from({ length: 99 }, (_, n) => file(n + 1, 1))];
+    await adapter.deliver(OWNER, null, reply(files));
+    expect(h.sent).toHaveLength(1);
+    expect(h.sent[0].attachments).toHaveLength(100);
+  });
+});
