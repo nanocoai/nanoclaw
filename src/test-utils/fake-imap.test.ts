@@ -5,7 +5,7 @@
  */
 import { describe, expect, it } from 'vitest';
 
-import { FakeImapServer, resolveSequenceSet } from './fake-imap.js';
+import { FakeImapServer, headerBlock, resolveSequenceSet } from './fake-imap.js';
 
 describe('resolveSequenceSet (RFC 9051 §9 sequence-set)', () => {
   const uids = [2, 3, 5, 9];
@@ -163,6 +163,22 @@ describe('FakeImapServer', () => {
     });
     await expect(c3.fetchOne('1', { source: true }, { uid: true })).rejects.toThrow(/Connection not available/);
     expect(c3.usable).toBe(false);
+  });
+
+  it('the header block ends at the first blank line, whichever line endings the body has', () => {
+    expect(headerBlock(Buffer.from('A: 1\n\nbody\r\n\r\nmore')).toString()).toBe('A: 1\n\n');
+    expect(headerBlock(Buffer.from('A: 1\r\n\r\nbody\n\nmore')).toString()).toBe('A: 1\r\n\r\n');
+    expect(headerBlock(Buffer.from('A: 1')).toString()).toBe('A: 1');
+  });
+
+  it('a connection dropped after the last row fails the listing too', async () => {
+    const server = new FakeImapServer();
+    server.deliver(src('a'));
+    const c = await open(server);
+    const listing = async () => {
+      for await (const _ of c.fetch('1:*', { uid: true }, { uid: true })) server.dropConnection();
+    };
+    await expect(listing()).rejects.toThrow(/Connection not available/);
   });
 
   it('refuses any command while a fetch iterator is open, as imapflow would deadlock, and records it', async () => {

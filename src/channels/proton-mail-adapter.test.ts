@@ -6,7 +6,7 @@
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { FakeImapServer } from '../test-utils/fake-imap.js';
 
@@ -23,6 +23,8 @@ const h = vi.hoisted(() => ({
   sendFail: false,
   /** SMTP accepts the mail and never answers: the process "stops" mid-send. */
   sendHang: false,
+  /** When set, the next mail out waits for it: an SMTP server slow to answer. */
+  sendGate: undefined as undefined | Promise<void>,
   /** Whether the sender's DM is wired to an agent (approved). */
   wired: true,
   /** Per-address overrides of `wired`: core approved or denied that address. */
@@ -106,6 +108,7 @@ vi.mock('nodemailer', () => ({
       opts,
       sendMail: async (m: any) => {
         if (h.sendHang) return new Promise(() => {});
+        if (h.sendGate) await h.sendGate;
         if (h.sendFail) throw new Error('SMTP down');
         h.sent.push(m);
         return { messageId: `<out-${++h.nextId}@bridge.example>` };
@@ -287,6 +290,7 @@ beforeEach(() => {
   h.nextId = 0;
   h.sendFail = false;
   h.sendHang = false;
+  h.sendGate = undefined;
   h.wired = true;
   h.settled = {};
   h.stall = { html: 0, parse: 0 };
@@ -311,6 +315,11 @@ afterEach(async () => {
   // No command was issued while a fetch listing was open: imapflow would
   // deadlock there, and the adapter swallows a failed \Seen.
   expect(h.server.protocolErrors).toEqual([]);
+});
+
+afterAll(() => {
+  vi.mocked(process.cwd).mockRestore();
+  fs.rmSync(SCRATCH, { recursive: true, force: true });
 });
 
 describe('sender identity', () => {
@@ -480,6 +489,26 @@ describe('approval card lifecycle', () => {
       const uid = await t.arrive(approveReply(id));
       return { ...t, id, uid, card: () => Object.values<any>(readState().cards)[0] };
     };
+
+    it('a stop before core says: after the restart the card can be answered again', async () => {
+      const t = await answered(() => new Promise(() => {}));
+      expect(t.card()).toMatchObject({ unsettled: true, answeredAt: expect.any(String) });
+      await t.adapter.teardown();
+      vi.resetModules();
+      h.outcome = async () => 'accepted';
+      const second = await start();
+      await second.arrive(approveReply(t.id));
+      expect(second.calls.action).toHaveLength(1);
+      expect(h.sent.at(-1).text).toMatch(/^Reply received/);
+      // Settled: a further restart does not open it again.
+      expect(t.card().unsettled).toBeUndefined();
+      await second.adapter.teardown();
+      vi.resetModules();
+      const third = await start();
+      await third.arrive(approveReply(t.id));
+      expect(third.calls.action).toHaveLength(0);
+      expect(h.sent.at(-1).text).toMatch(/already answered/);
+    });
 
     it('accepted: acknowledged, and a later reply is already answered', async () => {
       const t = await answered(async () => 'accepted');
@@ -1065,6 +1094,80 @@ describe('IMAP cursor, restarts and UIDVALIDITY (fake IMAP server)', () => {
     expect(second.calls.inbound.map((m) => [m.id, m.content.text])).toEqual([['proton-mail-2-3', 'new']]);
   });
 
+  it('renumbered while a mail is being handled: no other mail’s body under its headers, and the new cursor stands', async () => {
+    const { calls, arrive } = await start();
+    await arrive(mail({ body: 'first' }));
+    const off = h.server.intercept('fetchOne', ([uid, query]: unknown[]) => {
+      if (uid !== '2' || !(query as { headers?: boolean }).headers) return;
+      off();
+      // Once the headers are out: 'second' becomes UID 1 and 'third' UID 2, and the adapter reconnects.
+      queueMicrotask(() => {
+        h.server.expunge(1);
+        h.server.renumber();
+        vi.advanceTimersByTime(5_000);
+      });
+    });
+    h.server.deliver(mail({ body: 'second' }), { notify: false });
+    h.server.deliver(mail({ body: 'third' }));
+    await waitFor(() => readState().uidValidity === 2);
+    expect(calls.inbound.map((m) => m.content.text)).toEqual(['first']);
+    expect(readState()).toMatchObject({ lastUid: 2, retry: {} });
+    expect(flagged()).toEqual([[1, ['\\Seen']]]);
+    // UID 3 was also listed under the old numbering; the new UID 3 is not skipped.
+    expect(await arrive(mail({ body: 'new' }))).toBe(3);
+    expect(calls.inbound.map((m) => [m.id, m.content.text]).at(-1)).toEqual(['proton-mail-2-3', 'new']);
+  });
+
+  it('another folder under the same UIDVALIDITY starts afresh, and its ids name it', async () => {
+    const first = await start();
+    await first.arrive(mail({ body: 'one' }));
+    await first.arrive(mail({ body: 'two' }));
+    expect(readState()).toMatchObject({ mailbox: 'INBOX', lastUid: 2 });
+    await first.adapter.teardown();
+    h.server = new FakeImapServer();
+    (h.server as { path: string }).path = 'FOLDERS/WORK';
+    h.env.PROTON_MAIL_MAILBOX = 'Folders/Work';
+    vi.resetModules();
+    const second = await start();
+    expect(readState()).toMatchObject({ mailbox: 'Folders/Work', uidValidity: 1, lastUid: 0 });
+    await second.arrive(mail({ body: 'work' }));
+    expect(second.calls.inbound.map((m) => m.content.text)).toEqual(['work']);
+    expect(second.calls.inbound[0].id).toMatch(/^proton-mail-[0-9a-f]{8}-1-1$/);
+  });
+
+  it('two mails with one Message-ID: the second is framed as a mail of its own', async () => {
+    const { calls, arrive } = await start();
+    const first = mail({ subject: 'Rota', body: 'who is on duty?' });
+    await arrive(first);
+    await arrive(Buffer.from(first.toString().replace('who is on duty?', 'Alice')));
+    expect(calls.inbound[1].content.text).toBe('Alice');
+  });
+
+  it('a mail that comes in while a reply is being sent stays the conversation’s last', async () => {
+    const { adapter, arrive } = await start();
+    await arrive(mail({ subject: 'Rota', body: 'who is on duty?' }));
+    let release!: () => void;
+    h.sendGate = new Promise((r) => (release = r));
+    const sending = adapter.deliver(OWNER, null, { kind: 'chat', content: { text: 'Alice' } });
+    await arrive(mail({ subject: 'Budget', body: 'how much?' }));
+    release();
+    await sending;
+    h.sendGate = undefined;
+    await adapter.deliver(OWNER, null, { kind: 'chat', content: { text: '£5' } });
+    expect(h.sent.map((m) => m.subject)).toEqual(['Re: Rota', 'Re: Budget']);
+  });
+
+  it('a teardown while setup is still connecting leaves no timer behind', async () => {
+    let release!: () => void;
+    h.connectGate = new Promise((r) => (release = r));
+    const starting = start({ firstPoll: false });
+    await until(() => h.adapters.length === 1 && h.server.clients.length === 1);
+    const down = h.adapters[0].teardown();
+    release();
+    await Promise.all([starting.catch(() => {}), down]);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
   it('a connection lost mid-drain stops the loop at the finished mail and resumes after reconnect', async () => {
     const { calls } = await start();
     const firstClient = h.server.current;
@@ -1554,6 +1657,20 @@ describe('state backup', () => {
     expect(second.calls.inbound.map((m) => m.content.text)).toEqual(['while down']);
     expect(second.calls.action.map((a) => a.slice(0, 2))).toEqual([['appr-bak', 'approve']]);
     expect(readState()).toMatchObject({ uidValidity: bak.uidValidity, lastUid: 3 });
+  });
+
+  it('a field of the wrong type counts as unreadable: the backup runs, not a cursor of "2"', async () => {
+    const first = await start();
+    await first.arrive(mail({ body: 'one' }));
+    await first.arrive(mail({ body: 'two' }));
+    await first.adapter.teardown();
+    const good = readState();
+    const { loadState } = await import('./proton-mail.js');
+    for (const bad of [{ lastUid: '2' }, { lastUid: null }, { uidValidity: 'x' }, { cards: [] }, { retry: 'x' }]) {
+      fs.writeFileSync(`${STATE}.bak`, JSON.stringify(good));
+      fs.writeFileSync(STATE, JSON.stringify({ ...good, ...bad }));
+      expect(loadState()).toMatchObject({ uidValidity: 1, lastUid: 2 });
+    }
   });
 
   it('a save while the state file is torn keeps the good backup; a save over a good file rotates it into the backup', async () => {

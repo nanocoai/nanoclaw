@@ -1815,6 +1815,8 @@ export interface CardRef {
   /** That notice's Message-ID: a reply to it is a reply on the card, too. */
   nudgeMessageId?: string;
   answeredAt?: string;
+  /** Core has the answer and has not said what it did with it (see reopenUnsettled). */
+  unsettled?: true;
   /** Answers core refused or ignored, for UNDECIDED_FREE_MAX. */
   undecided?: number;
   /** Core closed the card without an answer from here (a gateway approval that timed out, say). */
@@ -2002,6 +2004,8 @@ interface ThreadRef {
    * framed the same way, not against its own subject.
    */
   framedAgainst?: string;
+  /** The inbound id of that mail: a Message-ID is the sender's, and may come twice. */
+  inboundId?: string;
   at: string;
 }
 
@@ -2031,6 +2035,8 @@ interface RetryRef {
 }
 
 interface AdapterState {
+  /** The folder the cursor and retries belong to: a UID means nothing in another one. */
+  mailbox?: string;
   uidValidity?: number;
   lastUid?: number;
   threads: Record<string, ThreadRef>;
@@ -2053,8 +2059,17 @@ export class StateUnreadableError extends Error {}
 
 function readStateFile(file: string): AdapterState {
   const raw = JSON.parse(fs.readFileSync(file, 'utf-8')) as Partial<AdapterState>;
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new Error('not an object');
+  const isRecord = (v: unknown) => !!v && typeof v === 'object' && !Array.isArray(v);
+  if (!isRecord(raw)) throw new Error('not an object');
+  // A field of the wrong type is as unreadable as a torn file: a cursor of
+  // "5" would list from UID 51 and skip mail.
+  for (const k of ['uidValidity', 'lastUid'] as const)
+    if (raw[k] !== undefined && !(Number.isSafeInteger(raw[k]) && raw[k] >= 0)) throw new Error(`bad ${k}`);
+  for (const k of ['threads', 'cards', 'retry', 'strangers'] as const)
+    if (raw[k] != null && !isRecord(raw[k])) throw new Error(`bad ${k}`);
+  if (raw.mailbox !== undefined && typeof raw.mailbox !== 'string') throw new Error('bad mailbox');
   return {
+    mailbox: raw.mailbox,
     uidValidity: raw.uidValidity,
     lastUid: raw.lastUid,
     threads: raw.threads ?? {},
@@ -2138,6 +2153,22 @@ function rememberThread(state: AdapterState, address: string, ref: Omit<ThreadRe
 /** Whether a card is still within its life (CARD_TTL_MS): pruned past it, and no longer counted. */
 function cardLive(card: CardRef, now = Date.now()): boolean {
   return now - Date.parse(card.sentAt) <= CARD_TTL_MS;
+}
+
+/**
+ * At start: a card whose answer core had not settled when the process stopped
+ * takes an answer again. Core decides each request once, so if it did take the
+ * first, a second is refused there, not applied twice.
+ */
+function reopenUnsettled(state: AdapterState): void {
+  for (const card of Object.values(state.cards)) {
+    if (!card.unsettled) continue;
+    delete card.unsettled;
+    delete card.answeredAt;
+    log.warn('Proton Mail: stopped before the host settled a card answer — the card can be answered again', {
+      questionId: card.questionId,
+    });
+  }
 }
 
 function pruneCards(state: AdapterState, now = Date.now()): void {
@@ -2318,6 +2349,7 @@ registerChannelAdapter('proton-mail', {
       return null;
     }
     pruneCards(state);
+    reopenUnsettled(state);
     let setupConfig: ChannelSetup;
     let client: ImapFlow | undefined;
     let transporter: Transporter | undefined;
@@ -2327,6 +2359,18 @@ registerChannelAdapter('proton-mail', {
     let accepting = false;
     let draining = false;
     let drainAgain = false;
+    /**
+     * The UIDVALIDITY the mail now being handled was listed under (drain takes
+     * one mail at a time). After a reconnect that found the mailbox renumbered,
+     * its UID names another mail: nothing more is fetched, flagged or recorded
+     * under it.
+     */
+    let listedUnder: number | undefined;
+    const renumbered = () => state.uidValidity !== listedUnder;
+    /** Every folder numbers its mail from 1, perhaps under one UIDVALIDITY: ids outside INBOX name theirs. */
+    const mailbox = /^inbox$/i.test(cfg.mailbox) ? 'INBOX' : cfg.mailbox;
+    const mailboxTag =
+      mailbox === 'INBOX' ? '' : `${crypto.createHash('sha256').update(mailbox).digest('hex').slice(0, 8)}-`;
     let reconnectDelay = RECONNECT_DELAY_MS;
     let pollTimer: NodeJS.Timeout | undefined;
     /** This adapter's entry in awaitingHostStart while it waits. */
@@ -2393,7 +2437,8 @@ registerChannelAdapter('proton-mail', {
         ...(inReplyTo && { inReplyTo, references: [...new Set(references)].join(' ') || inReplyTo }),
       });
       const sentId: string | undefined = info?.messageId;
-      if (sentId && !own) {
+      // Unless a mail that came in meanwhile is now the conversation's last.
+      if (sentId && !own && state.threads[addr] === thread) {
         // Chain our own message into the thread so the next agent-initiated
         // mail (a scheduled task, say) lands in the same conversation.
         rememberThread(state, addr, {
@@ -2693,6 +2738,10 @@ registerChannelAdapter('proton-mail', {
       let text: string;
       if (outcome === 'accepted') {
         log.info('Proton Mail card answered', { questionId: sent.questionId });
+        if (state.cards[token]) {
+          delete state.cards[token].unsettled;
+          saveState(state);
+        }
         if (!reply.confirm) return;
         text = `Reply received: ${reply.selected}\n\n${sent.title}`;
       } else {
@@ -2705,7 +2754,7 @@ registerChannelAdapter('proton-mail', {
         // As it is now: core may have edited the card meanwhile, or it was pruned.
         const card = state.cards[token];
         if (card) {
-          const { answeredAt: _taken, ...open } = card;
+          const { answeredAt: _taken, unsettled: _settled, ...open } = card;
           state.cards[token] =
             outcome === 'closed'
               ? { ...open, closedAt: open.closedAt ?? new Date().toISOString() }
@@ -2888,12 +2937,13 @@ registerChannelAdapter('proton-mail', {
       const senderName = senderLabel(fromAddr, sender.name);
       // Message-ID threads replies; it is the sender's to choose, so it is
       // never the inbound id (see `id` below).
-      const messageId = safeMessageId(parsed.messageId) ?? `<mail-${state.uidValidity ?? 0}-${uid}@nanoclaw.local>`;
+      const messageId = safeMessageId(parsed.messageId) ?? `<mail-${listedUnder ?? 0}-${uid}@nanoclaw.local>`;
       // A mail handed over again (the host stopped before its cursor was
       // saved) is framed against what it was framed against the first time,
       // not against its own subject, which rememberThread has since stored.
       const prior = state.threads[fromAddr];
-      const threadSubject = prior?.messageId === messageId ? prior.framedAgainst : prior?.subject;
+      const inboundId = `proton-mail-${mailboxTag}${listedUnder ?? 0}-${uid}`;
+      const threadSubject = prior?.inboundId === inboundId ? prior.framedAgainst : prior?.subject;
       // The subject's marks count only when the agent sees the subject.
       const subjectMarked = !!subjectMarks?.flagged && subjectShown(subject, threadSubject, subjectPlain);
       // The note follows the marks the agent will actually see: html-to-text
@@ -2962,9 +3012,10 @@ registerChannelAdapter('proton-mail', {
         }
         // As for any mail handed to core (below): left for the next start.
         if (shuttingDown) throw new Error('adapter shutting down');
-        // Marked answered before core hears it, so nothing can be answered
-        // twice, also across a stop; taken back if core did not accept it.
-        state.cards[token] = { ...card, answeredAt: new Date().toISOString() };
+        // Marked answered before core hears it, so a second reply is not
+        // passed on meanwhile; taken back if core did not accept it, or if the
+        // process stops before core says (reopenUnsettled).
+        state.cards[token] = { ...card, answeredAt: new Date().toISOString(), unsettled: true };
         saveState(state);
         const ask = () =>
           setupConfig.onAction(card.questionId, option.value, fromAddr, {
@@ -3030,6 +3081,7 @@ registerChannelAdapter('proton-mail', {
           subject: subjectPlain,
           name: displayName(fromAddr, sender.name),
           ...(threadSubject !== undefined && { framedAgainst: threadSubject }),
+          inboundId,
         });
       }
 
@@ -3113,7 +3165,7 @@ registerChannelAdapter('proton-mail', {
         // Unique per mailbox and chosen here: the host stores it as a primary
         // key, so a sender reusing a Message-ID must not make a second mail
         // fail to route after it was marked read.
-        id: `proton-mail-${state.uidValidity ?? 0}-${uid}`,
+        id: inboundId,
         kind: 'chat',
         // A mail to the bridge account is addressed to the bot by definition.
         isMention: true,
@@ -3141,6 +3193,7 @@ registerChannelAdapter('proton-mail', {
     }
 
     async function flag(uid: number, flags: string[]): Promise<void> {
+      if (renumbered()) return;
       try {
         await client?.messageFlagsAdd(String(uid), flags, { uid: true });
       } catch (err) {
@@ -3186,6 +3239,8 @@ registerChannelAdapter('proton-mail', {
           } else {
             const date = msg.internalDate instanceof Date ? msg.internalDate : undefined;
             const fetchSource = async (): Promise<Buffer> => {
+              // The sender was checked on the headers: never pair them with another mail's body.
+              if (renumbered()) throw new Error('mailbox renumbered before the body was fetched');
               const full = await client!.fetchOne(String(uid), { source: true }, { uid: true });
               if (full && full.source) return full.source;
               throw new Error(client?.mailbox ? 'mail gone before its body was fetched' : 'mailbox not open');
@@ -3198,7 +3253,9 @@ registerChannelAdapter('proton-mail', {
         const refused =
           err instanceof MailRefusedError ||
           (err instanceof MailTimeoutError && (state.retry[uid]?.attempts ?? 0) >= 1);
-        if (refused) {
+        if (renumbered()) {
+          log.debug('Proton Mail: handling a mail failed after the mailbox was renumbered', { uid, err });
+        } else if (refused) {
           delete state.retry[uid];
           log.error('Proton Mail: mail cannot be parsed — left unread and flagged, not retried', {
             uid,
@@ -3211,6 +3268,17 @@ registerChannelAdapter('proton-mail', {
         }
       }
       countedUids.delete(uid);
+      if (renumbered()) {
+        // Anything recorded meanwhile is under the old number. The cursor and
+        // the flags are the new numbering's.
+        delete state.retry[uid];
+        saveState(state);
+        log.warn('Proton Mail: the mailbox was renumbered while a mail was being handled — it is left unread', {
+          uid,
+          outcome,
+        });
+        return;
+      }
       // The cursor moves on either way, so one bad mail never holds up the
       // rest; a failed or deferred one waits in `retry`. Retries cover what fails here —
       // fetching, parsing, the card lookup, sending a refusal notice. Routing
@@ -3238,6 +3306,7 @@ registerChannelAdapter('proton-mail', {
       try {
         do {
           drainAgain = false;
+          listedUnder = state.uidValidity;
           const lastUid = state.lastUid ?? 0;
           const found = new Map<number, number | undefined>();
           // `N:*` returns the highest-UID message even when N exceeds it, hence
@@ -3260,7 +3329,7 @@ registerChannelAdapter('proton-mail', {
             if (client.mailbox) for (const uid of due) if (!seen.has(uid)) delete state.retry[uid];
           }
           for (const uid of [...found.keys()].sort((a, b) => a - b)) {
-            if (!client || !connected || shuttingDown) break;
+            if (!client || !connected || shuttingDown || renumbered()) break;
             await processUid(uid, found.get(uid));
           }
         } while (drainAgain && client && connected && !shuttingDown);
@@ -3321,23 +3390,30 @@ registerChannelAdapter('proton-mail', {
         if (await abandon()) return;
         client = imap;
 
-        const mailbox = imap.mailbox;
-        if (mailbox) {
-          const validity = Number(mailbox.uidValidity);
-          if (state.uidValidity !== validity) {
-            // Fresh mailbox (first run) or UIDs were renumbered. Start at the
+        const opened = imap.mailbox;
+        if (opened) {
+          const validity = Number(opened.uidValidity);
+          // State from before the folder was saved is taken as this folder's.
+          const moved = state.mailbox !== undefined && state.mailbox !== mailbox;
+          state.mailbox = mailbox;
+          if (state.uidValidity !== validity || moved) {
+            // Fresh mailbox (first run, another folder) or UIDs were renumbered. Start at the
             // top unless the operator asked for the existing backlog.
             // The old UIDs name nothing now, so mail still waiting cannot be
             // found again to retry or flag: say so, for a human to look.
             const waiting = Object.keys(state.retry).length;
             if (waiting > 0)
-              log.warn('Proton Mail: the mailbox was renumbered — mail waiting for a retry stays unread, unflagged', {
-                mailbox: cfg.mailbox,
-                waiting,
-                remedy: 'look through the unread mail in this folder; anything the agent should see must be sent again',
-              });
+              log.warn(
+                'Proton Mail: the mailbox was renumbered or changed — mail waiting for a retry stays unread, unflagged',
+                {
+                  mailbox: cfg.mailbox,
+                  waiting,
+                  remedy:
+                    'look through the unread mail in this folder; anything the agent should see must be sent again',
+                },
+              );
             state.uidValidity = validity;
-            state.lastUid = cfg.processBacklog ? 0 : Math.max(0, mailbox.uidNext - 1);
+            state.lastUid = cfg.processBacklog ? 0 : Math.max(0, opened.uidNext - 1);
             state.retry = {};
             saveState(state);
             log.info('Proton Mail mailbox opened', {
@@ -3399,6 +3475,8 @@ registerChannelAdapter('proton-mail', {
         setupConfig = config;
         fs.mkdirSync(STATE_DIR, { recursive: true });
         await connect();
+        // Torn down meanwhile: no timer may outlive that.
+        if (shuttingDown) return;
         // No mail is read until the host has started (see hostStarted). IDLE
         // delivers `exists` promptly after that; the poll is the safety net
         // for a bridge that drops IDLE or a missed notification, and runs

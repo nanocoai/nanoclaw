@@ -375,6 +375,9 @@ export class FakeImapClient extends EventEmitter {
           ...(query.flags && { flags: new Set(m.flags) }),
         };
       }
+      // Also when the drop came after the last row.
+      if (uids.length > 0 && !this.usable)
+        throw Object.assign(new Error('Connection not available'), { code: 'NoConnection' });
     } finally {
       this.fetchesOpen--;
     }
@@ -440,8 +443,10 @@ export class FakeImapClient extends EventEmitter {
 
 /** BODY.PEEK[HEADER]: the header block, up to and including the blank line that ends it. */
 export function headerBlock(source: Buffer): Buffer {
-  const crlf = source.indexOf('\r\n\r\n');
-  if (crlf >= 0) return source.subarray(0, crlf + 4);
-  const lf = source.indexOf('\n\n');
-  return lf >= 0 ? source.subarray(0, lf + 2) : source;
+  // Whichever blank line comes first: the other kind may be in the body.
+  const ends = ['\r\n\r\n', '\n\n'].flatMap((sep) => {
+    const at = source.indexOf(sep);
+    return at >= 0 ? [at + sep.length] : [];
+  });
+  return ends.length > 0 ? source.subarray(0, Math.min(...ends)) : source;
 }
