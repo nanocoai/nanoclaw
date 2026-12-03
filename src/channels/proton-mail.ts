@@ -144,6 +144,8 @@ const CARD_TTL_MS = 7 * 24 * 60 * 60_000;
 const ATTACHMENT_MAX_BYTES = 15 * 1024 * 1024;
 const ATTACHMENTS_TOTAL_MAX_BYTES = 25 * 1024 * 1024;
 const MESSAGE_MAX_BYTES = 40 * 1024 * 1024;
+/** Answers to one card that core did not take and that still pass the hourly limit. */
+const UNDECIDED_FREE_MAX = 3;
 const BODY_MAX_CHARS = 50_000;
 const SUBJECT_MAX_CHARS = 300;
 /** RFC 5322 caps a header line at 998 characters; a real Message-ID is far shorter. */
@@ -544,7 +546,14 @@ const DISOWNED_NOTE = 'Note typed by the sender, not from the mail channel';
 
 /** Whether `text` has a coded line of the channel's, or one that looks like it, so the code needs naming. */
 export function needsCodeNote(text: string, token: string): boolean {
-  return text.includes(token) || LOOKS_LIKE_CHANNEL_LINE.test(text.replaceAll(DISOWNED_NOTE, ''));
+  if (text.includes(token)) return true;
+  // Read as it looks: invisible characters out, runs of white space as one.
+  const seen = text
+    .replaceAll(DISOWNED_NOTE, '')
+    .replace(/[\p{Default_Ignorable_Code_Point}\p{Cc}]/gu, (c) => (/\s/.test(c) ? ' ' : ''))
+    .replace(/\s+/g, ' ')
+    .replaceAll('[ ', '[');
+  return LOOKS_LIKE_CHANNEL_LINE.test(seen);
 }
 
 /** The line listing attachments the channel held back. The names in it are the sender's. */
@@ -1800,6 +1809,8 @@ export interface CardRef {
   /** That notice's Message-ID: a reply to it is a reply on the card, too. */
   nudgeMessageId?: string;
   answeredAt?: string;
+  /** Answers core refused or ignored, for UNDECIDED_FREE_MAX. */
+  undecided?: number;
   /** Core closed the card without an answer from here (a gateway approval that timed out, say). */
   closedAt?: string;
   /** Core's own words for why (its terminal edit's resolution, e.g. "⏱\uFE0F Timed out — no response"). */
@@ -2443,15 +2454,22 @@ registerChannelAdapter('proton-mail', {
      * Whether a mail from `addr` is In-Reply-To an open card mailed to that
      * address, judged on the headers alone. Such a mail is not held by the
      * hourly sender limit before it is read; matchCardReply then decides,
-     * and only an answer stays uncounted. Each card takes one answer, so
-     * uncounted mail cannot carry a flood.
+     * and only an answer stays uncounted. Each card takes one answer, and
+     * after UNDECIDED_FREE_MAX core did not take, further ones are held like
+     * any mail, so uncounted mail cannot carry a flood.
      */
     function answersOpenCard(addr: string, inReplyTo: string | undefined): boolean {
       const ids = messageIds(inReplyTo);
       if (ids.length === 0) return false;
       const now = Date.now();
       return Object.values(state.cards).some(
-        (c) => c.address === addr && !c.answeredAt && !c.closedAt && cardLive(c, now) && repliesToCard(c, ids),
+        (c) =>
+          c.address === addr &&
+          !c.answeredAt &&
+          !c.closedAt &&
+          (c.undecided ?? 0) < UNDECIDED_FREE_MAX &&
+          cardLive(c, now) &&
+          repliesToCard(c, ids),
       );
     }
 
@@ -2624,12 +2642,15 @@ registerChannelAdapter('proton-mail', {
       return 'ok';
     }
 
+    /** Cards whose answer core has not yet settled. */
+    const settling = new Set<string>();
+
     /**
      * What core did with a card answer, told to the approver. Accepted: the
      * answer stands and is acknowledged, unless core confirms it itself.
      * Closed: the request is gone. Refused or ignored: nothing was decided, so
-     * the card can be answered again; that mail then counts against its
-     * sender's hour like any other, so repeated ones cannot carry a flood.
+     * the card can be answered again (see answersOpenCard for how often past
+     * the hourly limit).
      */
     async function settleAnswer(
       uid: number,
@@ -2641,10 +2662,10 @@ registerChannelAdapter('proton-mail', {
         messageId: string;
         confirm: boolean;
         notify: boolean;
-        countIt: boolean;
       },
     ): Promise<void> {
       const sent = state.cards[token];
+      settling.add(token);
       let outcome: unknown;
       try {
         // A core from before click outcomes returns nothing: accepted, as before.
@@ -2653,6 +2674,7 @@ registerChannelAdapter('proton-mail', {
         log.error('Proton Mail: the host failed on a card answer', { uid, err });
         outcome = 'ignored';
       }
+      settling.delete(token);
       let text: string;
       if (outcome === 'accepted') {
         log.info('Proton Mail card answered', { questionId: sent.questionId });
@@ -2669,10 +2691,12 @@ registerChannelAdapter('proton-mail', {
         const card = state.cards[token];
         if (card) {
           const { answeredAt: _taken, ...open } = card;
-          state.cards[token] = outcome === 'closed' ? { ...open, closedAt: new Date().toISOString() } : open;
+          state.cards[token] =
+            outcome === 'closed'
+              ? { ...open, closedAt: open.closedAt ?? new Date().toISOString() }
+              : { ...open, undecided: (open.undecided ?? 0) + 1 };
           saveState(state);
         }
-        if (outcome !== 'closed' && reply.countIt && senderRateFreeAt(reply.to) !== null) return;
         if (!reply.notify) return;
         const why =
           outcome === 'closed'
@@ -2921,6 +2945,8 @@ registerChannelAdapter('proton-mail', {
           saveState(state);
           return refuse('that request is no longer waiting', true);
         }
+        // As for any mail handed to core (below): left for the next start.
+        if (shuttingDown) throw new Error('adapter shutting down');
         // Marked answered before core hears it, so nothing can be answered
         // twice, also across a stop; taken back if core did not accept it.
         state.cards[token] = { ...card, answeredAt: new Date().toISOString() };
@@ -2940,12 +2966,15 @@ registerChannelAdapter('proton-mail', {
           // recorded, and that mail is the confirmation.
           confirm: !render.deferResolution,
           notify: !suppressAuto,
-          countIt: limited && mayAnswerCard,
         });
         return 'done';
       }
       if (match.kind === 'refused') {
-        const outcome = await refuse(match.reason, match.notify, match.howTo);
+        const reason =
+          match.token && settling.has(match.token) && state.cards[match.token]?.address === fromAddr
+            ? 'an earlier answer to that request is still being handled. If you hear that it was not taken, answer again'
+            : match.reason;
+        const outcome = await refuse(reason, match.notify, match.howTo);
         if (!match.nudge) return outcome;
         if (noticeId && match.token && state.cards[match.token]) {
           state.cards[match.token] = {
@@ -3447,7 +3476,9 @@ registerChannelAdapter('proton-mail', {
             // approval that timed out is gone from the host, so a later reply
             // must be refused, not acknowledged — and the refusal says why,
             // in core's own words.
-            if (content.terminalCard && !card.answeredAt && !card.closedAt) {
+            // Also while an answer is with core: if core did not take it, the
+            // card must not open again (settleAnswer).
+            if (content.terminalCard && !card.closedAt) {
               const resolution = (content.terminalCard as { resolution?: unknown }).resolution;
               state.cards[token] = {
                 ...card,

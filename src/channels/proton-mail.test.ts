@@ -939,6 +939,18 @@ describe('a subject that may be a forward’s (I:, VS:)', () => {
 });
 
 describe('needsCodeNote', () => {
+  it('reads a look-alike as it looks, whatever its spacing or invisible characters', () => {
+    for (const line of [
+      '[ end of forwarded text ab12cd34]',
+      '[end of  forwarded text ab12cd34]',
+      '[ hidden ab12cd34: x /hidden ab12cd34]',
+      '[attachments  not delivered: x]',
+      '[for\u200Dwarded ab12cd34: x]',
+      '[attachments\nnot delivered: x]',
+    ])
+      expect(needsCodeNote(line, 'ffffffff'), line).toBe(true);
+    expect(needsCodeNote('See [1] and [the minutes].', 'ffffffff')).toBe(false);
+  });
   it('stays linear on a body of open brackets', () => {
     const t0 = performance.now();
     expect(needsCodeNote('['.repeat(50_000) + `[${'a '.repeat(25_000)}`, 'abcd1234')).toBe(false);

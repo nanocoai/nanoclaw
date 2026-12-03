@@ -546,18 +546,43 @@ describe('approval card lifecycle', () => {
       expect(t.calls.inbound.map((m) => m.content.text)).toEqual(['another thing']);
       await t.arrive(approveReply(t.id));
       expect(t.calls.action).toHaveLength(1);
+      expect(h.sent.at(-1).text).toMatch(/an earlier answer to that request is still being handled/);
       settle('accepted');
       await tick();
       expect(h.sent.at(-1).text).toMatch(/^Reply received/);
     });
 
-    it('answers core keeps refusing count against the hour: no notice past the limit', async () => {
+    it('answers core keeps refusing: three pass the hourly limit, the rest are held, and none goes unanswered', async () => {
       const t = await answered(async () => 'refused');
-      for (let i = 0; i < 22; i++) h.server.deliver(approveReply(t.id));
+      for (let i = 0; i < 23; i++) h.server.deliver(approveReply(t.id));
       await t.poll();
-      await drainedTo(23);
-      expect(h.sent.filter((m) => /not allowed to answer/.test(m.text))).toHaveLength(20);
+      await drainedTo(24);
+      // 3 past the limit, then the hour's 20; the last waits, unread.
+      expect(t.calls.action).toHaveLength(23);
+      expect(h.sent.filter((m) => /not allowed to answer/.test(m.text))).toHaveLength(23);
+      expect(Object.keys(readState().retry)).toEqual(['24']);
+      expect(flagged().map(([u]) => u)).not.toContain(24);
     }, 90_000);
+
+    it('a card core closes while the answer is with it stays closed, with core’s reason', async () => {
+      let settle!: (o: string) => void;
+      const t = await answered(() => new Promise((res) => (settle = res)), { title: 'card', deferResolution: true });
+      await t.adapter.deliver(OWNER, null, {
+        kind: 'chat-sdk',
+        content: {
+          operation: 'edit',
+          messageId: t.id,
+          text: 'Timed out',
+          terminalCard: { resolution: 'Timed out — no response' },
+        },
+      });
+      settle('ignored');
+      await tick();
+      expect(t.card().closedAt).toBeTruthy();
+      await t.arrive(approveReply(t.id));
+      expect(t.calls.action).toHaveLength(1);
+      expect(h.sent.at(-1).text).toMatch(/that request has closed: Timed out — no response/);
+    });
   });
 
   it('a card past its life takes no answer, pruned or not', async () => {
