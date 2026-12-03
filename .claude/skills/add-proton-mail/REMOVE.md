@@ -38,6 +38,11 @@ first. Once step 4 has removed `PROTON_MAIL_BRIDGE_PASSWORD` from `.env`, a
 Bridge from before the owner labels no longer counts as this checkout's, and
 only `PROTON_BRIDGE_ADOPT=1` will remove it.
 
+`PROTON_BRIDGE_ADOPT=1` makes this step delete a Bridge and Proton login that
+another checkout may still be using. An agent never sets it on its own: ask the
+user whether that checkout is gone, say that its login will be deleted, and use
+it only on a clear yes.
+
 ## 2. Remove the adapter
 
 Delete the self-registration import from `src/channels/index.ts` (skip if already gone):

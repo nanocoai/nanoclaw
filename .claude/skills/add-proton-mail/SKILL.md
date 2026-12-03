@@ -123,12 +123,18 @@ images by digest.
 
 The image, container, volume and network names and the loopback ports are
 global to the host, so one Bridge serves one NanoClaw checkout. Every step that
-builds, creates, stops, replaces or removes them first runs
+builds, creates, stops, replaces, removes or reads credentials from them first runs
 `bridge/owner-check.sh`. It labels them `nanoclaw-proton-owner=<install slug>`
 and stops if another checkout on this host (another clone, or a worktree of
 this one) already owns them, rather than taking over its Bridge and login. A
 Bridge from a version of this skill before the label counts as this
-checkout's only if this checkout's `.env` already holds its bridge password:
+checkout's only if this checkout's `.env` already holds its bridge password.
+
+**If the check refuses, stop**: run none of the steps below, the login included
+(it would open the other checkout's vault), and tell the user what it said. They
+can keep Proton Mail in that checkout or remove it there. Never set
+`PROTON_BRIDGE_ADOPT=1` on your own: it takes over the other checkout's Bridge
+and login, and only the user can say that checkout is gone.
 
 ```nc:run effect:external
 label=$(bash .claude/skills/add-proton-mail/bridge/owner-check.sh) && docker build --label "$label" -t nanoclaw-proton-bridge:latest .claude/skills/add-proton-mail/bridge
@@ -156,7 +162,7 @@ code if enabled, and the mailbox password on two-password accounts), so it has
 to run in a real terminal. Tell the user:
 
 ```nc:operator
-Sign the Bridge in to your Proton account. In a real terminal (SSH session or local shell — the login needs a TTY). If you sign in again later, first run `docker stop nanoclaw-proton-bridge`, then this, then `docker start nanoclaw-proton-bridge` — a stopped Bridge stays down, even across reboots:
+Sign the Bridge in to your Proton account. (If a step before this said another checkout owns the Bridge, stop: don't sign in here.) In a real terminal (SSH session or local shell — the login needs a TTY). If you sign in again later, first run `docker stop nanoclaw-proton-bridge`, then this, then `docker start nanoclaw-proton-bridge` — a stopped Bridge stays down, even across reboots:
 
     docker run --rm -it -v nanoclaw-proton-bridge:/root nanoclaw-proton-bridge:latest init
 
@@ -195,7 +201,7 @@ more than one account, these steps and `store-secrets.sh` refuse to guess: add
 reads it) and re-run them:
 
 ```nc:run effect:fetch capture:primary_email validate:^[^@\s]+@[^@\s]+\.[^@\s]+$
-acct=$(bash .claude/skills/add-proton-mail/bridge/bridge-account.sh) && docker run --rm --log-driver none -e PROTON_BRIDGE_ACCOUNT="$acct" -v nanoclaw-proton-bridge:/root nanoclaw-proton-bridge:latest secrets address
+bash .claude/skills/add-proton-mail/bridge/owner-check.sh >/dev/null && acct=$(bash .claude/skills/add-proton-mail/bridge/bridge-account.sh) && docker run --rm --log-driver none -e PROTON_BRIDGE_ACCOUNT="$acct" -v nanoclaw-proton-bridge:/root nanoclaw-proton-bridge:latest secrets address
 ```
 
 ```nc:prompt proton_address normalize:lower validate:^[^@\s]+@[^@\s]+\.[^@\s]+$
@@ -324,7 +330,7 @@ each point, is in [SECURITY.md](SECURITY.md):
 
 ### Features
 
-- Inbound: body (quoted reply history and signatures stripped), then a `Subject:` line when the subject is new to the conversation; a forward keeps the forwarded mail (a forward's subject prefix — FW:, Fwd:, WG:, TR:, VB:, VL:, RV:, ENC:, Doorst:, I: — or a "Forwarded message" / "Begin forwarded message:" line), and a forward sent as an attachment is read into the body; attachments saved to the session inbox (up to 15 MB each, 25 MB per mail) once the sender is approved, with clean, unique names; HTML read as text (it wins when a mail has both), hidden parts marked; a `/command` on the first line is a command
+- Inbound: body (quoted reply history and signatures stripped), then a `Subject:` line when the subject is new to the conversation; a forward keeps the forwarded mail (a forward's subject prefix — FW:, Fwd:, WG:, TR:, VB:, VL:, RV:, ENC:, Doorst: — or a "Forwarded message" / "Begin forwarded message:" line), and a forward sent as an attachment is read into the body; attachments saved to the session inbox (up to 15 MB each, 25 MB per mail) once the sender is approved, with clean, unique names; HTML read as text (it wins when a mail has both), hidden parts marked; a `/command` on the first line is a command
 - Outbound: plain-text replies, `Re:` subject, threaded onto the correspondent's last mail; file attachments from the session outbox
 - Approval questions — cards go out as their own mail with a `[NC-…]` reference in the subject and `/approve`-style commands; answer by replying to that mail with the command on the first line
 - Display cards (`send_card`) — sent as their plain-text version, with the card's links
@@ -405,11 +411,10 @@ cause: the container was started before `init` completed, so the vault is empty
 
 `PROTON_MAIL_BRIDGE_PASSWORD` doesn't match. Bridge's `no such user` is its
 answer to *any* credential mismatch, not just an unknown address. Re-read it
-from the vault rather than retyping: delete the `PROTON_MAIL_BRIDGE_PASSWORD=`
-line from `.env`, then run
+from the vault rather than retyping (this replaces the line in `.env`):
 
 ```bash
-bash .claude/skills/add-proton-mail/bridge/store-secrets.sh
+bash .claude/skills/add-proton-mail/bridge/store-secrets.sh --reread
 ```
 
 and restart. Bridge regenerates the password if you `delete` and re-add the
@@ -441,7 +446,8 @@ always re-exports the certificate) and restart.
 and the sender gets a short mail saying why. The reply must be to the request
 email itself or the reminder about it (not a new mail), keep its `[NC-…]` subject, and start with one of
 the listed commands. A request that was already answered, or expired, cannot be
-answered again. Gateway approvals expire after 120 s, which is short for email:
+answered again; one NanoClaw refused (the approver's role has changed, say) can,
+and `grep "card answer not accepted" logs/nanoclaw.error.log` shows it. Gateway approvals expire after 120 s, which is short for email:
 an approver who answers by email may find the request gone.
 
 ### Replies not sending (`SMTP` errors in `logs/nanoclaw.error.log`)
@@ -452,17 +458,21 @@ an approver who answers by email may find the request gone.
 
 ### Bridge container keeps restarting
 
-`docker logs nanoclaw-proton-bridge`. A vault that can't be unlocked (the `pass`
-keyring in the volume is damaged) prints GPG errors; recover by removing the
-volume and logging in again — behind the owner check, so another checkout's
-Bridge is never touched:
+Find the cause in `docker logs nanoclaw-proton-bridge` and
+`docker inspect -f '{{.State.Error}}' nanoclaw-proton-bridge` first. Most are
+fixed without touching the login: a port already in use (free 1025 or 1143), a
+vault still owned by root (the `chown` step).
+
+Only GPG errors, from a vault that can't be unlocked (the `pass` keyring in the
+volume is damaged), need a new login. **This deletes the saved Proton login**,
+and only the user can sign in again, at a terminal. Show them the errors, say
+so, and run it only once they agree:
 
 ```bash
 bash .claude/skills/add-proton-mail/bridge/owner-check.sh >/dev/null && { docker rm -f nanoclaw-proton-bridge; docker volume rm nanoclaw-proton-bridge; }
 ```
 
-Then the `chown` and **init** steps, `store-secrets.sh` (delete the old
-`PROTON_MAIL_BRIDGE_PASSWORD` line first), and **Run Bridge**.
+Then the `chown` and **init** steps, `store-secrets.sh --reread`, and **Run Bridge**.
 
 ### Bot not responding — service side
 

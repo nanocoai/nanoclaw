@@ -4,7 +4,13 @@
 #
 # Run from the project root after the Bridge login (init). Set-if-absent, like
 # the skill engine's env-set: an existing PROTON_MAIL_BRIDGE_PASSWORD is left
-# alone (delete the line to re-read it). Prints only what it did — never the
+# alone, unless --reread is given: then it is replaced once the new one has been
+# read. (Don't delete the line instead: for a Bridge from before the owner
+# labels it is what shows that the Bridge is this checkout's.)
+#
+# Runs owner-check.sh first and stops if it refuses: the vault's names are the
+# same for every checkout on the host, so without it a second checkout would
+# copy the first one's credentials. Prints only what it did — never the
 # password — so the setup log and terminal stay clean:
 #   - PROTON_MAIL_BRIDGE_PASSWORD in .env (.env kept mode 600)
 #   - store/proton-mail/bridge-cert.pem, and PROTON_MAIL_TLS_CA_FILE pointing
@@ -16,6 +22,14 @@ IMAGE=${PROTON_BRIDGE_IMAGE:-nanoclaw-proton-bridge:latest}
 VOLUME=${PROTON_BRIDGE_VOLUME:-nanoclaw-proton-bridge}
 ENV_FILE=.env
 CERT=store/proton-mail/bridge-cert.pem
+REREAD=
+case "${1:-}" in
+  "") ;;
+  --reread) REREAD=1 ;;
+  *) echo "usage: store-secrets.sh [--reread]" >&2; exit 2 ;;
+esac
+
+bash "$(dirname "$0")/owner-check.sh" >/dev/null
 
 # PROTON_BRIDGE_ACCOUNT (primary address) picks the account when Bridge
 # holds several (see bridge-secrets.sh): from the environment, else from
@@ -36,12 +50,29 @@ append() {
 touch "$ENV_FILE"
 chmod 600 "$ENV_FILE"
 
-if has_key PROTON_MAIL_BRIDGE_PASSWORD; then
+if [[ -z $REREAD ]] && has_key PROTON_MAIL_BRIDGE_PASSWORD; then
   echo "PROTON_MAIL_BRIDGE_PASSWORD already set in .env — left as is"
 else
   pw=$(read_field password)
   [[ $pw =~ ^[A-Za-z0-9+/_-]{20,}$ ]] || { echo "could not read the bridge password from the vault" >&2; exit 1; }
-  append PROTON_MAIL_BRIDGE_PASSWORD "$pw"
+  if grep -q '^PROTON_MAIL_BRIDGE_PASSWORD=' "$ENV_FILE"; then
+    # The old line goes only now that the new password is in hand, and .env
+    # (other secrets live there) is replaced whole, by a finished file.
+    new=$(mktemp "$ENV_FILE.XXXXXX")
+    if ! PW=$pw awk '/^PROTON_MAIL_BRIDGE_PASSWORD=/ { if (!done++) print "PROTON_MAIL_BRIDGE_PASSWORD=" ENVIRON["PW"]; next } { print }' "$ENV_FILE" >"$new"; then
+      rm -f -- "${new:?}"
+      echo "could not rewrite $ENV_FILE — left as it was" >&2
+      exit 1
+    fi
+    if [[ -L "$ENV_FILE" ]]; then
+      cat "$new" >"$ENV_FILE"
+      rm -f -- "${new:?}"
+    else
+      mv -f -- "$new" "$ENV_FILE"
+    fi
+  else
+    append PROTON_MAIL_BRIDGE_PASSWORD "$pw"
+  fi
   echo "PROTON_MAIL_BRIDGE_PASSWORD written to .env (${#pw} characters)"
   unset pw
 fi

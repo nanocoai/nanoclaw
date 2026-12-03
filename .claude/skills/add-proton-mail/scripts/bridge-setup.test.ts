@@ -383,13 +383,17 @@ describe('step ordering and stdout rules', () => {
 
   it('REMOVE.md tells the operator to stop when the check refuses, before .env loses the password', () => {
     const block = removeBlocks.find((b) => b.includes('owner-check.sh'))!;
-    expect(block).toMatch(/\nelse\n\s*rc=\$\?\n\s*if \[ "\$rc" -eq 3 \]; then\n\s*echo "[^"]*Carry on with step 2\." >&2\n\s*else\n\s*echo "Bridge NOT removed[^"]*Stop here[^"]*" >&2\n\s*false\n/);
+    expect(block).toMatch(
+      /\nelse\n\s*rc=\$\?\n\s*if \[ "\$rc" -eq 3 \]; then\n\s*echo "[^"]*Carry on with step 2\." >&2\n\s*else\n\s*echo "Bridge NOT removed[^"]*Stop here[^"]*" >&2\n\s*false\n/,
+    );
   });
 
   it('no setup command splices a value into double quotes: values go in single quotes, which the prompts refuse', () => {
     for (const block of runBlocks) expect(block, block).not.toMatch(/"\{\{/);
     expect(skill).toMatch(/nc:prompt owner_email[^\n]*validate:\^\[\^@\\s'\]\+@/);
-    expect(skill).toContain("set -o pipefail; pnpm exec tsx .claude/skills/add-proton-mail/scripts/normalize-address.ts '{{owner_email}}' | sed -n 's/^.*NORMALIZED=//p'");
+    expect(skill).toContain(
+      "set -o pipefail; pnpm exec tsx .claude/skills/add-proton-mail/scripts/normalize-address.ts '{{owner_email}}' | sed -n 's/^.*NORMALIZED=//p'",
+    );
   });
 
   it('REMOVE.md lists the .env keys as text, not as a shell block', () => {
@@ -408,7 +412,10 @@ describe('step ordering and stdout rules', () => {
 describe('bridge-secrets.sh with a fake vault', () => {
   const script = join(skillDir, 'bridge', 'bridge-secrets.sh');
   let dir: string;
-  const user = (email: string, pass: string) => ({ PrimaryEmail: email, BridgePass: Buffer.from(pass).toString('base64') });
+  const user = (email: string, pass: string) => ({
+    PrimaryEmail: email,
+    BridgePass: Buffer.from(pass).toString('base64'),
+  });
   function run(field: string, vault: unknown, account?: string) {
     const editor = join(dir, 'vault-editor');
     writeFileSync(join(dir, 'vault.json'), JSON.stringify(vault));
@@ -476,9 +483,93 @@ describe('bridge-secrets.sh with a fake vault', () => {
   });
 });
 
+describe('store-secrets.sh and the owner check', () => {
+  const OLD = 'old'.repeat(8);
+  const NEW = 'new'.repeat(8);
+  /** A checkout whose docker answers inspect with `owner` and the vault read with `password`; returns what it did. */
+  function store(owner: string | undefined, envFile: string, args: string[] = [], password = NEW) {
+    const project = scratchProject();
+    const bin = mkdtempSync(join(tmpdir(), 'pm-store-bin-'));
+    const reads = join(bin, 'reads');
+    const label = owner === 'mine' ? project.slug : owner;
+    writeFileSync(
+      join(bin, 'docker'),
+      `#!/usr/bin/env bash
+if [ "$2" = inspect ]; then printf '%s\\n' '${label ?? ''}'; exit 0; fi
+echo "$*" >> '${reads}'
+case "$*" in *"secrets password") printf '%s\\n' '${password}';; *) echo not-a-cert;; esac
+`,
+    );
+    chmodSync(join(bin, 'docker'), 0o755);
+    try {
+      writeFileSync(join(project.root, '.env'), envFile);
+      const r = spawnSync('bash', [join(skillDir, 'bridge', 'store-secrets.sh'), ...args], {
+        cwd: project.root,
+        encoding: 'utf8',
+        env: cleanEnv({ PATH: `${bin}:${process.env.PATH}` }),
+      });
+      return {
+        ...r,
+        read: existsSync(reads),
+        env: readFileSync(join(project.root, '.env'), 'utf8'),
+        stored: existsSync(join(project.root, 'store')),
+      };
+    } finally {
+      rmSync(bin, { recursive: true, force: true });
+      rmSync(project.root, { recursive: true, force: true });
+    }
+  }
+
+  it("another checkout's Bridge: exits 3 having read and written nothing", () => {
+    const r = store('0123abcd', 'A=1\n');
+    expect(r).toMatchObject({ status: 3, read: false, env: 'A=1\n', stored: false });
+    expect(r.stderr).toContain('belongs to another NanoClaw checkout');
+  });
+
+  it("this checkout's Bridge: the password is written", () => {
+    expect(store('mine', 'A=1\n').env).toBe(`A=1\nPROTON_MAIL_BRIDGE_PASSWORD=${NEW}\n`);
+  });
+
+  it('an existing password is left alone, and replaced by --reread, also for an unlabelled Bridge', () => {
+    const env = `A=1\nPROTON_MAIL_BRIDGE_PASSWORD=${OLD}\nB=2\n`;
+    expect(store('mine', env).env).toBe(env);
+    const r = store(undefined, env, ['--reread']);
+    expect(r.env).toBe(`A=1\nPROTON_MAIL_BRIDGE_PASSWORD=${NEW}\nB=2\n`);
+    expect(r.stdout + r.stderr).not.toContain(NEW);
+  });
+
+  it('a --reread that cannot read the vault keeps the old password', () => {
+    const env = `PROTON_MAIL_BRIDGE_PASSWORD=${OLD}\n`;
+    const r = store('mine', env, ['--reread'], 'short');
+    expect(r.status).not.toBe(0);
+    expect(r.env).toBe(env);
+  });
+});
+
+describe('what only the user can decide', () => {
+  it('every step that reads the vault is behind the owner check', () => {
+    const reads = skill.split('\n').filter((l) => /^(?!\s).*docker run.*\bsecrets\b/.test(l));
+    expect(reads).toHaveLength(1);
+    for (const l of reads) expect(l).toMatch(/^bash \S+owner-check\.sh >\/dev\/null && /);
+  });
+
+  it('a refusal tells an agent to stop and ask, not to adopt', () => {
+    expect(readFileSync(ownerCheck, 'utf8')).toMatch(/Agents: stop here and tell the user/);
+    expect(skill).toMatch(/\*\*If the check refuses, stop\*\*/);
+    expect(remove).toMatch(/An agent never sets it on its own/);
+  });
+
+  it('deleting the login to recover a damaged vault waits for the user to agree', () => {
+    const section = skill.slice(skill.indexOf('### Bridge container keeps restarting'));
+    const ask = section.indexOf('run it only once they agree');
+    expect(ask).toBeGreaterThan(0);
+    expect(section.indexOf('docker volume rm')).toBeGreaterThan(ask);
+  });
+});
+
 describe('store-secrets.sh keeps the account choice in .env', () => {
   it('passes PROTON_BRIDGE_ACCOUNT from .env to the vault read when the shell has none', () => {
-    const work = mkdtempSync(join(tmpdir(), 'store-secrets-'));
+    const work = scratchProject().root;
     try {
       const bin = join(work, 'bin');
       mkdirSync(bin);
@@ -487,7 +578,7 @@ describe('store-secrets.sh keeps the account choice in .env', () => {
       // read, and fails the certificate read so the script stops there.
       writeFileSync(
         join(bin, 'docker'),
-        `#!/bin/bash\nprintf '%s\\n' "\${PROTON_BRIDGE_ACCOUNT-unset}" >> ${JSON.stringify(seen)}\n` +
+        `#!/bin/bash\nif [ "$2" = inspect ]; then echo "$1 x not found" >&2; exit 1; fi\nprintf '%s\\n' "\${PROTON_BRIDGE_ACCOUNT-unset}" >> ${JSON.stringify(seen)}\n` +
           `case "\${@: -1}" in password) echo AAAAAAAAAAAAAAAAAAAAAAAA ;; *) exit 1 ;; esac\n`,
       );
       chmodSync(join(bin, 'docker'), 0o755);

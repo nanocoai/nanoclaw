@@ -22,7 +22,9 @@
 # "no such object" (daemon down, socket denied) stop the caller too.
 #
 # PROTON_BRIDGE_ADOPT=1 takes over a Bridge whose owner no longer exists (the
-# checkout was moved or deleted). Then re-run Run Bridge to relabel it.
+# checkout was moved or deleted). Then re-run Run Bridge to relabel it. Only the
+# user can say that it is gone (the label is a hash of its path), so an agent
+# sets this only after they have said so.
 #
 # On success prints `nanoclaw-proton-owner=<slug>` (the label to apply) on
 # stdout; messages go to stderr.
@@ -64,7 +66,7 @@ refuse() {
     echo "owner-check: PROTON_BRIDGE_ADOPT=1 — taking it over for this checkout ($mine)." >&2
     return 0
   fi
-  echo "owner-check: one Proton Mail Bridge serves one checkout. Remove Proton Mail from that checkout first (its REMOVE.md), or keep using it there. If that checkout no longer exists (moved or deleted), re-run with PROTON_BRIDGE_ADOPT=1." >&2
+  echo "owner-check: one Proton Mail Bridge serves one checkout. Remove Proton Mail from that checkout first (its REMOVE.md), or keep using it there. Agents: stop here and tell the user; run no later step of the skill. Only the user can say whether that checkout is gone (moved or deleted). If they confirm it is, PROTON_BRIDGE_ADOPT=1 takes over its Bridge, with the Proton login in it." >&2
   exit 3
 }
 
