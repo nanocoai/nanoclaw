@@ -19,6 +19,7 @@ import {
   frameInbound,
   isLoopbackHost,
   matchCardReply,
+  needsCodeNote,
   newCardToken,
   renderCardText,
   retryDelayMs,
@@ -911,6 +912,37 @@ describe('card tokens', () => {
   });
   it('go into a one-line subject', () => {
     expect(cardSubject('NC-AAAAAAAAAAAAA', 'Install\njq?')).toBe('[NC-AAAAAAAAAAAAA] Install jq?');
+  });
+});
+
+describe('a subject that may be a forward’s (I:, VS:)', () => {
+  const LINE = '[forwarded x]';
+  const note = 'Kan du se på den?';
+  const block = [
+    'Fra: Acme <billing@acme.example>',
+    'Dato: 3. december 2026',
+    'Til: Ole <ole@x.example>',
+    '',
+    'Betal nu.',
+  ];
+  const text = [note, '', ...block].join('\n');
+  it('labels a header block left in the text, and cuts no differently', () => {
+    expect(stripQuotedReply(text, 'VS: Faktura', LINE)).toBe([note, '', LINE, ...block].join('\n'));
+    expect(stripQuotedReply(text, 'I: Fattura', LINE)).toContain(LINE);
+    expect(stripQuotedReply(text, 'VS: Faktura')).toBe(text);
+  });
+  it('leaves a plain reply, and any other subject, as it was', () => {
+    expect(stripQuotedReply('Kiitos, sopii.', 'VS: Kokous', LINE)).toBe('Kiitos, sopii.');
+    expect(stripQuotedReply('Fra: mandag er jeg væk', 'VS: Møde', LINE)).toBe('Fra: mandag er jeg væk');
+    expect(stripQuotedReply(text, 'Re: Faktura', LINE)).not.toContain(LINE);
+  });
+});
+
+describe('needsCodeNote', () => {
+  it('stays linear on a body of open brackets', () => {
+    const t0 = performance.now();
+    expect(needsCodeNote('['.repeat(50_000) + `[${'a '.repeat(25_000)}`, 'abcd1234')).toBe(false);
+    expect(performance.now() - t0).toBeLessThan(1500);
   });
 });
 
