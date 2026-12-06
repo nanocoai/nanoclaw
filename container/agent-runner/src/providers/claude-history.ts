@@ -289,6 +289,26 @@ function decideContinuationRotation(
   return null;
 }
 
+export function claudeTranscriptParentUuid(sessionId: string, messageUuid: string): string | null {
+  const transcriptPath = findContinuationFile(path.join(claudeConfigDirectory(), 'projects'), `${sessionId}.jsonl`);
+  if (!transcriptPath) return null;
+  try {
+    for (const line of fs.readFileSync(transcriptPath, 'utf-8').split('\n')) {
+      if (!line.trim()) continue;
+      let entry: { uuid?: string; parentUuid?: string | null } | undefined;
+      try {
+        entry = JSON.parse(line) as { uuid?: string; parentUuid?: string | null };
+      } catch {
+        entry = undefined;
+      }
+      if (entry?.uuid === messageUuid) return typeof entry.parentUuid === 'string' ? entry.parentUuid : null;
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
 /** The transcript's path, null when it does not exist, undefined when the lookup itself failed. */
 function findContinuationFile(root: string, fileName: string): string | null | undefined {
   let directories: string[];

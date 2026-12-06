@@ -1,3 +1,5 @@
+import { randomUUID } from 'node:crypto';
+
 import { query as sdkQuery, type HookCallback, type PreCompactHookInput } from '@anthropic-ai/claude-agent-sdk';
 
 import { clearContainerToolInFlight, setContainerToolInFlight } from '../db/container-state.js';
@@ -17,7 +19,7 @@ import {
 } from './claude-config.js';
 // Transcript archiving and rotation are this provider's own concern: both
 // read the SDK's on-disk .jsonl, which no other provider has.
-import { archiveClaudeTranscript, rotateClaudeContinuation } from './claude-history.js';
+import { archiveClaudeTranscript, claudeTranscriptParentUuid, rotateClaudeContinuation } from './claude-history.js';
 import { registerProvider } from './provider-registry.js';
 import type { AgentProvider, AgentQuery, ProviderEvent, ProviderOptions, QueryInput } from './types.js';
 
@@ -75,6 +77,7 @@ interface SDKUserMessage {
   message: { role: 'user'; content: string };
   parent_tool_use_id: null;
   session_id: string;
+  uuid?: `${string}-${string}-${string}-${string}-${string}`;
 }
 
 /**
@@ -91,6 +94,7 @@ class MessageStream {
       message: { role: 'user', content: text },
       parent_tool_use_id: null,
       session_id: '',
+      uuid: randomUUID() as `${string}-${string}-${string}-${string}-${string}`,
     });
     this.waiting?.();
   }
@@ -207,6 +211,62 @@ const CLAUDE_CODE_AUTO_COMPACT_WINDOW = process.env.CLAUDE_CODE_AUTO_COMPACT_WIN
  * session ID, etc.
  */
 const STALE_SESSION_RE = /no conversation found|ENOENT.*\.jsonl|session.*not found/i;
+const SAFEGUARD_REFUSAL_RE = /safeguards?\s+(?:flagged|stopped)/i;
+const SAFEGUARD_NOTICE =
+  "That request was blocked by the model provider's safety filter, so I couldn't answer it. You can keep chatting normally.";
+const CONTINUATION_PREFIX = 'claude-continuation:v1:';
+
+interface ClaudeContinuationState {
+  sessionId: string;
+  resumeAt?: string;
+  dropsTurn?: string;
+}
+
+function encodeClaudeContinuation(state: ClaudeContinuationState): string {
+  return `${CONTINUATION_PREFIX}${JSON.stringify(state)}`;
+}
+
+function decodeClaudeContinuation(raw: string | undefined): ClaudeContinuationState | undefined {
+  if (!raw) return undefined;
+  if (!raw.startsWith(CONTINUATION_PREFIX)) return { sessionId: raw };
+  try {
+    const parsed = JSON.parse(raw.slice(CONTINUATION_PREFIX.length)) as Partial<ClaudeContinuationState>;
+    if (typeof parsed.sessionId !== 'string') return { sessionId: raw };
+    return {
+      sessionId: parsed.sessionId,
+      ...(typeof parsed.resumeAt === 'string' && typeof parsed.dropsTurn === 'string'
+        ? { resumeAt: parsed.resumeAt, dropsTurn: parsed.dropsTurn }
+        : {}),
+    };
+  } catch {
+    return { sessionId: raw };
+  }
+}
+
+function isSafeguardRefusalText(text: unknown): boolean {
+  return typeof text === 'string' && SAFEGUARD_REFUSAL_RE.test(text);
+}
+
+function safeguardRestart(
+  sessionId: string | undefined,
+  userMessageUuid: string | null | undefined,
+  category: string | null | undefined,
+): { continuation: string | null; reason: string } {
+  const kind = category ? ` [${category}]` : '';
+  if (sessionId && userMessageUuid) {
+    const resumeAt = claudeTranscriptParentUuid(sessionId, userMessageUuid);
+    if (resumeAt) {
+      return {
+        continuation: encodeClaudeContinuation({ sessionId, resumeAt, dropsTurn: userMessageUuid }),
+        reason: `Claude safeguard refusal${kind}; rewinding the session before the refused turn`,
+      };
+    }
+  }
+  return {
+    continuation: null,
+    reason: `Claude safeguard refusal${kind}; starting a fresh session`,
+  };
+}
 
 export class ClaudeProvider implements AgentProvider {
   private assistantName?: string;
@@ -257,7 +317,12 @@ export class ClaudeProvider implements AgentProvider {
    * cold-resume within the host's idle ceiling (see claude-history.ts).
    */
   maybeRotateContinuation(continuation: string, _cwd: string): string | null {
-    return rotateClaudeContinuation({ continuation, assistantName: this.assistantName, log }, REAL_CLOCK);
+    const decoded = decodeClaudeContinuation(continuation);
+    if (!decoded) return null;
+    return rotateClaudeContinuation(
+      { continuation: decoded.sessionId, assistantName: this.assistantName, log },
+      REAL_CLOCK,
+    );
   }
 
   query(input: QueryInput): AgentQuery {
@@ -266,13 +331,17 @@ export class ClaudeProvider implements AgentProvider {
     stream.push(input.prompt);
 
     const instructions = input.systemContext?.instructions;
+    const continuation = decodeClaudeContinuation(input.continuation);
 
     const sdkResult = sdkQuery({
       prompt: stream,
       options: {
         cwd: input.cwd,
         additionalDirectories: this.additionalDirectories,
-        resume: input.continuation,
+        resume: continuation?.sessionId,
+        ...(continuation?.resumeAt
+          ? { forkSession: true, resumeSessionAt: continuation.resumeAt, resumeDropsTurn: continuation.dropsTurn }
+          : {}),
         pathToClaudeCodeExecutable: '/pnpm/claude',
         // The append (agent name + destinations) is rebuilt at every container
         // start. Left to the SDK default, Claude Code records the prompt on a
@@ -316,6 +385,10 @@ export class ClaudeProvider implements AgentProvider {
     async function* translateEvents(): AsyncGenerator<ProviderEvent> {
       let messageCount = 0;
       let lastStreamActivityAt = 0;
+      let currentSessionId: string | undefined;
+      let refusal:
+        | { userMessageUuid?: string | null; category?: string | null }
+        | undefined;
       for await (const message of sdkResult) {
         if (aborted) return;
 
@@ -333,6 +406,7 @@ export class ClaudeProvider implements AgentProvider {
         yield { type: 'activity' };
 
         if (message.type === 'system' && message.subtype === 'init') {
+          currentSessionId = message.session_id;
           yield { type: 'init', continuation: message.session_id };
         } else if (message.type === 'assistant') {
           // Surface each assistant message's text as it streams in. The final
@@ -360,12 +434,36 @@ export class ClaudeProvider implements AgentProvider {
               .join('');
             if (text) yield { type: 'text', text };
           }
+        } else if (
+          message.type === 'system' &&
+          ((message as { subtype?: string }).subtype === 'model_refusal_fallback' ||
+            (message as { subtype?: string }).subtype === 'model_refusal_no_fallback')
+        ) {
+          const refusalMessage = message as {
+            scope?: 'session' | 'local';
+            refused_user_message_uuid?: string | null;
+            api_refusal_category?: string | null;
+            content?: string;
+          };
+          if (refusalMessage.scope !== 'local') {
+            refusal = {
+              userMessageUuid: refusalMessage.refused_user_message_uuid,
+              category: refusalMessage.api_refusal_category,
+            };
+          }
+          if (refusalMessage.content) yield { type: 'progress', message: refusalMessage.content };
         } else if (message.type === 'result') {
           // `result` text exists only on subtype:"success"; error subtypes
           // (e.g. a non-retryable 403 billing_error) carry their message in
           // `errors[]` instead. Keep that actionable notice separate from
           // model output so the poll-loop can deliver it without scratchpad.
-          const m = message as { result?: string; is_error?: boolean; errors?: string[] };
+          const m = message as {
+            result?: string;
+            is_error?: boolean;
+            errors?: string[];
+            stop_reason?: string;
+            session_id?: string;
+          };
           const isError = m.is_error === true;
           // Some failures (e.g. an invalid API key) leave errors[] empty and put
           // the SDK's own notice in `result`. Other result text can echo upstream
@@ -374,11 +472,26 @@ export class ClaudeProvider implements AgentProvider {
           // Notice first, hint on its own line: setup's ping shows only the first line.
           const hint = SDK_NOTICES.get(candidate);
           const resultAsError = hint ? `${candidate}\n${hint}` : '';
+          const providerError = m.errors?.length ? m.errors.join('\n') : resultAsError || undefined;
+          const safeguarded =
+            refusal !== undefined ||
+            m.stop_reason === 'refusal' ||
+            isSafeguardRefusalText(providerError) ||
+            isSafeguardRefusalText(m.result);
+          const restartSession = safeguarded
+            ? safeguardRestart(
+                m.session_id ?? currentSessionId,
+                refusal?.userMessageUuid,
+                refusal?.category,
+              )
+            : undefined;
+          refusal = undefined;
           yield {
             type: 'result',
             text: resultAsError ? null : (m.result ?? null),
             isError,
-            error: m.errors?.length ? m.errors.join('\n') : resultAsError || undefined,
+            error: safeguarded && isError ? SAFEGUARD_NOTICE : providerError,
+            ...(restartSession ? { restartSession } : {}),
           };
         } else if (message.type === 'system' && (message as { subtype?: string }).subtype === 'api_retry') {
           yield { type: 'error', message: 'API retry', retryable: true };

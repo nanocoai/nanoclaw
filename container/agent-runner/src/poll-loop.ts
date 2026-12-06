@@ -275,7 +275,11 @@ export async function runPollLoop(config: PollLoopConfig): Promise<void> {
         midTurnCompleteDelivery,
         config.signal,
       );
-      if (result.continuation && result.continuation !== continuation) {
+      if (result.restartSession) {
+        continuation = result.restartSession.continuation ?? undefined;
+        if (continuation) setContinuation(config.providerName, continuation);
+        else clearContinuation(config.providerName);
+      } else if (result.continuation && result.continuation !== continuation) {
         continuation = result.continuation;
         setContinuation(config.providerName, continuation);
       }
@@ -350,6 +354,7 @@ function formatMessagesWithCommands(
 
 interface QueryResult {
   continuation?: string;
+  restartSession?: { continuation: string | null };
 }
 
 export async function processQuery(
@@ -375,6 +380,7 @@ export async function processQuery(
   // adoptTurn mutates routing in place; keep the caller's batch route intact.
   routing = { ...routing };
   let queryContinuation: string | undefined;
+  let restartedSession: { continuation: string | null } | undefined;
   let done = false;
   let unwrappedNudged = false;
   // Once-per-turn guard for the task-run "<message> block was not delivered"
@@ -618,6 +624,7 @@ export async function processQuery(
         markCompleted(initialBatchIds);
         const resultText = event.text ?? '';
         const failed = event.isError === true;
+        const restart = event.restartSession;
         if (resultText || failed) {
           const { hasUnwrapped, taskBlocks, undelivered } = await dispatchResultText(resultText, routing, {
             midTurnSent,
@@ -631,7 +638,8 @@ export async function processQuery(
           });
           // Completed partial output remains deliverable, but an explicit
           // provider failure must keep its status and never trigger a retry.
-          const willRetryTaskBlocks = !failed && shouldNudgeTaskBlocks(routing.taskRun, taskBlocks, taskBlockNudged);
+          const willRetryTaskBlocks =
+            !failed && !restart && shouldNudgeTaskBlocks(routing.taskRun, taskBlocks, taskBlockNudged);
           // One-door task delivery: the final text becomes the run log entry
           // while explicit append-log calls remain optional additive notes.
           // Errors included: a failed run's text belongs in its log, not chat.
@@ -652,7 +660,7 @@ export async function processQuery(
           // An unwrapped final text only warrants the wrap-nudge when no
           // <message> block was delivered this turn. If a reply already went
           // out as a block, the unwrapped tail stays in the scratchpad log.
-          const willRetryWrapping = !failed && hasUnwrapped && !unwrappedNudged;
+          const willRetryWrapping = !failed && !restart && hasUnwrapped && !unwrappedNudged;
           notifyExchangeComplete(onExchangeComplete, {
             prompt: archivePrompts[0] ?? initialPrompt,
             result: archivedResult,
@@ -694,6 +702,20 @@ export async function processQuery(
           // user prompt at their own position in the FIFO queue.
           archivePrompts.shift();
         } else archivePrompts.shift();
+        if (restart) {
+          if (restart.continuation) {
+            restartedSession = { continuation: restart.continuation };
+            queryContinuation = restart.continuation;
+            setContinuation(providerName, restart.continuation);
+          } else {
+            restartedSession = { continuation: null };
+            queryContinuation = undefined;
+            clearContinuation(providerName);
+          }
+          log(`WARN: ${restart.reason}`);
+          query.abort();
+          break;
+        }
         // Turn boundary: reset the per-turn sent count after the result's
         // nudge decision has used it. A nudge retry re-counts via its own
         // text events before the retry result, so resetting on every result
@@ -763,7 +785,10 @@ export async function processQuery(
     clearInterval(pollHandle);
   }
 
-  return { continuation: queryContinuation };
+  return {
+    continuation: queryContinuation,
+    ...(restartedSession ? { restartSession: restartedSession } : {}),
+  };
 }
 
 function notifyExchangeComplete(
