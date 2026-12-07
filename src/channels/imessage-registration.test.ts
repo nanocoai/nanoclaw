@@ -10,11 +10,11 @@
  * fails to evaluate (so the channel genuinely would not register).
  *
  * It requires NO npm dependency: registration is a pure top-level call.
- * Neither backend's package loads at module import — the hosted `spectrum-ts`
- * only via a runtime dynamic import inside setup(), and the local
- * `chat-adapter-imessage` only via a dynamic import inside the factory's local
- * branch (never at module load). That's what lets the barrel evaluate before
- * /add-imessage has installed either SDK.
+ * Neither backend's packages load at module import — the hosted `spectrum-ts`
+ * and the local `@spectrum-ts/core` + `@spectrum-ts/imessage-local` are each
+ * reached only via a runtime dynamic import inside setup() (never at module
+ * load). That's what lets the barrel evaluate before /add-imessage has
+ * installed either SDK.
  */
 import { describe, it, expect } from 'vitest';
 
