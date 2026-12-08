@@ -76,6 +76,8 @@ export interface SpectrumContent {
   size?: number | null;
   duration?: number;
   items?: Array<{ id?: string | null; content?: SpectrumContent }>;
+  /** Inner content of a `reply` (an inline thread reply). */
+  content?: SpectrumContent;
   emoji?: string;
   target?: { id?: string | null; direction?: string; content?: SpectrumContent } | null;
   read?: () => Promise<Uint8Array>;
@@ -427,6 +429,11 @@ export async function normalizeContent(
     for (const item of content.items ?? []) {
       await normalizeContent(item?.content, readMedia, out);
     }
+    return;
+  }
+  if (content.type === 'reply') {
+    // Inline thread replies wrap the real content; unwrap it.
+    await normalizeContent(content.content, readMedia, out);
     return;
   }
   if (content.type === 'reaction') {
