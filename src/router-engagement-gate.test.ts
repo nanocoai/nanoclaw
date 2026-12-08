@@ -1,0 +1,253 @@
+/**
+ * Router per-wiring engagement gate: registered gates run in registration order
+ * after core evaluates engagement, access, and sender scope, and before
+ * deliverToAgent creates a session or writes a message. Gates can only narrow
+ * ('wake' -> 'accumulate' -> 'drop'), respect ignored_message_policy, observe
+ * unaddressed messages, and fail closed on throw.
+ *
+ * Exercised through the real routeInbound path with the permissions module
+ * loaded.
+ */
+import fs from 'fs';
+import Database from 'better-sqlite3';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+vi.mock('./container-runner.js', () => ({
+  wakeContainer: vi.fn().mockResolvedValue(true),
+  isContainerRunning: vi.fn().mockReturnValue(false),
+  getActiveContainerCount: vi.fn().mockReturnValue(0),
+  killContainer: vi.fn(),
+}));
+
+vi.mock('./config.js', async () => {
+  const actual = await vi.importActual<typeof import('./config.js')>('./config.js');
+  return { ...actual, DATA_DIR: '/tmp/nanoclaw-test-engagement-gate' };
+});
+
+import {
+  closeDb,
+  createAgentGroup,
+  createMessagingGroup,
+  createMessagingGroupAgent,
+  getDb,
+  initTestDb,
+  runMigrations,
+} from './db/index.js';
+import { initChannelAdapters, registerChannelAdapter, teardownChannelAdapters } from './channels/channel-registry.js';
+import type { ChannelAdapter, ChannelDefaults } from './channels/adapter.js';
+import { inboundDbPath } from './mailbox/sqlite/paths.js';
+import './modules/permissions/index.js';
+import { registerEngagementGate, routeInbound, type EngagementGateInput, type EngagementOutcome } from './router.js';
+import { wakeContainer } from './container-runner.js';
+
+const TEST_DIR = '/tmp/nanoclaw-test-engagement-gate';
+
+const channelDefaults: ChannelDefaults = {
+  dm: { engageMode: 'pattern', engagePattern: '.', threads: true, unknownSenderPolicy: 'public' },
+  group: { engageMode: 'mention-sticky', threads: true, unknownSenderPolicy: 'public' },
+  mentions: 'platform',
+};
+
+function makeAdapter(): ChannelAdapter {
+  return {
+    name: 'testchat',
+    channelType: 'testchat',
+    supportsThreads: true,
+    defaults: channelDefaults,
+    setup: async () => {},
+    teardown: async () => {},
+    isConnected: () => true,
+    deliver: async () => undefined,
+  };
+}
+
+function now(): string {
+  return new Date().toISOString();
+}
+
+const cleanups: Array<() => void> = [];
+
+function addGate(fn: (input: EngagementGateInput) => EngagementOutcome | Promise<EngagementOutcome>): void {
+  cleanups.push(registerEngagementGate(fn));
+}
+
+async function seed(
+  opts: {
+    scope?: 'all' | 'known';
+    policy?: 'drop' | 'accumulate';
+    mode?: 'pattern' | 'mention';
+    threads?: 0 | 1;
+  } = {},
+): Promise<void> {
+  const created_at = now();
+  await createAgentGroup({ id: 'ag-1', name: 'Agent', folder: 'agent', agent_provider: null, created_at });
+  await createMessagingGroup({
+    id: 'mg-1',
+    channel_type: 'testchat',
+    platform_id: 'testchat:C1',
+    instance: 'testchat',
+    name: 'General',
+    is_group: 1,
+    unknown_sender_policy: 'public',
+    created_at,
+  });
+  await createMessagingGroupAgent({
+    id: 'mga-1',
+    messaging_group_id: 'mg-1',
+    agent_group_id: 'ag-1',
+    engage_mode: opts.mode ?? 'pattern',
+    engage_pattern: opts.mode === 'mention' ? null : '.',
+    sender_scope: opts.scope ?? 'all',
+    ignored_message_policy: opts.policy ?? 'drop',
+    session_mode: 'shared',
+    priority: 0,
+    threads: opts.threads ?? 1,
+    created_at,
+  });
+}
+
+function send(opts: { text?: string; threadId?: string | null; isMention?: boolean } = {}): Promise<void> {
+  return routeInbound({
+    channelType: 'testchat',
+    platformId: 'testchat:C1',
+    threadId: opts.threadId ?? null,
+    message: {
+      id: 'm1',
+      kind: 'chat-sdk',
+      timestamp: now(),
+      isGroup: true,
+      isMention: opts.isMention ?? false,
+      content: JSON.stringify({ sender: 'Alex', senderId: 'U1', text: opts.text ?? 'hello' }),
+    },
+  });
+}
+
+async function sessionRows(): Promise<Array<{ id: string }>> {
+  return getDb().all<{ id: string }>('SELECT id FROM sessions');
+}
+
+function readInboundRows(sessionId: string): Array<{ trigger: number; content: string }> {
+  const db = new Database(inboundDbPath('ag-1', sessionId), { readonly: true });
+  try {
+    return db.prepare('SELECT trigger, content FROM messages_in').all() as Array<{ trigger: number; content: string }>;
+  } finally {
+    db.close();
+  }
+}
+
+beforeEach(async () => {
+  vi.mocked(wakeContainer).mockClear();
+  if (fs.existsSync(TEST_DIR)) fs.rmSync(TEST_DIR, { recursive: true });
+  fs.mkdirSync(TEST_DIR, { recursive: true });
+  await runMigrations(await initTestDb());
+  registerChannelAdapter('testchat', { factory: () => makeAdapter(), defaults: channelDefaults });
+  await initChannelAdapters(() => ({
+    onInbound: () => {},
+    onInboundEvent: () => {},
+    onMetadata: () => {},
+    onAction: () => {},
+  }));
+});
+
+afterEach(async () => {
+  while (cleanups.length > 0) cleanups.pop()!();
+  await teardownChannelAdapters();
+  await closeDb();
+  if (fs.existsSync(TEST_DIR)) fs.rmSync(TEST_DIR, { recursive: true });
+});
+
+describe('registerEngagementGate', () => {
+  it('leaves routing unchanged when no gate changes the outcome', async () => {
+    await seed();
+    addGate((input) => input.outcome);
+    await send();
+    expect(wakeContainer).toHaveBeenCalledTimes(1);
+    expect(await sessionRows()).toHaveLength(1);
+  });
+
+  it('lowering wake to drop creates no session and wakes nothing', async () => {
+    await seed({ policy: 'accumulate' });
+    addGate(() => 'drop');
+    await send();
+    expect(wakeContainer).not.toHaveBeenCalled();
+    expect(await sessionRows()).toHaveLength(0);
+  });
+
+  it('lowering wake to accumulate on an accumulate wiring stores trigger=0 without waking', async () => {
+    await seed({ policy: 'accumulate' });
+    addGate(() => 'accumulate');
+    await send();
+    expect(wakeContainer).not.toHaveBeenCalled();
+    const sessions = await sessionRows();
+    expect(sessions).toHaveLength(1);
+    const rows = readInboundRows(sessions[0].id);
+    expect(rows).toHaveLength(1);
+    expect(rows[0].trigger).toBe(0);
+  });
+
+  it('lowering wake to accumulate on a drop wiring drops without creating a session', async () => {
+    await seed({ policy: 'drop' });
+    addGate(() => 'accumulate');
+    await send();
+    expect(wakeContainer).not.toHaveBeenCalled();
+    expect(await sessionRows()).toHaveLength(0);
+  });
+
+  it('cannot widen a sender-scope refusal back to wake or accumulate', async () => {
+    await seed({ scope: 'known', policy: 'accumulate' });
+    const seen: EngagementOutcome[] = [];
+    addGate((input) => {
+      seen.push(input.outcome);
+      return 'wake';
+    });
+    await send();
+    expect(seen).toEqual(['drop']);
+    expect(wakeContainer).not.toHaveBeenCalled();
+    expect(await sessionRows()).toHaveLength(0);
+  });
+
+  it('invokes gates on unaddressed messages and passes the wiring-resolved threadId', async () => {
+    await seed({ mode: 'mention', policy: 'drop', threads: 0 });
+    const observed: Array<{ outcome: EngagementOutcome; threadId: string | null }> = [];
+    addGate((input) => {
+      observed.push({ outcome: input.outcome, threadId: input.threadId });
+      return input.outcome;
+    });
+    await send({ threadId: 't-123', isMention: false });
+    expect(observed).toEqual([{ outcome: 'drop', threadId: null }]);
+    expect(wakeContainer).not.toHaveBeenCalled();
+    expect(await sessionRows()).toHaveLength(0);
+  });
+
+  it('composes multiple gates in registration order with the narrowest outcome winning', async () => {
+    await seed({ policy: 'accumulate' });
+    const trace: Array<[string, EngagementOutcome]> = [];
+    addGate((input) => {
+      trace.push(['first', input.outcome]);
+      return 'accumulate';
+    });
+    addGate((input) => {
+      trace.push(['second', input.outcome]);
+      return 'wake'; // attempted widening is ignored
+    });
+    await send();
+    expect(trace).toEqual([
+      ['first', 'wake'],
+      ['second', 'accumulate'],
+    ]);
+    expect(wakeContainer).not.toHaveBeenCalled();
+    const sessions = await sessionRows();
+    expect(sessions).toHaveLength(1);
+    expect(readInboundRows(sessions[0].id)[0].trigger).toBe(0);
+  });
+
+  it('fails closed when a gate throws: writes and wakes nothing', async () => {
+    await seed({ policy: 'accumulate' });
+    addGate(() => {
+      throw new Error('gate failed');
+    });
+    await expect(send()).rejects.toThrow('gate failed');
+    expect(wakeContainer).not.toHaveBeenCalled();
+    expect(await sessionRows()).toHaveLength(0);
+  });
+});

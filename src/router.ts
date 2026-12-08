@@ -115,6 +115,56 @@ export function setSenderScopeGate(fn: SenderScopeGateFn): void {
 }
 
 /**
+ * Per-wiring engagement-gate hook. For each wired agent, core decides whether
+ * an inbound message will 'wake' the agent, 'accumulate' (stored silently as
+ * context), or 'drop'. Registered gates then run in registration order before
+ * anything is written.
+ *
+ * A gate can only narrow the outcome ('wake' -> 'accumulate' -> 'drop'), so it
+ * can never admit a sender refused by the access or sender-scope gate. A gate
+ * returning 'accumulate' on a wiring whose ignored_message_policy is 'drop'
+ * becomes 'drop'. Gates are invoked even when the outcome is already 'drop' so
+ * rate or loop limiters can observe unaddressed traffic.
+ *
+ * A throw fails the route (matching the access gate), writing and waking
+ * nothing for that wiring. Returns an unregister function.
+ */
+export type EngagementOutcome = 'wake' | 'accumulate' | 'drop';
+
+export interface EngagementGateInput {
+  event: InboundEvent;
+  userId: string | null;
+  mg: MessagingGroup;
+  wiring: Readonly<MessagingGroupAgent>;
+  /** Thread id after the wiring's thread policy (null = no thread). */
+  threadId: string | null;
+  outcome: EngagementOutcome;
+}
+
+export type EngagementGateFn = (input: EngagementGateInput) => EngagementOutcome | Promise<EngagementOutcome>;
+
+const OUTCOME_RANK: Record<EngagementOutcome, number> = { drop: 0, accumulate: 1, wake: 2 };
+
+const engagementGates: EngagementGateFn[] = [];
+
+export function registerEngagementGate(fn: EngagementGateFn): () => void {
+  engagementGates.push(fn);
+  return () => {
+    const idx = engagementGates.indexOf(fn);
+    if (idx !== -1) engagementGates.splice(idx, 1);
+  };
+}
+
+async function applyEngagementGates(input: EngagementGateInput): Promise<EngagementOutcome> {
+  let { outcome } = input;
+  for (const gate of engagementGates) {
+    const asked = await gate({ ...input, outcome });
+    if (OUTCOME_RANK[asked] < OUTCOME_RANK[outcome]) outcome = asked;
+  }
+  return outcome === 'accumulate' && input.wiring.ignored_message_policy !== 'accumulate' ? 'drop' : outcome;
+}
+
+/**
  * Message-interceptor hook. Runs at the very top of routeInbound, before
  * messaging-group resolution. When an interceptor returns true the message is
  * consumed and routing stops. Multiple interceptors may register; they run in
@@ -399,7 +449,24 @@ export async function routeInbound(event: InboundEvent): Promise<void> {
     const accessOk = engages && (!accessGate || (await accessGate(event, userId, mg, agent.agent_group_id)).allowed);
     const scopeOk = engages && (!senderScopeGate || (await senderScopeGate(event, userId, mg, agent)).allowed);
 
-    if (engages && accessOk && scopeOk) {
+    // Accumulate stores the message as silent context. We allow it when
+    // engagement simply didn't fire, but NOT when engagement fired and
+    // the access/scope gate refused — those refusals are security
+    // decisions about an untrusted sender, and silently storing their
+    // message (which also stages their attachments to disk via
+    // writeSessionMessage → extractAttachmentFiles) is exactly what the
+    // gate is meant to prevent.
+    const accumulates = !engages && agent.ignored_message_policy === 'accumulate';
+    const outcome = await applyEngagementGates({
+      event,
+      userId,
+      mg,
+      wiring: agent,
+      threadId: effectiveThreadId,
+      outcome: engages && accessOk && scopeOk ? 'wake' : accumulates ? 'accumulate' : 'drop',
+    });
+
+    if (outcome === 'wake') {
       await deliverToAgent(agent, agentGroup, mg, event, userId, threadsEnabled, effectiveThreadId, true);
       engagedCount++;
 
@@ -424,14 +491,7 @@ export async function routeInbound(event: InboundEvent): Promise<void> {
           log.warn('adapter.subscribe failed', { channelType: event.channelType, threadId: effectiveThreadId, err });
         });
       }
-    } else if (agent.ignored_message_policy === 'accumulate' && !(engages && (!accessOk || !scopeOk))) {
-      // Accumulate stores the message as silent context. We allow it when
-      // engagement simply didn't fire, but NOT when engagement fired and
-      // the access/scope gate refused — those refusals are security
-      // decisions about an untrusted sender, and silently storing their
-      // message (which also stages their attachments to disk via
-      // writeSessionMessage → extractAttachmentFiles) is exactly what the
-      // gate is meant to prevent.
+    } else if (outcome === 'accumulate') {
       await deliverToAgent(agent, agentGroup, mg, event, userId, threadsEnabled, effectiveThreadId, false);
       accumulatedCount++;
     } else {
