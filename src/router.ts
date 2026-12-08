@@ -116,25 +116,30 @@ export function setSenderScopeGate(fn: SenderScopeGateFn): void {
 
 /**
  * Per-wiring engagement-gate hook. For each wired agent, core decides whether
- * an inbound message will 'wake' the agent, 'accumulate' (stored silently as
- * context), or 'drop'. Registered gates then run in registration order before
- * anything is written.
+ * an inbound message will 'wake' the agent, 'accumulate' (stored as context),
+ * or 'drop'. Registered gates then run in registration order before anything
+ * is written for that wiring.
  *
  * A gate can only narrow the outcome ('wake' -> 'accumulate' -> 'drop'), so it
  * can never admit a sender refused by the access or sender-scope gate. A gate
  * returning 'accumulate' on a wiring whose ignored_message_policy is 'drop'
  * becomes 'drop'. Gates are invoked even when the outcome is already 'drop' so
- * rate or loop limiters can observe unaddressed traffic.
+ * rate or loop limiters can observe unaddressed traffic — note that core only
+ * runs access and sender-scope gates when engagement fires, so 'drop' and
+ * 'accumulate' do not imply an admitted sender.
  *
- * A throw fails the route (matching the access gate), writing and waking
- * nothing for that wiring. Returns an unregister function.
+ * Gates receive shallow-isolated snapshots of event, mg, and wiring so
+ * mutations inside a gate cannot alter routing or subsequent wirings. A throw
+ * or invalid return value fails closed and aborts routing for the current and
+ * remaining wirings (matching the access gate; earlier wirings have already
+ * been delivered). Returns an idempotent unregister function.
  */
 export type EngagementOutcome = 'wake' | 'accumulate' | 'drop';
 
 export interface EngagementGateInput {
-  event: InboundEvent;
+  event: Readonly<InboundEvent>;
   userId: string | null;
-  mg: MessagingGroup;
+  mg: Readonly<MessagingGroup>;
   wiring: Readonly<MessagingGroupAgent>;
   /** Thread id after the wiring's thread policy (null = no thread). */
   threadId: string | null;
@@ -145,20 +150,43 @@ export type EngagementGateFn = (input: EngagementGateInput) => EngagementOutcome
 
 const OUTCOME_RANK: Record<EngagementOutcome, number> = { drop: 0, accumulate: 1, wake: 2 };
 
-const engagementGates: EngagementGateFn[] = [];
+interface EngagementGateEntry {
+  gate: EngagementGateFn;
+}
+
+const engagementGates = new Set<EngagementGateEntry>();
 
 export function registerEngagementGate(fn: EngagementGateFn): () => void {
-  engagementGates.push(fn);
+  const entry: EngagementGateEntry = { gate: fn };
+  engagementGates.add(entry);
   return () => {
-    const idx = engagementGates.indexOf(fn);
-    if (idx !== -1) engagementGates.splice(idx, 1);
+    engagementGates.delete(entry);
   };
 }
 
 async function applyEngagementGates(input: EngagementGateInput): Promise<EngagementOutcome> {
   let { outcome } = input;
-  for (const gate of engagementGates) {
-    const asked = await gate({ ...input, outcome });
+  if (engagementGates.size === 0) {
+    return outcome === 'accumulate' && input.wiring.ignored_message_policy !== 'accumulate' ? 'drop' : outcome;
+  }
+  const snapshot = [...engagementGates];
+  for (const { gate } of snapshot) {
+    const gateEvent: InboundEvent = {
+      ...input.event,
+      message: { ...input.event.message },
+      ...(input.event.replyTo ? { replyTo: { ...input.event.replyTo } } : {}),
+    };
+    const asked = await gate({
+      event: gateEvent,
+      userId: input.userId,
+      mg: { ...input.mg },
+      wiring: { ...input.wiring },
+      threadId: input.threadId,
+      outcome,
+    });
+    if (typeof asked !== 'string' || !Object.hasOwn(OUTCOME_RANK, asked)) {
+      throw new Error(`Invalid engagement gate outcome: ${String(asked)}`);
+    }
     if (OUTCOME_RANK[asked] < OUTCOME_RANK[outcome]) outcome = asked;
   }
   return outcome === 'accumulate' && input.wiring.ignored_message_policy !== 'accumulate' ? 'drop' : outcome;

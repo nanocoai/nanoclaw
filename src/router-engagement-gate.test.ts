@@ -241,12 +241,124 @@ describe('registerEngagementGate', () => {
     expect(readInboundRows(sessions[0].id)[0].trigger).toBe(0);
   });
 
-  it('fails closed when a gate throws: writes and wakes nothing', async () => {
+  it('fails closed when a gate throws or rejects: writes and wakes nothing', async () => {
     await seed({ policy: 'accumulate' });
-    addGate(() => {
+    addGate(async () => {
+      await Promise.resolve();
       throw new Error('gate failed');
     });
     await expect(send()).rejects.toThrow('gate failed');
+    expect(wakeContainer).not.toHaveBeenCalled();
+    expect(await sessionRows()).toHaveLength(0);
+  });
+
+  it('awaits async gates before deciding whether to wake', async () => {
+    await seed({ policy: 'accumulate' });
+    addGate(async (): Promise<EngagementOutcome> => {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      return 'drop';
+    });
+    await send();
+    expect(wakeContainer).not.toHaveBeenCalled();
+    expect(await sessionRows()).toHaveLength(0);
+  });
+
+  it('unregistering mid-evaluation never skips the next gate and is idempotent per registration', async () => {
+    await seed();
+    const calls: string[] = [];
+    const duplicateFn = (input: EngagementGateInput): EngagementOutcome => {
+      calls.push('dup');
+      return input.outcome;
+    };
+
+    const unregisterFirst = registerEngagementGate(async (input) => {
+      calls.push('first');
+      unregisterFirst();
+      return input.outcome;
+    });
+    cleanups.push(unregisterFirst);
+    addGate(() => {
+      calls.push('second');
+      return 'drop';
+    });
+
+    await send();
+    expect(calls).toEqual(['first', 'second']);
+    expect(wakeContainer).not.toHaveBeenCalled();
+
+    // Registering the same function twice produces two independent handles:
+    // calling the first handle twice must leave the second registration active.
+    calls.length = 0;
+    const unregA = registerEngagementGate(duplicateFn);
+    const unregB = registerEngagementGate(duplicateFn);
+    cleanups.push(unregA, unregB);
+    unregA();
+    unregA();
+    await send();
+    expect(calls).toEqual(['second', 'dup']);
+  });
+
+  it('cannot widen an access-gate refusal on a request_approval group', async () => {
+    await seed({ scope: 'all', policy: 'accumulate' });
+    await getDb().run("UPDATE messaging_groups SET unknown_sender_policy = 'request_approval' WHERE id = 'mg-1'");
+    const seen: EngagementOutcome[] = [];
+    addGate((input) => {
+      seen.push(input.outcome);
+      return 'wake';
+    });
+    await send();
+    expect(seen).toEqual(['drop']);
+    expect(wakeContainer).not.toHaveBeenCalled();
+    expect(await sessionRows()).toHaveLength(0);
+  });
+
+  it('evaluates multiple wirings independently and isolates mutated gate inputs', async () => {
+    await seed({ policy: 'drop' });
+    const created_at = now();
+    await createAgentGroup({ id: 'ag-2', name: 'Second', folder: 'second', agent_provider: null, created_at });
+    await createMessagingGroupAgent({
+      id: 'mga-2',
+      messaging_group_id: 'mg-1',
+      agent_group_id: 'ag-2',
+      engage_mode: 'pattern',
+      engage_pattern: '.',
+      sender_scope: 'all',
+      ignored_message_policy: 'drop',
+      session_mode: 'shared',
+      priority: 1,
+      threads: 1,
+      created_at,
+    });
+    await getDb().run("UPDATE messaging_groups SET unknown_sender_policy = 'request_approval' WHERE id = 'mg-1'");
+    await getDb().run(
+      "INSERT INTO users (id, kind, display_name, created_at) VALUES ('testchat:U1', 'human', 'Alex', ?)",
+      created_at,
+    );
+    await getDb().run(
+      "INSERT INTO agent_group_members (user_id, agent_group_id, added_by, added_at) VALUES ('testchat:U1', 'ag-2', 'testchat:U1', ?)",
+      created_at,
+    );
+
+    const observedPolicies: string[] = [];
+    addGate((input) => {
+      observedPolicies.push(`${input.wiring.agent_group_id}:${input.mg.unknown_sender_policy}:${input.outcome}`);
+      // Attempt to mutate snapshots — must not leak to core or the next wiring.
+      (input.mg as { unknown_sender_policy: string }).unknown_sender_policy = 'public';
+      (input.wiring as { ignored_message_policy: string }).ignored_message_policy = 'accumulate';
+      return input.wiring.agent_group_id === 'ag-2' ? 'wake' : 'drop';
+    });
+
+    await send();
+    // ag-2 (priority 1, member) wakes; ag-1 (priority 0, non-member) still sees request_approval and stays drop.
+    expect(observedPolicies).toEqual(['ag-2:request_approval:wake', 'ag-1:request_approval:drop']);
+    expect(wakeContainer).toHaveBeenCalledTimes(1);
+    expect((vi.mocked(wakeContainer).mock.calls[0][0] as { agent_group_id: string }).agent_group_id).toBe('ag-2');
+  });
+
+  it('fails closed when a gate returns an invalid outcome at runtime', async () => {
+    await seed();
+    addGate(() => undefined as unknown as EngagementOutcome);
+    await expect(send()).rejects.toThrow(/Invalid engagement gate outcome/);
     expect(wakeContainer).not.toHaveBeenCalled();
     expect(await sessionRows()).toHaveLength(0);
   });
