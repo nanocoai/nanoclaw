@@ -185,10 +185,16 @@ describe('registerEngagementGate', () => {
     expect(rows[0].trigger).toBe(0);
   });
 
-  it('lowering wake to accumulate on a drop wiring drops without creating a session', async () => {
+  it('lowering wake to accumulate on a drop wiring clamps immediately to drop for later gates', async () => {
     await seed({ policy: 'drop' });
+    const laterSeen: EngagementOutcome[] = [];
     addGate(() => 'accumulate');
+    addGate((input) => {
+      laterSeen.push(input.outcome);
+      return input.outcome;
+    });
     await send();
+    expect(laterSeen).toEqual(['drop']);
     expect(wakeContainer).not.toHaveBeenCalled();
     expect(await sessionRows()).toHaveLength(0);
   });
@@ -241,13 +247,80 @@ describe('registerEngagementGate', () => {
     expect(readInboundRows(sessions[0].id)[0].trigger).toBe(0);
   });
 
-  it('fails closed when a gate throws or rejects: writes and wakes nothing', async () => {
+  it('fails closed per wiring when a gate throws or rejects: drops that wiring, lets later gates observe drop, and delivers to other wirings', async () => {
     await seed({ policy: 'accumulate' });
+    const created_at = now();
+    await createAgentGroup({ id: 'ag-2', name: 'Dropped', folder: 'dropped', agent_provider: null, created_at });
+    await createAgentGroup({ id: 'ag-3', name: 'Later', folder: 'later', agent_provider: null, created_at });
+    // Priority order: ag-1 (2, wakes) -> ag-2 (1, already drop) -> ag-3 (0, wakes).
+    await getDb().run("UPDATE messaging_group_agents SET priority = 2 WHERE id = 'mga-1'");
+    await createMessagingGroupAgent({
+      id: 'mga-2',
+      messaging_group_id: 'mg-1',
+      agent_group_id: 'ag-2',
+      engage_mode: 'mention',
+      engage_pattern: null,
+      sender_scope: 'all',
+      ignored_message_policy: 'drop',
+      session_mode: 'shared',
+      priority: 1,
+      threads: 1,
+      created_at,
+    });
+    await createMessagingGroupAgent({
+      id: 'mga-3',
+      messaging_group_id: 'mg-1',
+      agent_group_id: 'ag-3',
+      engage_mode: 'pattern',
+      engage_pattern: '.',
+      sender_scope: 'all',
+      ignored_message_policy: 'accumulate',
+      session_mode: 'shared',
+      priority: 0,
+      threads: 1,
+      created_at,
+    });
+
+    const secondGateSeen: Array<[string, EngagementOutcome]> = [];
+    addGate(async (input) => {
+      await Promise.resolve();
+      if (input.wiring.agent_group_id === 'ag-2') throw new Error('gate failed on dropped wiring');
+      return input.outcome;
+    });
+    addGate((input) => {
+      secondGateSeen.push([input.wiring.agent_group_id, input.outcome]);
+      return 'wake'; // attempted widening after throw stays drop
+    });
+
+    await send({ isMention: false });
+    expect(secondGateSeen).toEqual([
+      ['ag-1', 'wake'],
+      ['ag-2', 'drop'],
+      ['ag-3', 'wake'],
+    ]);
+    const wokenGroups = vi
+      .mocked(wakeContainer)
+      .mock.calls.map(([session]) => (session as { agent_group_id: string }).agent_group_id);
+    expect(wokenGroups).toEqual(['ag-1', 'ag-3']);
+    const sessions = await getDb().all<{ agent_group_id: string }>(
+      'SELECT agent_group_id FROM sessions ORDER BY agent_group_id',
+    );
+    expect(sessions.map((s) => s.agent_group_id)).toEqual(['ag-1', 'ag-3']);
+  });
+
+  it('fails closed when a gate throws on a waking wiring: drops that wiring without letting later gates widen it', async () => {
+    await seed({ policy: 'accumulate' });
+    const laterSeen: EngagementOutcome[] = [];
     addGate(async () => {
       await Promise.resolve();
       throw new Error('gate failed');
     });
-    await expect(send()).rejects.toThrow('gate failed');
+    addGate((input) => {
+      laterSeen.push(input.outcome);
+      return 'wake';
+    });
+    await send();
+    expect(laterSeen).toEqual(['drop']);
     expect(wakeContainer).not.toHaveBeenCalled();
     expect(await sessionRows()).toHaveLength(0);
   });
@@ -355,11 +428,42 @@ describe('registerEngagementGate', () => {
     expect((vi.mocked(wakeContainer).mock.calls[0][0] as { agent_group_id: string }).agent_group_id).toBe('ag-2');
   });
 
-  it('fails closed when a gate returns an invalid outcome at runtime', async () => {
-    await seed();
-    addGate(() => undefined as unknown as EngagementOutcome);
-    await expect(send()).rejects.toThrow(/Invalid engagement gate outcome/);
-    expect(wakeContainer).not.toHaveBeenCalled();
-    expect(await sessionRows()).toHaveLength(0);
+  it('fails closed per wiring when a gate returns an invalid outcome at runtime', async () => {
+    await seed({ policy: 'accumulate' });
+    const created_at = now();
+    await createAgentGroup({ id: 'ag-2', name: 'Healthy', folder: 'healthy', agent_provider: null, created_at });
+    await getDb().run("UPDATE messaging_group_agents SET priority = 1 WHERE id = 'mga-1'");
+    await createMessagingGroupAgent({
+      id: 'mga-2',
+      messaging_group_id: 'mg-1',
+      agent_group_id: 'ag-2',
+      engage_mode: 'pattern',
+      engage_pattern: '.',
+      sender_scope: 'all',
+      ignored_message_policy: 'drop',
+      session_mode: 'shared',
+      priority: 0,
+      threads: 1,
+      created_at,
+    });
+
+    const laterSeen: Array<[string, EngagementOutcome]> = [];
+    addGate((input) =>
+      input.wiring.agent_group_id === 'ag-1' ? (undefined as unknown as EngagementOutcome) : input.outcome,
+    );
+    addGate((input) => {
+      laterSeen.push([input.wiring.agent_group_id, input.outcome]);
+      return 'wake';
+    });
+
+    await send();
+    expect(laterSeen).toEqual([
+      ['ag-1', 'drop'],
+      ['ag-2', 'wake'],
+    ]);
+    expect(wakeContainer).toHaveBeenCalledTimes(1);
+    expect((vi.mocked(wakeContainer).mock.calls[0][0] as { agent_group_id: string }).agent_group_id).toBe('ag-2');
+    const sessions = await getDb().all<{ agent_group_id: string }>('SELECT agent_group_id FROM sessions');
+    expect(sessions.map((s) => s.agent_group_id)).toEqual(['ag-2']);
   });
 });

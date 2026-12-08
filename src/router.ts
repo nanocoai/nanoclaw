@@ -117,22 +117,26 @@ export function setSenderScopeGate(fn: SenderScopeGateFn): void {
 /**
  * Per-wiring engagement-gate hook. For each wired agent, core decides whether
  * an inbound message will 'wake' the agent, 'accumulate' (stored as context),
- * or 'drop'. Registered gates then run in registration order before anything
- * is written for that wiring.
+ * or 'drop'. Registered gates then run in registration order before the
+ * message is delivered to that wiring's session mailbox (when core engagement
+ * fires and the access or sender-scope gate refuses, those gates have already
+ * run and may have recorded a drop or sender-approval prompt).
  *
  * A gate can only narrow the outcome ('wake' -> 'accumulate' -> 'drop'), so it
  * can never admit a sender refused by the access or sender-scope gate. A gate
  * returning 'accumulate' on a wiring whose ignored_message_policy is 'drop'
- * becomes 'drop'. Gates are invoked even when the outcome is already 'drop' so
- * rate or loop limiters can observe unaddressed traffic — note that core only
- * runs access and sender-scope gates when engagement fires, so 'drop' and
- * 'accumulate' do not imply an admitted sender.
+ * clamps immediately to 'drop' so subsequent gates see the effective outcome.
+ * Gates are invoked even when the outcome is already 'drop' so rate or loop
+ * limiters can observe unaddressed traffic — note that core only runs access
+ * and sender-scope gates when engagement fires, so 'drop' and 'accumulate' do
+ * not imply an admitted sender.
  *
  * Gates receive shallow-isolated snapshots of event, mg, and wiring so
  * mutations inside a gate cannot alter routing or subsequent wirings. A throw
- * or invalid return value fails closed and aborts routing for the current and
- * remaining wirings (matching the access gate; earlier wirings have already
- * been delivered). Returns an idempotent unregister function.
+ * or invalid return value logs an error and fails closed to 'drop' for that
+ * wiring (later gates for the same wiring see 'drop' and cannot widen it)
+ * without aborting delivery to other wired agents. Returns an idempotent
+ * unregister function.
  */
 export type EngagementOutcome = 'wake' | 'accumulate' | 'drop';
 
@@ -165,10 +169,10 @@ export function registerEngagementGate(fn: EngagementGateFn): () => void {
 }
 
 async function applyEngagementGates(input: EngagementGateInput): Promise<EngagementOutcome> {
-  let { outcome } = input;
-  if (engagementGates.size === 0) {
-    return outcome === 'accumulate' && input.wiring.ignored_message_policy !== 'accumulate' ? 'drop' : outcome;
-  }
+  const clamp = (value: EngagementOutcome): EngagementOutcome =>
+    value === 'accumulate' && input.wiring.ignored_message_policy !== 'accumulate' ? 'drop' : value;
+  let outcome = clamp(input.outcome);
+  if (engagementGates.size === 0) return outcome;
   const snapshot = [...engagementGates];
   for (const { gate } of snapshot) {
     const gateEvent: InboundEvent = {
@@ -176,20 +180,38 @@ async function applyEngagementGates(input: EngagementGateInput): Promise<Engagem
       message: { ...input.event.message },
       ...(input.event.replyTo ? { replyTo: { ...input.event.replyTo } } : {}),
     };
-    const asked = await gate({
-      event: gateEvent,
-      userId: input.userId,
-      mg: { ...input.mg },
-      wiring: { ...input.wiring },
-      threadId: input.threadId,
-      outcome,
-    });
-    if (typeof asked !== 'string' || !Object.hasOwn(OUTCOME_RANK, asked)) {
-      throw new Error(`Invalid engagement gate outcome: ${String(asked)}`);
+    let asked: unknown;
+    try {
+      asked = await gate({
+        event: gateEvent,
+        userId: input.userId,
+        mg: { ...input.mg },
+        wiring: { ...input.wiring },
+        threadId: input.threadId,
+        outcome,
+      });
+    } catch (err) {
+      log.error('Engagement gate threw; failing closed to drop for wiring', {
+        messagingGroupId: input.mg.id,
+        agentGroupId: input.wiring.agent_group_id,
+        err,
+      });
+      outcome = 'drop';
+      continue;
     }
-    if (OUTCOME_RANK[asked] < OUTCOME_RANK[outcome]) outcome = asked;
+    if (typeof asked !== 'string' || !Object.hasOwn(OUTCOME_RANK, asked)) {
+      log.error('Engagement gate returned invalid outcome; failing closed to drop for wiring', {
+        messagingGroupId: input.mg.id,
+        agentGroupId: input.wiring.agent_group_id,
+        returned: asked,
+      });
+      outcome = 'drop';
+      continue;
+    }
+    const candidate = asked as EngagementOutcome;
+    if (OUTCOME_RANK[candidate] < OUTCOME_RANK[outcome]) outcome = clamp(candidate);
   }
-  return outcome === 'accumulate' && input.wiring.ignored_message_policy !== 'accumulate' ? 'drop' : outcome;
+  return outcome;
 }
 
 /**
