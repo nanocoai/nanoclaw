@@ -704,7 +704,6 @@ async function deliverToAgent(
       session,
       mg,
       messageId,
-      platformMessageId: event.message.id,
       kind: event.message.kind,
       channelType: deliveryAddr.channelType,
       content: event.message.content,

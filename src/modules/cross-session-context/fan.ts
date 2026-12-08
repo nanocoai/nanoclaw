@@ -187,13 +187,21 @@ export async function loadHotCandidates(
   return topLevel ? [...recent, topLevel] : recent;
 }
 
-function parseContent(raw: string): { text: string; sender: string | null; senderId: string | null } {
+interface ParsedEchoContent {
+  text: string;
+  sender: string | null;
+  senderId: string | null;
+  id?: string;
+}
+
+function parseContent(raw: string): ParsedEchoContent {
   try {
     const parsed = JSON.parse(raw) as Record<string, unknown>;
     return {
       text: typeof parsed.text === 'string' ? parsed.text : '',
       sender: typeof parsed.sender === 'string' ? parsed.sender : null,
       senderId: typeof parsed.senderId === 'string' ? parsed.senderId : null,
+      ...(typeof parsed.id === 'string' && parsed.id.length > 0 ? { id: parsed.id } : {}),
     };
   } catch {
     return { text: raw, sender: null, senderId: null };
@@ -336,12 +344,13 @@ async function fanInbound(args: Parameters<typeof fanInboundMessage>[0]): Promis
     if (!parsed.text) return 0;
     // Targets are always sibling threads of the conversation the message
     // arrived on, so every echo is sibling-flavored.
+    const platformMessageId = args.platformMessageId ?? parsed.id;
     return await fanEcho({
       agentGroupId: session.agent_group_id,
       sourceSessionId: session.id,
       sourceMessagingGroupId: mg.id,
       origMessageId: args.messageId,
-      ...(args.platformMessageId ? { platformMessageId: args.platformMessageId } : {}),
+      ...(platformMessageId ? { platformMessageId } : {}),
       timestamp: args.timestamp,
       surface: ECHO_SIBLING_SURFACE,
       label: buildSiblingEchoLabel(mg, parsed.sender),

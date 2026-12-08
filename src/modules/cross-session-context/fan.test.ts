@@ -8,17 +8,25 @@ import fs from 'fs';
 import Database from 'better-sqlite3';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
+vi.mock('../../container-runner.js', () => ({
+  wakeContainer: vi.fn().mockResolvedValue(true),
+  isContainerRunning: vi.fn().mockReturnValue(false),
+  getActiveContainerCount: vi.fn().mockReturnValue(0),
+  killContainer: vi.fn(),
+}));
+
 vi.mock('../../config.js', async () => {
   const actual = await vi.importActual<typeof import('../../config.js')>('../../config.js');
   return { ...actual, DATA_DIR: '/tmp/nanoclaw-test-cross-session-fan' };
 });
 
-import { closeDb, createAgentGroup, initTestDb, runMigrations } from '../../db/index.js';
+import { closeDb, createAgentGroup, createMessagingGroupAgent, initTestDb, runMigrations } from '../../db/index.js';
 import { createMessagingGroup } from '../../db/messaging-groups.js';
 import { createSession, getSession, updateSession } from '../../db/sessions.js';
 import { createDestination } from '../agent-to-agent/db/agent-destinations.js';
 import { inboundDbPath } from '../../mailbox/sqlite/paths.js';
 import { registerReconcileEnqueue } from '../../reconcile-feeds.js';
+import { routeInbound } from '../../router.js';
 import { initSessionFolder } from '../../session-manager.js';
 import type { MessagingGroup, Session } from '../../types.js';
 import {
@@ -638,33 +646,49 @@ describe('fanOutboundMessage', () => {
     expect(readEchoRows('s-dm2')).toHaveLength(0);
   });
 
-  it('inbound echoes carry platformMessageId when provided and omit the key when absent', async () => {
+  it('inbound echoes carry platformMessageId from content.id (or explicit arg) and omit it when absent', async () => {
     await fanInboundMessage({
       session: SRC_DM,
       mg: DM_MG,
       messageId: 'ag-1:1700000001.000100',
-      platformMessageId: '1700000001.000100',
       kind: 'chat-sdk',
       channelType: 'slack',
-      content: chatContent('with platform id'),
+      content: JSON.stringify({
+        id: '1700000001.000100',
+        text: 'from serialized content id',
+        sender: 'Alex',
+        senderId: 'slack:U1',
+      }),
       timestamp: NOW,
     });
     await fanInboundMessage({
       session: SRC_DM,
       mg: DM_MG,
-      messageId: 'ag-1:m-no-pid',
+      messageId: 'ag-1:send-local-uuid',
+      kind: 'chat',
+      channelType: 'slack',
+      content: chatContent('injected without platform id'),
+      timestamp: NOW,
+    });
+    await fanInboundMessage({
+      session: SRC_DM,
+      mg: DM_MG,
+      messageId: 'ag-1:explicit',
+      platformMessageId: '1700000001.000150',
       kind: 'chat-sdk',
       channelType: 'slack',
-      content: chatContent('without platform id'),
+      content: chatContent('with explicit platform id'),
       timestamp: NOW,
     });
 
     const rows = readEchoRows('s-dm-t2');
-    expect(rows).toHaveLength(2);
-    const withId = JSON.parse(rows[0].content as string) as Record<string, unknown>;
+    expect(rows).toHaveLength(3);
+    const fromContent = JSON.parse(rows[0].content as string) as Record<string, unknown>;
     const withoutId = JSON.parse(rows[1].content as string) as Record<string, unknown>;
-    expect(withId.platformMessageId).toBe('1700000001.000100');
+    const explicitId = JSON.parse(rows[2].content as string) as Record<string, unknown>;
+    expect(fromContent.platformMessageId).toBe('1700000001.000100');
     expect('platformMessageId' in withoutId).toBe(false);
+    expect(explicitId.platformMessageId).toBe('1700000001.000150');
   });
 
   it('outbound echoes carry platform_message_id and ignore any id field inside message content', async () => {
@@ -698,6 +722,60 @@ describe('fanOutboundMessage', () => {
     const withoutId = JSON.parse(rows[1].content as string) as Record<string, unknown>;
     expect(withId.platformMessageId).toBe('1700000002.000200');
     expect('platformMessageId' in withoutId).toBe(false);
+  });
+
+  it('routeInbound fans content.id as platformMessageId and omits synthetic send-* routing ids', async () => {
+    await createMessagingGroupAgent({
+      id: 'mga-dm',
+      messaging_group_id: 'mg-dm',
+      agent_group_id: AG,
+      engage_mode: 'pattern',
+      engage_pattern: '.',
+      sender_scope: 'all',
+      ignored_message_policy: 'drop',
+      session_mode: 'shared',
+      priority: 0,
+      threads: 0,
+      created_at: NOW,
+    });
+
+    await routeInbound({
+      channelType: 'slack',
+      platformId: 'D456',
+      threadId: null,
+      message: {
+        id: '1700000003.000300',
+        kind: 'chat-sdk',
+        content: JSON.stringify({
+          id: '1700000003.000300',
+          text: 'from slack',
+          sender: 'Alex',
+          senderId: 'slack:U1',
+        }),
+        timestamp: NOW,
+        isGroup: false,
+      },
+    });
+    await routeInbound({
+      channelType: 'slack',
+      platformId: 'D456',
+      threadId: null,
+      message: {
+        id: 'send-2119a220-c804-42f5-8eab-e4f05e724658',
+        kind: 'chat',
+        content: JSON.stringify({ text: 'CLI injected', sender: 'admin' }),
+        timestamp: NOW,
+        isGroup: false,
+      },
+    });
+    await settleEchoFans();
+
+    const rows = readEchoRows('s-dm-t2').map((r) => JSON.parse(r.content as string) as Record<string, unknown>);
+    const fromSlack = rows.find((r) => r.text === 'from slack');
+    const injected = rows.find((r) => r.text === 'CLI injected');
+    expect(fromSlack?.platformMessageId).toBe('1700000003.000300');
+    expect(injected).toBeDefined();
+    expect('platformMessageId' in injected!).toBe(false);
   });
 });
 
