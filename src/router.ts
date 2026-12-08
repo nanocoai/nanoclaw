@@ -578,6 +578,8 @@ async function deliverToAgent(
       return;
     }
     if (gate.action === 'deny') {
+      // Nobody addressed the agent: a silently accumulated message gets no reply.
+      if (!wake) return;
       log.info('Admin command denied by gate', { command: gate.command, userId, agentGroupId: agent.agent_group_id });
       const adapter = getDeliveryAdapter();
       if (!adapter) {
