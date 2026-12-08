@@ -30,10 +30,10 @@ re-run; anything a parser can't apply falls back to the prose beside it.
 
 ## Apply
 
-Linear OAuth apps post and read comments under an app identity that can't be
-@-mentioned; the adapter's declared channel defaults therefore respond to plain
-comments rather than mention-only, and the wiring below sets that same pattern
-mode explicitly.
+By default the adapter reads issue comments, which carry no mention signal; the
+adapter's declared channel defaults therefore respond to plain comments rather
+than mention-only, and the wiring below sets that same pattern mode explicitly.
+To have people @-mention or assign the app instead, see **Agent sessions** below.
 
 ### 1. Copy the adapter and its registration test
 
@@ -146,7 +146,8 @@ LINEAR_API_KEY=lin_api_...
 ## Wiring
 
 Linear is team-routed: the assistant watches one team and answers *every* comment
-on its issues (it can't be @-mentioned). Wire the team you set up to an agent —
+on its issues (or, in agent-sessions mode, every session it is mentioned or
+assigned in). Wire the team you set up to an agent —
 pick which one should answer (`ncl groups list` shows their folders). The host
 service must be running — `ncl` connects to it over a Unix socket.
 
@@ -166,11 +167,23 @@ ncl wirings create --channel-type linear --platform-id linear:{{linear_team_key}
 ```
 
 The explicit `pattern` engage mode with pattern `.` matches the Linear adapter's
-declared channel defaults — Linear can't be @-mentioned, so the agent answers
-every comment. Each issue thread becomes its own conversation. There's no
+declared channel defaults — comments carry no mention signal, so the agent
+answers every comment. Each issue thread becomes its own conversation. There's no
 welcome — Linear has no direct message, so the assistant greets people when it
 first answers a comment. If you chose `strict`, register the people who may talk
 to the agent (see the GitHub skill for adding members).
+
+### Agent sessions (optional)
+
+With an OAuth app, the agent can use Linear's
+[Agents API](https://linear.app/developers/agents) instead of comment threads:
+people @-mention the app or assign it an issue, each agent session is its own
+conversation, and replies post as agent activities. Add `LINEAR_MODE=agent-sessions`
+to `.env`, enable **Agent session events** in the OAuth app's webhook settings
+(URL `https://your-domain/webhook/linear`; set `LINEAR_WEBHOOK_SECRET` to that
+webhook's signing secret), and restart.
+The adapter then requests the `app:mentionable` scope and ignores plain comment
+webhooks. The wiring above needs no change.
 
 ## Next Steps
 
@@ -192,7 +205,7 @@ systemctl --user restart $(systemd_unit)              # Linux
 - **terminology**: Linear has "teams" containing "issues." Each issue's comment thread is a separate conversation.
 - **how-to-find-id**: The platform ID is `linear:<TEAM_KEY>` (e.g. `linear:ENG`). Find your team key in Linear under Settings > Teams. Each issue becomes its own thread automatically.
 - **supports-threads**: yes (issue comment threads are native conversations)
-- **typical-use**: Webhook-driven — the agent receives all issue comment events and responds automatically. No @-mention needed (Linear OAuth apps can't be @-mentioned).
+- **typical-use**: Webhook-driven — the agent receives all issue comment events and responds automatically. No @-mention needed. With `LINEAR_MODE=agent-sessions`, the app is @-mentioned or assigned instead.
 - **default-isolation**: Use `per-thread` session mode. Each issue comment thread gets its own isolated agent session.
 
 ## Troubleshooting
