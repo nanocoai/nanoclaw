@@ -411,7 +411,7 @@ A slash command gets no context: the runner takes a message as a command only wh
 
 The container renders a block as `<tag about="...">` with one `<line sender="..." time="...">` per line. `state` is never rendered: it is kept on the row for the provider to read back at a later wake. The tag must match `/^[a-z][a-z-]{0,39}$/`; core drops a block that does not, and the container never renders it as a block. The agent learns what a block holds from `about`, so a new block needs no change to the formatter or the prompt.
 
-For providers that show the chat's own messages, `MailboxTimelineMessage.platformMessageId` (`getTopLevelOutbound`) and `MailboxHistoryMessage.platformMessageId` (`getOutboundHistory`) carry the platform's id for a delivered message when known, and the backfill keeps it on the rows it seeds, so a provider can tell which messages a session already has. Both are optional: a mailbox implementation that omits them still compiles.
+For providers that show the chat's own messages, `MailboxTimelineMessage.platformMessageId` (`getTopLevelOutbound`) and `MailboxHistoryMessage.platformMessageId` (`getOutboundHistory`) carry the platform's id for a delivered message when known, and both the backfill and live sibling echoes keep `platformMessageId` on the rows they write, so a provider can tell which messages a session already has. Both are optional: a mailbox implementation that omits them still compiles.
 
 ## Host Delivery Logic
 

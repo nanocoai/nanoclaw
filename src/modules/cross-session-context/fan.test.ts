@@ -637,6 +637,68 @@ describe('fanOutboundMessage', () => {
     expect(readEchoRows('s-dm-t2')).toHaveLength(0);
     expect(readEchoRows('s-dm2')).toHaveLength(0);
   });
+
+  it('inbound echoes carry platformMessageId when provided and omit the key when absent', async () => {
+    await fanInboundMessage({
+      session: SRC_DM,
+      mg: DM_MG,
+      messageId: 'ag-1:1700000001.000100',
+      platformMessageId: '1700000001.000100',
+      kind: 'chat-sdk',
+      channelType: 'slack',
+      content: chatContent('with platform id'),
+      timestamp: NOW,
+    });
+    await fanInboundMessage({
+      session: SRC_DM,
+      mg: DM_MG,
+      messageId: 'ag-1:m-no-pid',
+      kind: 'chat-sdk',
+      channelType: 'slack',
+      content: chatContent('without platform id'),
+      timestamp: NOW,
+    });
+
+    const rows = readEchoRows('s-dm-t2');
+    expect(rows).toHaveLength(2);
+    const withId = JSON.parse(rows[0].content as string) as Record<string, unknown>;
+    const withoutId = JSON.parse(rows[1].content as string) as Record<string, unknown>;
+    expect(withId.platformMessageId).toBe('1700000001.000100');
+    expect('platformMessageId' in withoutId).toBe(false);
+  });
+
+  it('outbound echoes carry platform_message_id and ignore any id field inside message content', async () => {
+    await fanOutboundMessage(
+      {
+        id: 'out-with-pid',
+        kind: 'chat',
+        platform_id: 'D456',
+        channel_type: 'slack',
+        content: JSON.stringify({ id: 'content-id-ignored', text: 'delivered reply' }),
+        platform_message_id: '1700000002.000200',
+      },
+      SRC_DM,
+      agentGroup,
+    );
+    await fanOutboundMessage(
+      {
+        id: 'out-without-pid',
+        kind: 'chat',
+        platform_id: 'D456',
+        channel_type: 'slack',
+        content: JSON.stringify({ id: 'content-id-must-not-leak', text: 'delivered without id' }),
+      },
+      SRC_DM,
+      agentGroup,
+    );
+
+    const rows = readEchoRows('s-dm-t2');
+    expect(rows).toHaveLength(2);
+    const withId = JSON.parse(rows[0].content as string) as Record<string, unknown>;
+    const withoutId = JSON.parse(rows[1].content as string) as Record<string, unknown>;
+    expect(withId.platformMessageId).toBe('1700000002.000200');
+    expect('platformMessageId' in withoutId).toBe(false);
+  });
 });
 
 describe('label + truncation helpers', () => {
