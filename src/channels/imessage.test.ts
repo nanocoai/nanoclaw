@@ -174,6 +174,12 @@ describe('normalizeContent', () => {
     expect(out.failures).toEqual(['attachment']);
   });
 
+  it('unwraps an inline thread reply', async () => {
+    const out: NormalizedInbound = { text: '', attachments: [], failures: [], isReaction: false };
+    await normalizeContent({ type: 'reply', content: { type: 'text', text: 'in thread' } }, saver, out);
+    expect(out.text).toBe('in thread');
+  });
+
   it('renders a reaction as a marker line', async () => {
     const out: NormalizedInbound = { text: '', attachments: [], failures: [], isReaction: false };
     await normalizeContent({ type: 'reaction', emoji: '👍' }, saver, out);
