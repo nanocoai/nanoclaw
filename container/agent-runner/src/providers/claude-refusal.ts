@@ -16,8 +16,17 @@
  * - a refusal we cannot place (no refused uuid, transcript unreadable, or a
  *   container restarted into an already-poisoned session): start a fresh
  *   session. The agent's memory files carry what matters.
+ *
+ * The rewind is also checked by Claude Code itself (`resumeDropsTurn`): if
+ * anything other than the refused turn would be dropped (a follow-up the
+ * session took in mid-turn), it refuses the resume, and the next query starts
+ * fresh instead. Plain resume is not an option there: the refused exchange
+ * would still be in the history. The pending recovery is saved next to the
+ * transcripts, one file per session, and removed only once the next query has
+ * started, so a container restart in between keeps it.
  */
 import fs from 'node:fs';
+import path from 'node:path';
 
 /**
  * Matches the error text Claude Code ends a refused turn with, e.g.
@@ -41,8 +50,24 @@ export interface PendingRefusalRecovery {
   category: string | null;
 }
 
+/**
+ * Claude Code's answer when the `resumeDropsTurn` check fails. It is final:
+ * the same rewind fails every time, so the next query must start fresh.
+ */
+const RESUME_REJECTED_PREFIX = 'Resume rejected by --resume-drops-turn:';
+
+export function isResumeRejectedText(text: string | null | undefined): boolean {
+  return !!text && text.trimStart().startsWith(RESUME_REJECTED_PREFIX);
+}
+
+/** Channel notice when the rewind was refused and the chat starts over. */
+export const RESUME_REJECTED_NOTICE =
+  "I couldn't pick the chat back up after the blocked message, so I've started a fresh conversation. Please send your last message again.";
+
 /** How the next query should start after a refusal. */
-export type RefusalResume = { kind: 'rewind'; resumeSessionAt: string } | { kind: 'fresh'; reason: string };
+export type RefusalResume =
+  | { kind: 'rewind'; resumeSessionAt: string; dropsTurn: string }
+  | { kind: 'fresh'; reason: string };
 
 /**
  * Channel notice for a refused turn. The refusal itself is correct and stays;
@@ -83,5 +108,66 @@ export function planRefusalResume(pending: PendingRefusalRecovery, transcriptPat
   if (!pending.refusedUserMessageUuid) return { kind: 'fresh', reason: 'refused message not identified' };
   if (!transcriptPath) return { kind: 'fresh', reason: 'transcript not found' };
   const at = findRewindPoint(transcriptPath, pending.refusedUserMessageUuid);
-  return at ? { kind: 'rewind', resumeSessionAt: at } : { kind: 'fresh', reason: 'no entry before the refused turn' };
+  return at
+    ? { kind: 'rewind', resumeSessionAt: at, dropsTurn: pending.refusedUserMessageUuid }
+    : { kind: 'fresh', reason: 'no entry before the refused turn' };
+}
+
+const RECOVERY_DIRECTORY = 'nanoclaw-refusal-recovery';
+
+/** One file per session: every session of an agent group shares the config directory. */
+function recoveryFile(configDirectory: string, sessionId: string): string | null {
+  // Session ids are uuids; anything else could escape the directory.
+  if (!/^[\w-]+$/.test(sessionId)) return null;
+  return path.join(configDirectory, RECOVERY_DIRECTORY, `${sessionId}.json`);
+}
+
+/**
+ * Save the pending recovery beside the transcripts (which survive a container
+ * restart). Best effort: if the write fails, the in-memory copy still covers
+ * the running container.
+ */
+export function saveRefusalRecovery(configDirectory: string, pending: PendingRefusalRecovery): void {
+  const file = recoveryFile(configDirectory, pending.sessionId);
+  if (!file) return;
+  const temp = `${file}.${process.pid}.tmp`;
+  try {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(temp, JSON.stringify(pending));
+    fs.renameSync(temp, file);
+  } catch {
+    try {
+      fs.rmSync(temp, { force: true });
+    } catch {
+      // Nothing more to do; the in-memory copy remains.
+    }
+  }
+}
+
+/** The saved recovery for this session, or null when there is none or it cannot be read. */
+export function loadRefusalRecovery(configDirectory: string, sessionId: string): PendingRefusalRecovery | null {
+  const file = recoveryFile(configDirectory, sessionId);
+  if (!file) return null;
+  try {
+    const value = JSON.parse(fs.readFileSync(file, 'utf8')) as Partial<PendingRefusalRecovery>;
+    if (value.sessionId !== sessionId) return null;
+    return {
+      sessionId,
+      refusedUserMessageUuid: typeof value.refusedUserMessageUuid === 'string' ? value.refusedUserMessageUuid : null,
+      category: typeof value.category === 'string' ? value.category : null,
+    };
+  } catch {
+    return null;
+  }
+}
+
+/** Never throws: a stale marker only costs one more recovery. */
+export function clearRefusalRecovery(configDirectory: string, sessionId: string): void {
+  const file = recoveryFile(configDirectory, sessionId);
+  if (!file) return;
+  try {
+    fs.rmSync(file, { force: true });
+  } catch {
+    // Read-only or vanished directory: leave it.
+  }
 }

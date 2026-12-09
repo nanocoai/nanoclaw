@@ -6,12 +6,12 @@ import path from 'node:path';
 import { getUndeliveredMessages } from '../db/messages-out.js';
 import { closeSessionDb, getInboundDb, initTestSessionDb } from '../mailbox/sqlite/connection.js';
 import { processQuery } from '../poll-loop.js';
-import { SAFEGUARD_REFUSAL_NOTICE } from './claude-refusal.js';
+import { RESUME_REJECTED_NOTICE, SAFEGUARD_REFUSAL_NOTICE } from './claude-refusal.js';
 import type { AgentProvider } from './types.js';
 
 // Each sdkQuery() call takes the next script and records its options.
 const scripts: unknown[][] = [];
-const calls: Array<{ resume?: string; resumeSessionAt?: string; model?: string }> = [];
+const calls: Array<{ resume?: string; resumeSessionAt?: string; resumeDropsTurn?: string; model?: string }> = [];
 const setModelCalls: Array<string | undefined> = [];
 const prompts: AsyncIterable<{ uuid?: string }>[] = [];
 mock.module('@anthropic-ai/claude-agent-sdk', () => ({
@@ -20,11 +20,19 @@ mock.module('@anthropic-ai/claude-agent-sdk', () => ({
     options,
   }: {
     prompt: AsyncIterable<{ uuid?: string }>;
-    options: { resume?: string; resumeSessionAt?: string; model?: string };
+    options: { resume?: string; resumeSessionAt?: string; resumeDropsTurn?: string; model?: string };
   }) => {
     prompts.push(prompt);
-    calls.push({ resume: options.resume, resumeSessionAt: options.resumeSessionAt, model: options.model });
-    const script = scripts.shift() ?? [];
+    calls.push({
+      resume: options.resume,
+      resumeSessionAt: options.resumeSessionAt,
+      resumeDropsTurn: options.resumeDropsTurn,
+      model: options.model,
+    });
+    // Unscripted queries start normally, as every real query does.
+    const script = scripts.shift() ?? [
+      { type: 'system', subtype: 'init', session_id: options.resume ?? 'new-session' },
+    ];
     const gen = (async function* () {
       for (const message of script) yield message;
     })();
@@ -143,7 +151,12 @@ it('resumes the next query just before the refused turn', async () => {
   await drain(provider, SESSION);
   await drain(provider, SESSION);
 
-  expect(calls[1]).toEqual({ resume: SESSION, resumeSessionAt: KEPT_ENTRY, model: 'claude-opus-5-5' });
+  expect(calls[1]).toEqual({
+    resume: SESSION,
+    resumeSessionAt: KEPT_ENTRY,
+    resumeDropsTurn: REFUSED_USER,
+    model: 'claude-opus-5-5',
+  });
   // The rewind is one-shot.
   expect(calls[2]).toEqual({ resume: SESSION, resumeSessionAt: undefined, model: 'claude-opus-5-5' });
 });
@@ -171,7 +184,12 @@ it('rewinds after a no-fallback refusal whose result is not marked as an error',
 
   expect(results).toEqual([{ type: 'result', text: '', isError: true, error: SAFEGUARD_REFUSAL_NOTICE }]);
   expect(() => query.push('Test')).toThrow('Query input is closed');
-  expect(calls[1]).toEqual({ resume: SESSION, resumeSessionAt: KEPT_ENTRY, model: 'claude-opus-5-5' });
+  expect(calls[1]).toEqual({
+    resume: SESSION,
+    resumeSessionAt: KEPT_ENTRY,
+    resumeDropsTurn: REFUSED_USER,
+    model: 'claude-opus-5-5',
+  });
 });
 
 it.each([
@@ -186,6 +204,107 @@ it.each([
 
   expect(calls[1].resume).toBeUndefined();
   expect(calls[1].resumeSessionAt).toBeUndefined();
+});
+
+it('keeps the rewind across a container restart', async () => {
+  writeTranscript([
+    { uuid: KEPT_ENTRY, parentUuid: null },
+    { uuid: REFUSED_USER, parentUuid: KEPT_ENTRY },
+  ]);
+  scripts.push(refusedTurn());
+  await drain(newProvider(), SESSION);
+  // A container that dies before the SDK starts must not lose the rewind.
+  scripts.push([]);
+  await drain(newProvider(), SESSION);
+  // A new provider stands in for the restarted container.
+  await drain(newProvider(), SESSION);
+  await drain(newProvider(), SESSION);
+
+  expect(calls[1]).toMatchObject({ resume: SESSION, resumeSessionAt: KEPT_ENTRY, resumeDropsTurn: REFUSED_USER });
+  expect(calls[2]).toMatchObject({ resume: SESSION, resumeSessionAt: KEPT_ENTRY, resumeDropsTurn: REFUSED_USER });
+  expect(calls[3]).toMatchObject({ resume: SESSION, resumeSessionAt: undefined });
+});
+
+it('rewinds before the first refusal when a follow-up is refused too', async () => {
+  writeTranscript([
+    { uuid: KEPT_ENTRY, parentUuid: null },
+    { uuid: REFUSED_USER, parentUuid: KEPT_ENTRY },
+    { uuid: 'user-later', parentUuid: REFUSED_USER },
+  ]);
+  const provider = newProvider();
+  scripts.push([
+    ...refusedTurn(),
+    {
+      type: 'system',
+      subtype: 'model_refusal_no_fallback',
+      scope: 'session',
+      api_refusal_category: 'cyber',
+      refused_user_message_uuid: 'user-later',
+    },
+    { type: 'result', subtype: 'success', is_error: true, result: FLAGGED, errors: [] },
+  ]);
+  await drain(provider, SESSION);
+  await drain(provider, SESSION);
+
+  expect(calls[1]).toMatchObject({ resumeSessionAt: KEPT_ENTRY, resumeDropsTurn: REFUSED_USER });
+});
+
+it('starts fresh when Claude Code refuses the rewind', async () => {
+  writeTranscript([
+    { uuid: KEPT_ENTRY, parentUuid: null },
+    { uuid: REFUSED_USER, parentUuid: KEPT_ENTRY },
+  ]);
+  const provider = newProvider();
+  scripts.push(refusedTurn());
+  scripts.push([
+    {
+      type: 'result',
+      subtype: 'error_during_execution',
+      is_error: true,
+      errors: ['Resume rejected by --resume-drops-turn: the discarded range holds a queued user message'],
+    },
+  ]);
+  await drain(provider, SESSION);
+  const { query, results } = await drain(provider, SESSION);
+  // A restarted container must read the fresh-start marker from disk.
+  await drain(newProvider(), SESSION);
+
+  expect(results).toEqual([{ type: 'result', text: null, isError: true, error: RESUME_REJECTED_NOTICE }]);
+  expect(() => query.push('Test')).toThrow('Query input is closed');
+  expect(calls[2]).toMatchObject({ resume: undefined, resumeSessionAt: undefined, resumeDropsTurn: undefined });
+});
+
+it('does not let another session clear a saved recovery', async () => {
+  writeTranscript([
+    { uuid: KEPT_ENTRY, parentUuid: null },
+    { uuid: REFUSED_USER, parentUuid: KEPT_ENTRY },
+  ]);
+  scripts.push(refusedTurn());
+  await drain(newProvider(), SESSION);
+  await drain(newProvider(), 'other-session');
+  await drain(newProvider(), SESSION);
+
+  expect(calls[1]).toMatchObject({ resume: 'other-session', resumeSessionAt: undefined });
+  expect(calls[2]).toMatchObject({ resume: SESSION, resumeSessionAt: KEPT_ENTRY });
+});
+
+it('does not treat an answer that quotes the rejection as a rejection', async () => {
+  writeTranscript([
+    { uuid: KEPT_ENTRY, parentUuid: null },
+    { uuid: REFUSED_USER, parentUuid: KEPT_ENTRY },
+  ]);
+  const provider = newProvider();
+  scripts.push(refusedTurn());
+  scripts.push([
+    { type: 'system', subtype: 'init', session_id: SESSION },
+    { type: 'result', subtype: 'success', is_error: false, result: 'Resume rejected by --resume-drops-turn: example' },
+  ]);
+  await drain(provider, SESSION);
+  const { query } = await drain(provider, SESSION);
+  await drain(provider, SESSION);
+
+  expect(() => query.push('Test')).not.toThrow();
+  expect(calls[2]).toMatchObject({ resume: SESSION, resumeSessionAt: undefined });
 });
 
 it('leaves another session untouched', async () => {

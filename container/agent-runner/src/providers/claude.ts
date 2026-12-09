@@ -19,12 +19,22 @@ import {
 } from './claude-config.js';
 // Transcript archiving and rotation are this provider's own concern: both
 // read the SDK's on-disk .jsonl, which no other provider has.
-import { archiveClaudeTranscript, findClaudeTranscript, rotateClaudeContinuation } from './claude-history.js';
 import {
+  archiveClaudeTranscript,
+  claudeConfigDirectory,
+  findClaudeTranscript,
+  rotateClaudeContinuation,
+} from './claude-history.js';
+import {
+  clearRefusalRecovery,
+  isResumeRejectedText,
   isSafeguardRefusalText,
+  loadRefusalRecovery,
   type PendingRefusalRecovery,
   planRefusalResume,
+  RESUME_REJECTED_NOTICE,
   SAFEGUARD_REFUSAL_NOTICE,
+  saveRefusalRecovery,
 } from './claude-refusal.js';
 import { registerProvider } from './provider-registry.js';
 import type { AgentProvider, AgentQuery, ProviderEvent, ProviderOptions, QueryInput } from './types.js';
@@ -291,12 +301,20 @@ export class ClaudeProvider implements AgentProvider {
     // A refused turn poisons the session: resume just before it, or start fresh.
     let resume = input.continuation;
     let resumeSessionAt: string | undefined;
-    const pending = this.pendingRefusal;
-    this.pendingRefusal = undefined;
-    if (pending && resume === pending.sessionId) {
-      const plan = planRefusalResume(pending, findClaudeTranscript(pending.sessionId));
+    let resumeDropsTurn: string | undefined;
+    // In memory, or saved on disk by a container that has since restarted.
+    const configDirectory = claudeConfigDirectory();
+    // Kept in memory and on disk until the SDK starts (init), so a query that
+    // fails before then retries the same recovery.
+    const pending =
+      this.pendingRefusal ?? (resume ? (loadRefusalRecovery(configDirectory, resume) ?? undefined) : undefined);
+    const applied = pending && resume === pending.sessionId ? pending : undefined;
+    if (applied) {
+      const plan = planRefusalResume(applied, findClaudeTranscript(applied.sessionId));
       if (plan.kind === 'rewind') {
         resumeSessionAt = plan.resumeSessionAt;
+        // Claude Code refuses the rewind if it would drop anything but the refused turn.
+        resumeDropsTurn = plan.dropsTurn;
         log(`Safeguard refusal recovery: resuming ${resume} at ${resumeSessionAt}, before the refused turn`);
       } else {
         log(`Safeguard refusal recovery: starting a fresh session (${plan.reason})`);
@@ -311,6 +329,7 @@ export class ClaudeProvider implements AgentProvider {
         additionalDirectories: this.additionalDirectories,
         resume,
         resumeSessionAt,
+        resumeDropsTurn,
         pathToClaudeCodeExecutable: '/pnpm/claude',
         // The append (agent name + destinations) is rebuilt at every container
         // start. Left to the SDK default, Claude Code records the prompt on a
@@ -351,8 +370,16 @@ export class ClaudeProvider implements AgentProvider {
 
     let aborted = false;
     const configuredModel = this.inference.model;
-    const setPendingRefusal = (value: PendingRefusalRecovery) => {
+    // Keep the first refusal of a session: a later one (a follow-up the
+    // poisoned session took in) sits after it, and rewinding there would
+    // keep the first refused exchange.
+    const setPendingRefusal = (value: PendingRefusalRecovery, replace = false) => {
+      if (!replace && this.pendingRefusal?.sessionId === value.sessionId) return;
       this.pendingRefusal = value;
+      saveRefusalRecovery(configDirectory, value);
+    };
+    const clearPendingRefusal = (value: PendingRefusalRecovery) => {
+      if (this.pendingRefusal === value) this.pendingRefusal = undefined;
     };
 
     async function* translateEvents(): AsyncGenerator<ProviderEvent> {
@@ -381,6 +408,12 @@ export class ClaudeProvider implements AgentProvider {
         if (message.type === 'system' && subtype === 'init') {
           sessionId = message.session_id;
           yield { type: 'init', continuation: message.session_id };
+          // The SDK has acted on the recovery, and the poll loop has stored the
+          // new continuation; until now a restart redoes the recovery.
+          if (applied) {
+            clearPendingRefusal(applied);
+            clearRefusalRecovery(configDirectory, applied.sessionId);
+          }
         } else if (
           message.type === 'system' &&
           (subtype === 'model_refusal_fallback' || subtype === 'model_refusal_no_fallback')
@@ -438,6 +471,19 @@ export class ClaudeProvider implements AgentProvider {
           // model output so the poll-loop can deliver it without scratchpad.
           const m = message as { result?: string; is_error?: boolean; errors?: string[] };
           const isError = m.is_error === true;
+          const resumeRejected =
+            resumeDropsTurn !== undefined &&
+            (message as { subtype?: string }).subtype === 'error_during_execution' &&
+            (isResumeRejectedText(m.result) || !!m.errors?.some((e) => isResumeRejectedText(e)));
+          if (resumeRejected) {
+            // Claude Code refused the rewind: the session took in more than
+            // the refused turn. The refusal is final, so start fresh next time.
+            log('Safeguard refusal recovery: rewind refused by Claude Code; the next query starts a fresh session');
+            if (resume) setPendingRefusal({ sessionId: resume, refusedUserMessageUuid: null, category: null }, true);
+            stream.end();
+            yield { type: 'result', text: null, isError: true, error: RESUME_REJECTED_NOTICE };
+            continue;
+          }
           const refusedByText =
             isError && (isSafeguardRefusalText(m.result) || !!m.errors?.some((e) => isSafeguardRefusalText(e)));
           // A refusal with no fallback ends the turn even when the result is
