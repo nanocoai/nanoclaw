@@ -1,0 +1,170 @@
+/**
+ * One cutover at a time per update transaction.
+ *
+ * Cutover clears the snapshot leftovers (`snapshot.new`, `snapshot.prev`)
+ * before it checks free space, and that check can refuse without stopping
+ * anything, so a retry is cheap and easy to start twice. Without a lock, a
+ * second attempt of the same transaction could delete the copy the first one
+ * is still building, and the first could then fail or publish an incomplete
+ * rollback copy.
+ *
+ * The controller runs from a `git archive` of scripts/ before any install, so
+ * this file imports node builtins only (see controller-archive.test.ts).
+ *
+ * The lock file holds its owner as JSON. Claims use link(2), which is atomic
+ * and fails when the file exists, so a reader never sees a half-written owner.
+ * A lock whose owner has exited (crash, kill, reboot) is taken over, one
+ * attempt at a time (see takeOver).
+ */
+import { execFileSync } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+
+interface CutoverLockOwner {
+  pid: number;
+  nonce: string;
+  /** Process start time, so a reused pid after a reboot is not taken for the owner. */
+  started: string;
+}
+
+function processStarted(pid: number): string {
+  try {
+    return execFileSync('ps', ['-p', String(pid), '-o', 'lstart='], {
+      encoding: 'utf8',
+      env: { ...process.env, TZ: 'UTC', LC_ALL: 'C' },
+      stdio: ['ignore', 'pipe', 'ignore'],
+    }).trim();
+  } catch {
+    return '';
+  }
+}
+
+function readOwner(file: string): CutoverLockOwner | undefined {
+  try {
+    const parsed = JSON.parse(fs.readFileSync(file, 'utf8')) as Partial<CutoverLockOwner>;
+    if (typeof parsed.pid !== 'number') return undefined;
+    return { pid: parsed.pid, nonce: String(parsed.nonce ?? ''), started: String(parsed.started ?? '') };
+  } catch {
+    return undefined;
+  }
+}
+
+function ownerAlive(owner: CutoverLockOwner): boolean {
+  try {
+    process.kill(owner.pid, 0);
+  } catch (err) {
+    // EPERM: the process exists but belongs to another user.
+    if ((err as NodeJS.ErrnoException).code === 'ESRCH') return false;
+  }
+  const started = processStarted(owner.pid);
+  return !started || !owner.started || started === owner.started;
+}
+
+const NO_SPACE = new Set(['ENOSPC', 'EDQUOT']);
+
+/**
+ * Claim the cutover lock of the transaction at `transactionRoot`. Returns the
+ * release function; throws when another live cutover of the same update holds
+ * it. The lock is also released when the process exits.
+ */
+export function claimCutoverLock(transactionRoot: string): () => void {
+  const file = path.join(transactionRoot, 'cutover.lock');
+  const owner: CutoverLockOwner = { pid: process.pid, nonce: randomUUID(), started: processStarted(process.pid) };
+  const staged = `${file}.${owner.nonce}.tmp`;
+  try {
+    fs.writeFileSync(staged, JSON.stringify(owner), { flag: 'wx', mode: 0o600 });
+  } catch (err) {
+    fs.rmSync(staged, { force: true });
+    if (!NO_SPACE.has((err as NodeJS.ErrnoException).code ?? '')) throw err;
+    // Nothing is cleared without the lock, so say what the operator can free.
+    throw new Error(
+      `No space left to start cutover in ${transactionRoot}. If no cutover is running, ` +
+        `${path.join(transactionRoot, 'snapshot.new')} is a failed copy that is safe to delete; then run cutover again.`,
+      { cause: err },
+    );
+  }
+  try {
+    for (let attempt = 0; attempt < 5; attempt++) {
+      try {
+        fs.linkSync(staged, file);
+        return release(file, owner);
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err;
+      }
+      const current = readOwner(file);
+      if (!current) {
+        if (!fs.existsSync(file)) continue;
+        throw unreadable(file);
+      }
+      if (ownerAlive(current)) throw running(current);
+      takeOver(file, current, staged, owner.nonce);
+    }
+    throw new Error(`Could not claim the cutover lock at ${file}. Run cutover again.`);
+  } finally {
+    fs.rmSync(staged, { force: true });
+  }
+}
+
+function running(owner: CutoverLockOwner): Error {
+  return new Error(
+    `Another cutover of this update is running (pid ${owner.pid}). Wait for it to finish, then run status.`,
+  );
+}
+
+/**
+ * Remove a dead owner's lock. Only one attempt may do this at a time: it holds
+ * `<lock>.takeover` (claimed with link(2), like the lock) and reads the lock
+ * again under it, so the file it removes is the dead one it read. A plain
+ * claim cannot replace the lock meanwhile, since link(2) fails while it exists.
+ *
+ * A takeover file left by a crash in those few lines is not removed
+ * automatically; the error names it.
+ */
+function takeOver(file: string, dead: CutoverLockOwner, staged: string, nonce: string): void {
+  const mutex = `${file}.takeover`;
+  try {
+    fs.linkSync(staged, mutex);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err;
+    const holder = readOwner(mutex);
+    if (holder && ownerAlive(holder)) throw running(holder);
+    // The holder finished between our link and read: try the claim again.
+    if (!holder && !fs.existsSync(mutex)) return;
+    throw new Error(
+      `A cutover stopped while taking over ${file}. If no cutover is running, delete ${mutex} and run cutover again.`,
+    );
+  }
+  try {
+    const current = readOwner(file);
+    if (!current) {
+      if (fs.existsSync(file)) throw unreadable(file);
+      return;
+    }
+    if (current.pid !== dead.pid || current.nonce !== dead.nonce) {
+      if (ownerAlive(current)) throw running(current);
+      return;
+    }
+    fs.rmSync(file, { force: true });
+  } finally {
+    if (readOwner(mutex)?.nonce === nonce) fs.rmSync(mutex, { force: true });
+  }
+}
+
+function unreadable(file: string): Error {
+  // Claims link a fully written file, so this is damage, not a claim in progress.
+  return new Error(`Cannot read the cutover lock ${file}. If no cutover is running, delete it and run cutover again.`);
+}
+
+function release(file: string, owner: CutoverLockOwner): () => void {
+  let released = false;
+  const run = (): void => {
+    if (released) return;
+    released = true;
+    process.removeListener('exit', run);
+    const current = readOwner(file);
+    if (current?.pid === owner.pid && current.nonce === owner.nonce) fs.rmSync(file, { force: true });
+  };
+  process.once('exit', run);
+  return run;
+}

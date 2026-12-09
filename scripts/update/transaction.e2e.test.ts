@@ -1301,6 +1301,85 @@ describe('update-nanoclaw transaction end to end', () => {
     expect(exec(stuck.install, 'git', ['rev-parse', 'HEAD'])).toBe(stuckPrepared.originalHead);
   });
 
+  it('runs one cutover at a time per update, so a retry cannot delete the snapshot another attempt is writing', async () => {
+    const fixture = createForkFixture();
+    previousUpdateDir = process.env.NANOCLAW_UPDATE_DIR;
+    process.env.NANOCLAW_UPDATE_DIR = temp('nanoclaw-update-state-');
+    const { runtime, events } = fakeRuntime(fixture.install);
+    const prepared = prepareUpdate({ projectRoot: fixture.install, upstreamRef: 'upstream/main' }, runtime);
+    await validateUpdate(fixture.install, prepared.id, runtime);
+    const lock = path.join(loadState(fixture.install, prepared.id).transactionRoot, 'cutover.lock');
+
+    // The first attempt holds at the service stop, past its cleanup and space check.
+    const stop = runtime.stopService;
+    let resume!: () => void;
+    let stopped!: () => void;
+    const reachedStop = new Promise<void>((r) => (stopped = r));
+    runtime.stopService = async (handle) => {
+      stopped();
+      await new Promise<void>((r) => (resume = r));
+      return stop(handle);
+    };
+    const first = cutoverUpdate(fixture.install, prepared.id, runtime);
+    await reachedStop;
+    expect(fs.existsSync(lock)).toBe(true);
+
+    // Stands in for the copy the first attempt is building.
+    const building = path.join(
+      loadState(fixture.install, prepared.id).transactionRoot,
+      'snapshot.new',
+      'data',
+      'v2.db',
+    );
+    fs.mkdirSync(path.dirname(building), { recursive: true });
+    fs.writeFileSync(building, 'in progress');
+    const before = events.length;
+    await expect(cutoverUpdate(fixture.install, prepared.id, runtime)).rejects.toThrow(
+      /^Another cutover of this update is running \(pid \d+\)/,
+    );
+    // The second attempt touched nothing, and left the copy alone.
+    expect(events.slice(before)).toEqual([]);
+    expect(fs.readFileSync(building, 'utf8')).toBe('in progress');
+
+    resume();
+    expect((await first).phase).toBe('cutover');
+    expect(fs.existsSync(lock)).toBe(false);
+  });
+
+  it('takes over a cutover lock whose owner has exited', async () => {
+    const fixture = createForkFixture();
+    previousUpdateDir = process.env.NANOCLAW_UPDATE_DIR;
+    process.env.NANOCLAW_UPDATE_DIR = temp('nanoclaw-update-state-');
+    const { runtime } = fakeRuntime(fixture.install);
+    const prepared = prepareUpdate({ projectRoot: fixture.install, upstreamRef: 'upstream/main' }, runtime);
+    await validateUpdate(fixture.install, prepared.id, runtime);
+    const lock = path.join(loadState(fixture.install, prepared.id).transactionRoot, 'cutover.lock');
+    // A pid no process has: the crashed attempt's lock.
+    fs.writeFileSync(lock, JSON.stringify({ pid: 2 ** 22 + 1, nonce: 'dead', started: '' }));
+
+    expect((await cutoverUpdate(fixture.install, prepared.id, runtime)).phase).toBe('cutover');
+    expect(fs.existsSync(lock)).toBe(false);
+    expect(fs.existsSync(`${lock}.takeover`)).toBe(false);
+  });
+
+  it('refuses, and deletes nothing, when the cutover lock cannot be read', async () => {
+    const fixture = createForkFixture();
+    previousUpdateDir = process.env.NANOCLAW_UPDATE_DIR;
+    process.env.NANOCLAW_UPDATE_DIR = temp('nanoclaw-update-state-');
+    const { runtime, events } = fakeRuntime(fixture.install);
+    const prepared = prepareUpdate({ projectRoot: fixture.install, upstreamRef: 'upstream/main' }, runtime);
+    await validateUpdate(fixture.install, prepared.id, runtime);
+    const lock = path.join(loadState(fixture.install, prepared.id).transactionRoot, 'cutover.lock');
+    fs.writeFileSync(lock, 'not json');
+
+    const before = events.length;
+    await expect(cutoverUpdate(fixture.install, prepared.id, runtime)).rejects.toThrow(
+      /^Cannot read the cutover lock /,
+    );
+    expect(events.slice(before)).toEqual([]);
+    expect(fs.readFileSync(lock, 'utf8')).toBe('not json');
+  });
+
   it('refuses a snapshot that will not fit before stopping the service or any agent, then cuts over once space is freed (#4478)', async () => {
     const fixture = createForkFixture();
     previousUpdateDir = process.env.NANOCLAW_UPDATE_DIR;
@@ -1369,9 +1448,16 @@ describe('update-nanoclaw transaction end to end', () => {
       expect(state.snapshotSpace?.neededBytes).toBeGreaterThan(296 * MIB);
       expect(state.snapshotSpace?.neededBytes).toBeLessThan(297 * MIB);
       expect(state.snapshotSpace?.summary).toMatch(
-        /^Snapshot fits: need 297 MiB \(41 MiB of mutable state plus 256 MiB spare\), have 10\.0 GiB free in /,
+        /^Snapshot fits \(validate's estimate; cutover checks again\): need 297 MiB \(41 MiB of mutable state plus 256 MiB spare\), have 10\.0 GiB free in /,
       );
       expect(summarizeState(state).snapshotSpace).toEqual(state.snapshotSpace);
+
+      // Exactly enough: both sides print the same, never "need 297 MiB, have 296 MiB".
+      const needed = state.snapshotSpace!.neededBytes!;
+      free = () => needed;
+      state = await validateUpdate(fixture.install, prepared.id, runtime);
+      expect(state.snapshotSpace?.fits).toBe(true);
+      expect(state.snapshotSpace?.summary).toMatch(/need 297 MiB .*, have 297 MiB free in /);
 
       free = () => 100 * MIB;
       state = await validateUpdate(fixture.install, prepared.id, runtime);
@@ -1407,7 +1493,7 @@ describe('update-nanoclaw transaction end to end', () => {
       state = await validateUpdate(fixture.install, prepared.id, runtime);
       expect(state.snapshotSpace).toMatchObject({ fits: true, freeBytes: 400 * MIB });
       expect(state.snapshotSpace?.summary).toMatch(
-        /^Snapshot fits: need 297 MiB .* have 400 MiB free in .*\. Free space counts 300 MiB a failed copy holds; cutover removes it first\.$/,
+        /^Snapshot fits \(validate's estimate; cutover checks again\): need 297 MiB .* have 400 MiB free in .*\. Free space counts 300 MiB a failed copy holds; cutover removes it first\.$/,
       );
       expect(fs.readFileSync(partial, 'utf8')).toBe('partial');
 

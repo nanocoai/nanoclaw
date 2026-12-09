@@ -8,6 +8,7 @@ import { getInstallSlug } from '../../src/install-slug.js';
 import { pinnedBunVersion } from '../provider-contract-verifier.js';
 import { refreshInstalledSkills, type SkillsRefreshReport } from '../update-skills.js';
 import { stampChannel, type UpdateChannel } from './channel.js';
+import { claimCutoverLock } from './cutover-lock.js';
 import { assertLockfilesUnmarked, lockfileNote, resolveLockfileConflicts } from './lockfiles.js';
 import {
   createCommandRunner,
@@ -669,10 +670,14 @@ function measureSnapshotSpace(state: UpdateState): SnapshotSpace {
   };
 }
 
-function describeSnapshotSpace(state: UpdateState, space: SnapshotSpace): string {
+// A shortfall rounds need up and free space down, so freeing the difference is
+// always enough. A fit rounds both the same way, so equal sizes print equal and
+// the message never shows less free space than it needs.
+function describeSnapshotSpace(state: UpdateState, space: SnapshotSpace, fits = false): string {
+  const freeRound = fits ? Math.ceil : Math.floor;
   return (
     `need ${formatBytes(space.neededBytes)} (${formatBytes(space.snapshotBytes)} of mutable state ` +
-    `plus ${formatBytes(SNAPSHOT_RESERVE_BYTES)} spare), have ${formatBytes(space.freeBytes, Math.floor)} free in ${state.transactionRoot}`
+    `plus ${formatBytes(SNAPSHOT_RESERVE_BYTES)} spare), have ${formatBytes(space.freeBytes, freeRound)} free in ${state.transactionRoot}`
   );
 }
 
@@ -733,7 +738,7 @@ function reportSnapshotSpace(state: UpdateState): SnapshotSpaceReport {
       freeBytes: space.freeBytes,
       // The shortfall ends with a command, so nothing may follow it.
       summary: fits
-        ? `Snapshot fits: ${describeSnapshotSpace(state, space)}. ${note}`.trimEnd()
+        ? `Snapshot fits (validate's estimate; cutover checks again): ${describeSnapshotSpace(state, space, true)}. ${note}`.trimEnd()
         : `${note}Cutover will refuse before it stops anything. ${snapshotSpaceShortfall(state, space)}`,
     };
   } catch (err) {
@@ -1120,6 +1125,18 @@ export async function cutoverUpdate(
   id: string,
   runtime = createUpdateRuntime(),
 ): Promise<UpdateState> {
+  // One cutover per transaction: its cleanup removes the temporary snapshot a
+  // concurrent attempt may still be writing. The state is read again under
+  // the lock, so a phase change by the other attempt is seen.
+  const release = claimCutoverLock(loadState(projectRoot, id).transactionRoot);
+  try {
+    return await cutoverLocked(projectRoot, id, runtime);
+  } finally {
+    release();
+  }
+}
+
+async function cutoverLocked(projectRoot: string, id: string, runtime: UpdateRuntime): Promise<UpdateState> {
   const state = loadState(projectRoot, id);
   if (state.phase !== 'validated') throw new Error(`Cannot cut over from ${state.phase}`);
   if (!state.targetHead) throw new Error('Validated update has no target commit');
