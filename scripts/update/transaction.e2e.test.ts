@@ -1335,7 +1335,7 @@ describe('update-nanoclaw transaction end to end', () => {
     fs.writeFileSync(building, 'in progress');
     const before = events.length;
     await expect(cutoverUpdate(fixture.install, prepared.id, runtime)).rejects.toThrow(
-      /^Another cutover of this update is running \(pid \d+\)/,
+      /^Another cutover of this update is running \(pid \d+\)\. .* delete .*cutover\.lock and run cutover again\.$/,
     );
     // The second attempt touched nothing, and left the copy alone.
     expect(events.slice(before)).toEqual([]);
@@ -1360,6 +1360,30 @@ describe('update-nanoclaw transaction end to end', () => {
     expect((await cutoverUpdate(fixture.install, prepared.id, runtime)).phase).toBe('cutover');
     expect(fs.existsSync(lock)).toBe(false);
     expect(fs.existsSync(`${lock}.takeover`)).toBe(false);
+  });
+
+  it('takes over a cutover lock whose pid now belongs to a process that started later', async () => {
+    const fixture = createForkFixture();
+    previousUpdateDir = process.env.NANOCLAW_UPDATE_DIR;
+    process.env.NANOCLAW_UPDATE_DIR = temp('nanoclaw-update-state-');
+    const { runtime } = fakeRuntime(fixture.install);
+    const prepared = prepareUpdate({ projectRoot: fixture.install, upstreamRef: 'upstream/main' }, runtime);
+    await validateUpdate(fixture.install, prepared.id, runtime);
+    const lock = path.join(loadState(fixture.install, prepared.id).transactionRoot, 'cutover.lock');
+    // A live pid (this test's) with another start time: the pid was reused after the owner exited.
+    // On Linux only the start tick differs, so the test reads the same boot as the live process.
+    const bootId = (() => {
+      try {
+        return fs.readFileSync('/proc/sys/kernel/random/boot_id', 'utf8').trim();
+      } catch {
+        return '';
+      }
+    })();
+    const started = process.platform === 'linux' && bootId ? `proc:${bootId}:1` : 'ps:Mon Jan  1 00:00:00 2001';
+    fs.writeFileSync(lock, JSON.stringify({ pid: process.pid, nonce: 'reused', started }));
+
+    expect((await cutoverUpdate(fixture.install, prepared.id, runtime)).phase).toBe('cutover');
+    expect(fs.existsSync(lock)).toBe(false);
   });
 
   it('refuses, and deletes nothing, when the cutover lock cannot be read', async () => {

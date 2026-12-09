@@ -28,13 +28,31 @@ interface CutoverLockOwner {
   started: string;
 }
 
+/**
+ * When `pid` started, tagged with how it was read: `proc:<boot id>:<ticks>` on
+ * Linux, `ps:<lstart>` elsewhere, or '' when it cannot be read. The Linux form
+ * counts clock ticks since boot, so a wall-clock step (NTP, VM resume) does not
+ * change it, and the boot id tells a pid reused after a reboot apart.
+ */
 function processStarted(pid: number): string {
+  if (process.platform === 'linux') {
+    try {
+      const stat = fs.readFileSync(`/proc/${pid}/stat`, 'utf8');
+      // Field 22; the name in field 2 may hold spaces or parentheses, so count from the last ')'.
+      const ticks = stat.slice(stat.lastIndexOf(')') + 2).split(' ')[19];
+      const boot = fs.readFileSync('/proc/sys/kernel/random/boot_id', 'utf8').trim();
+      if (ticks && boot) return `proc:${boot}:${ticks}`;
+    } catch {
+      // Fall back to ps.
+    }
+  }
   try {
-    return execFileSync('ps', ['-p', String(pid), '-o', 'lstart='], {
+    const started = execFileSync('ps', ['-p', String(pid), '-o', 'lstart='], {
       encoding: 'utf8',
       env: { ...process.env, TZ: 'UTC', LC_ALL: 'C' },
       stdio: ['ignore', 'pipe', 'ignore'],
     }).trim();
+    return started ? `ps:${started}` : '';
   } catch {
     return '';
   }
@@ -58,7 +76,9 @@ function ownerAlive(owner: CutoverLockOwner): boolean {
     if ((err as NodeJS.ErrnoException).code === 'ESRCH') return false;
   }
   const started = processStarted(owner.pid);
-  return !started || !owner.started || started === owner.started;
+  // Start times read two different ways cannot be compared: assume it is the owner.
+  if (!started || started.split(':')[0] !== owner.started.split(':')[0]) return true;
+  return started === owner.started;
 }
 
 const NO_SPACE = new Set(['ENOSPC', 'EDQUOT']);
@@ -76,13 +96,7 @@ export function claimCutoverLock(transactionRoot: string): () => void {
     fs.writeFileSync(staged, JSON.stringify(owner), { flag: 'wx', mode: 0o600 });
   } catch (err) {
     fs.rmSync(staged, { force: true });
-    if (!NO_SPACE.has((err as NodeJS.ErrnoException).code ?? '')) throw err;
-    // Nothing is cleared without the lock, so say what the operator can free.
-    throw new Error(
-      `No space left to start cutover in ${transactionRoot}. If no cutover is running, ` +
-        `${path.join(transactionRoot, 'snapshot.new')} is a failed copy that is safe to delete; then run cutover again.`,
-      { cause: err },
-    );
+    throw noSpace(err, transactionRoot);
   }
   try {
     for (let attempt = 0; attempt < 5; attempt++) {
@@ -90,14 +104,14 @@ export function claimCutoverLock(transactionRoot: string): () => void {
         fs.linkSync(staged, file);
         return release(file, owner);
       } catch (err) {
-        if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err;
+        if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw noSpace(err, transactionRoot);
       }
       const current = readOwner(file);
       if (!current) {
         if (!fs.existsSync(file)) continue;
         throw unreadable(file);
       }
-      if (ownerAlive(current)) throw running(current);
+      if (ownerAlive(current)) throw running(current, file);
       takeOver(file, current, staged, owner.nonce);
     }
     throw new Error(`Could not claim the cutover lock at ${file}. Run cutover again.`);
@@ -106,9 +120,22 @@ export function claimCutoverLock(transactionRoot: string): () => void {
   }
 }
 
-function running(owner: CutoverLockOwner): Error {
+/** ENOSPC or EDQUOT gets what the operator can free; any other error is returned as is. */
+function noSpace(err: unknown, transactionRoot: string): unknown {
+  if (!NO_SPACE.has((err as NodeJS.ErrnoException).code ?? '')) return err;
+  // Nothing is cleared without the lock, so say what the operator can free.
   return new Error(
-    `Another cutover of this update is running (pid ${owner.pid}). Wait for it to finish, then run status.`,
+    `No space left to start cutover in ${transactionRoot}. If no cutover is running, ` +
+      `${path.join(transactionRoot, 'snapshot.new')} is a failed copy that is safe to delete; then run cutover again.`,
+    { cause: err },
+  );
+}
+
+/** `file` is the lock the live owner holds; named so a wrongly kept lock can be cleared by hand. */
+function running(owner: CutoverLockOwner, file: string): Error {
+  return new Error(
+    `Another cutover of this update is running (pid ${owner.pid}). Wait for it to finish, then run status. ` +
+      `If no cutover is running, delete ${file} and run cutover again.`,
   );
 }
 
@@ -126,9 +153,9 @@ function takeOver(file: string, dead: CutoverLockOwner, staged: string, nonce: s
   try {
     fs.linkSync(staged, mutex);
   } catch (err) {
-    if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err;
+    if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw noSpace(err, path.dirname(file));
     const holder = readOwner(mutex);
-    if (holder && ownerAlive(holder)) throw running(holder);
+    if (holder && ownerAlive(holder)) throw running(holder, mutex);
     // The holder finished between our link and read: try the claim again.
     if (!holder && !fs.existsSync(mutex)) return;
     throw new Error(
@@ -142,7 +169,7 @@ function takeOver(file: string, dead: CutoverLockOwner, staged: string, nonce: s
       return;
     }
     if (current.pid !== dead.pid || current.nonce !== dead.nonce) {
-      if (ownerAlive(current)) throw running(current);
+      if (ownerAlive(current)) throw running(current, file);
       return;
     }
     fs.rmSync(file, { force: true });
