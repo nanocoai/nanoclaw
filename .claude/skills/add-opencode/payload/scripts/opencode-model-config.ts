@@ -115,7 +115,7 @@ const MANUAL_MODEL = '__manual_model__';
 // Keep the MiniMax picker focused on the currently supported ordinary text
 // choices. A saved model is handled separately by chooseOpenCodeModel so an
 // existing custom or legacy id remains selectable even when discovery omits it.
-const MINIMAX_ORDINARY_MODELS = ['minimax/MiniMax-M3.1-Flash', 'minimax/MiniMax-M3'] as const;
+const MINIMAX_ORDINARY_MODELS = ['minimax/MiniMax-M3.1-Flash', 'minimax/MiniMax-M4', 'minimax/MiniMax-M3'] as const;
 
 export function validateModel(model: string, provider: string): string | undefined {
   if (!/^[a-z0-9][a-z0-9_-]*$/.test(provider)) return 'Invalid configured OpenCode provider id.';

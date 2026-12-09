@@ -113,15 +113,16 @@ describe('installed runtime catalog', () => {
 });
 
 describe('default model command', () => {
-  it('offers MiniMax Flash first and M3 second while filtering ordinary choices', () => {
+  it('offers discovered MiniMax M4 alongside Flash and M3', () => {
     expect(
       filterOrdinaryModelChoices('minimax', [
         'minimax/MiniMax-M3',
         'minimax/MiniMax-M2.5',
+        'minimax/MiniMax-M4',
         'minimax/MiniMax-M3.1-Flash',
         'minimax/image-01',
       ]),
-    ).toEqual(['minimax/MiniMax-M3.1-Flash', 'minimax/MiniMax-M3']);
+    ).toEqual(['minimax/MiniMax-M3.1-Flash', 'minimax/MiniMax-M4', 'minimax/MiniMax-M3']);
   });
 
   it('keeps non-MiniMax catalogs unchanged and leaves saved ids to the picker', () => {
