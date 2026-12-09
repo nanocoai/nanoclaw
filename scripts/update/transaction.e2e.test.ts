@@ -1301,14 +1301,20 @@ describe('update-nanoclaw transaction end to end', () => {
     expect(exec(stuck.install, 'git', ['rev-parse', 'HEAD'])).toBe(stuckPrepared.originalHead);
   });
 
-  it('runs one cutover at a time per update, so a retry cannot delete the snapshot another attempt is writing', async () => {
+  /** A validated update with the path of its cutover lock, for the lock tests below. */
+  async function validatedWithLock() {
     const fixture = createForkFixture();
     previousUpdateDir = process.env.NANOCLAW_UPDATE_DIR;
     process.env.NANOCLAW_UPDATE_DIR = temp('nanoclaw-update-state-');
     const { runtime, events } = fakeRuntime(fixture.install);
     const prepared = prepareUpdate({ projectRoot: fixture.install, upstreamRef: 'upstream/main' }, runtime);
     await validateUpdate(fixture.install, prepared.id, runtime);
-    const lock = path.join(loadState(fixture.install, prepared.id).transactionRoot, 'cutover.lock');
+    const root = loadState(fixture.install, prepared.id).transactionRoot;
+    return { fixture, runtime, events, prepared, root, lock: path.join(root, 'cutover.lock') };
+  }
+
+  it('runs one cutover at a time per update, so a retry cannot delete the snapshot another attempt is writing', async () => {
+    const { fixture, runtime, events, prepared, root, lock } = await validatedWithLock();
 
     // The first attempt holds at the service stop, past its cleanup and space check.
     const stop = runtime.stopService;
@@ -1325,12 +1331,7 @@ describe('update-nanoclaw transaction end to end', () => {
     expect(fs.existsSync(lock)).toBe(true);
 
     // Stands in for the copy the first attempt is building.
-    const building = path.join(
-      loadState(fixture.install, prepared.id).transactionRoot,
-      'snapshot.new',
-      'data',
-      'v2.db',
-    );
+    const building = path.join(root, 'snapshot.new', 'data', 'v2.db');
     fs.mkdirSync(path.dirname(building), { recursive: true });
     fs.writeFileSync(building, 'in progress');
     const before = events.length;
@@ -1347,13 +1348,7 @@ describe('update-nanoclaw transaction end to end', () => {
   });
 
   it('takes over a cutover lock whose owner has exited', async () => {
-    const fixture = createForkFixture();
-    previousUpdateDir = process.env.NANOCLAW_UPDATE_DIR;
-    process.env.NANOCLAW_UPDATE_DIR = temp('nanoclaw-update-state-');
-    const { runtime } = fakeRuntime(fixture.install);
-    const prepared = prepareUpdate({ projectRoot: fixture.install, upstreamRef: 'upstream/main' }, runtime);
-    await validateUpdate(fixture.install, prepared.id, runtime);
-    const lock = path.join(loadState(fixture.install, prepared.id).transactionRoot, 'cutover.lock');
+    const { fixture, runtime, prepared, lock } = await validatedWithLock();
     // A pid no process has: the crashed attempt's lock.
     fs.writeFileSync(lock, JSON.stringify({ pid: 2 ** 22 + 1, nonce: 'dead', started: '' }));
 
@@ -1363,13 +1358,7 @@ describe('update-nanoclaw transaction end to end', () => {
   });
 
   it('takes over a cutover lock whose pid now belongs to a process that started later', async () => {
-    const fixture = createForkFixture();
-    previousUpdateDir = process.env.NANOCLAW_UPDATE_DIR;
-    process.env.NANOCLAW_UPDATE_DIR = temp('nanoclaw-update-state-');
-    const { runtime } = fakeRuntime(fixture.install);
-    const prepared = prepareUpdate({ projectRoot: fixture.install, upstreamRef: 'upstream/main' }, runtime);
-    await validateUpdate(fixture.install, prepared.id, runtime);
-    const lock = path.join(loadState(fixture.install, prepared.id).transactionRoot, 'cutover.lock');
+    const { fixture, runtime, prepared, lock } = await validatedWithLock();
     // A live pid (this test's) with another start time: the pid was reused after the owner exited.
     // On Linux only the start tick differs, so the test reads the same boot as the live process.
     const bootId = (() => {
@@ -1387,13 +1376,7 @@ describe('update-nanoclaw transaction end to end', () => {
   });
 
   it('refuses, and deletes nothing, when the cutover lock cannot be read', async () => {
-    const fixture = createForkFixture();
-    previousUpdateDir = process.env.NANOCLAW_UPDATE_DIR;
-    process.env.NANOCLAW_UPDATE_DIR = temp('nanoclaw-update-state-');
-    const { runtime, events } = fakeRuntime(fixture.install);
-    const prepared = prepareUpdate({ projectRoot: fixture.install, upstreamRef: 'upstream/main' }, runtime);
-    await validateUpdate(fixture.install, prepared.id, runtime);
-    const lock = path.join(loadState(fixture.install, prepared.id).transactionRoot, 'cutover.lock');
+    const { fixture, runtime, events, prepared, lock } = await validatedWithLock();
     fs.writeFileSync(lock, 'not json');
 
     const before = events.length;

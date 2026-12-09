@@ -15,6 +15,10 @@
  * and fails when the file exists, so a reader never sees a half-written owner.
  * A lock whose owner has exited (crash, kill, reboot) is taken over, one
  * attempt at a time (see takeOver).
+ *
+ * src/community-portal/process-lock.ts is a sibling lock for the portal; it is
+ * not imported here because the controller archive does not ship it. A fix to
+ * owner liveness in one likely belongs in the other.
  */
 import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
@@ -58,14 +62,26 @@ function processStarted(pid: number): string {
   }
 }
 
-function readOwner(file: string): CutoverLockOwner | undefined {
+/** The owner in `file`, 'missing' when there is no file, or 'unreadable' when it is damaged. */
+function readOwner(file: string): CutoverLockOwner | 'missing' | 'unreadable' {
+  let text: string;
   try {
-    const parsed = JSON.parse(fs.readFileSync(file, 'utf8')) as Partial<CutoverLockOwner>;
-    if (typeof parsed.pid !== 'number') return undefined;
-    return { pid: parsed.pid, nonce: String(parsed.nonce ?? ''), started: String(parsed.started ?? '') };
-  } catch {
-    return undefined;
+    text = fs.readFileSync(file, 'utf8');
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === 'ENOENT' ? 'missing' : 'unreadable';
   }
+  try {
+    const parsed = JSON.parse(text) as Partial<CutoverLockOwner>;
+    const pid = parsed.pid;
+    if (typeof pid !== 'number' || !Number.isInteger(pid) || pid <= 0) return 'unreadable';
+    return { pid, nonce: String(parsed.nonce ?? ''), started: String(parsed.started ?? '') };
+  } catch {
+    return 'unreadable';
+  }
+}
+
+function sameOwner(a: CutoverLockOwner | string, b: CutoverLockOwner): boolean {
+  return typeof a === 'object' && a.pid === b.pid && a.nonce === b.nonce;
 }
 
 function ownerAlive(owner: CutoverLockOwner): boolean {
@@ -75,6 +91,7 @@ function ownerAlive(owner: CutoverLockOwner): boolean {
     // EPERM: the process exists but belongs to another user.
     if ((err as NodeJS.ErrnoException).code === 'ESRCH') return false;
   }
+  if (!owner.started) return true;
   const started = processStarted(owner.pid);
   // Start times read two different ways cannot be compared: assume it is the owner.
   if (!started || started.split(':')[0] !== owner.started.split(':')[0]) return true;
@@ -107,12 +124,10 @@ export function claimCutoverLock(transactionRoot: string): () => void {
         if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw noSpace(err, transactionRoot);
       }
       const current = readOwner(file);
-      if (!current) {
-        if (!fs.existsSync(file)) continue;
-        throw unreadable(file);
-      }
+      if (current === 'missing') continue;
+      if (current === 'unreadable') throw unreadable(file);
       if (ownerAlive(current)) throw running(current, file);
-      takeOver(file, current, staged, owner.nonce);
+      takeOver(file, current, staged, owner);
     }
     throw new Error(`Could not claim the cutover lock at ${file}. Run cutover again.`);
   } finally {
@@ -123,7 +138,6 @@ export function claimCutoverLock(transactionRoot: string): () => void {
 /** ENOSPC or EDQUOT gets what the operator can free; any other error is returned as is. */
 function noSpace(err: unknown, transactionRoot: string): unknown {
   if (!NO_SPACE.has((err as NodeJS.ErrnoException).code ?? '')) return err;
-  // Nothing is cleared without the lock, so say what the operator can free.
   return new Error(
     `No space left to start cutover in ${transactionRoot}. If no cutover is running, ` +
       `${path.join(transactionRoot, 'snapshot.new')} is a failed copy that is safe to delete; then run cutover again.`,
@@ -148,33 +162,31 @@ function running(owner: CutoverLockOwner, file: string): Error {
  * A takeover file left by a crash in those few lines is not removed
  * automatically; the error names it.
  */
-function takeOver(file: string, dead: CutoverLockOwner, staged: string, nonce: string): void {
+function takeOver(file: string, dead: CutoverLockOwner, staged: string, owner: CutoverLockOwner): void {
   const mutex = `${file}.takeover`;
   try {
     fs.linkSync(staged, mutex);
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw noSpace(err, path.dirname(file));
     const holder = readOwner(mutex);
-    if (holder && ownerAlive(holder)) throw running(holder, mutex);
+    if (typeof holder === 'object' && ownerAlive(holder)) throw running(holder, mutex);
     // The holder finished between our link and read: try the claim again.
-    if (!holder && !fs.existsSync(mutex)) return;
+    if (holder === 'missing') return;
     throw new Error(
       `A cutover stopped while taking over ${file}. If no cutover is running, delete ${mutex} and run cutover again.`,
     );
   }
   try {
     const current = readOwner(file);
-    if (!current) {
-      if (fs.existsSync(file)) throw unreadable(file);
-      return;
-    }
-    if (current.pid !== dead.pid || current.nonce !== dead.nonce) {
+    if (current === 'missing') return;
+    if (current === 'unreadable') throw unreadable(file);
+    if (!sameOwner(current, dead)) {
       if (ownerAlive(current)) throw running(current, file);
       return;
     }
     fs.rmSync(file, { force: true });
   } finally {
-    if (readOwner(mutex)?.nonce === nonce) fs.rmSync(mutex, { force: true });
+    if (sameOwner(readOwner(mutex), owner)) fs.rmSync(mutex, { force: true });
   }
 }
 
@@ -189,8 +201,7 @@ function release(file: string, owner: CutoverLockOwner): () => void {
     if (released) return;
     released = true;
     process.removeListener('exit', run);
-    const current = readOwner(file);
-    if (current?.pid === owner.pid && current.nonce === owner.nonce) fs.rmSync(file, { force: true });
+    if (sameOwner(readOwner(file), owner)) fs.rmSync(file, { force: true });
   };
   process.once('exit', run);
   return run;

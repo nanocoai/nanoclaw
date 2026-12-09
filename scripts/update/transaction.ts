@@ -673,8 +673,8 @@ function measureSnapshotSpace(state: UpdateState): SnapshotSpace {
 // A shortfall rounds need up and free space down, so freeing the difference is
 // always enough. A fit rounds both the same way, so equal sizes print equal and
 // the message never shows less free space than it needs.
-function describeSnapshotSpace(state: UpdateState, space: SnapshotSpace, fits = false): string {
-  const freeRound = fits ? Math.ceil : Math.floor;
+function describeSnapshotSpace(state: UpdateState, space: SnapshotSpace): string {
+  const freeRound = space.freeBytes >= space.neededBytes ? Math.ceil : Math.floor;
   return (
     `need ${formatBytes(space.neededBytes)} (${formatBytes(space.snapshotBytes)} of mutable state ` +
     `plus ${formatBytes(SNAPSHOT_RESERVE_BYTES)} spare), have ${formatBytes(space.freeBytes, freeRound)} free in ${state.transactionRoot}`
@@ -738,7 +738,7 @@ function reportSnapshotSpace(state: UpdateState): SnapshotSpaceReport {
       freeBytes: space.freeBytes,
       // The shortfall ends with a command, so nothing may follow it.
       summary: fits
-        ? `Snapshot fits (validate's estimate; cutover checks again): ${describeSnapshotSpace(state, space, true)}. ${note}`.trimEnd()
+        ? `Snapshot fits (validate's estimate; cutover checks again): ${describeSnapshotSpace(state, space)}. ${note}`.trimEnd()
         : `${note}Cutover will refuse before it stops anything. ${snapshotSpaceShortfall(state, space)}`,
     };
   } catch (err) {
