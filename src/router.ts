@@ -20,6 +20,7 @@
 import { getChannelAdapter, getChannelDefaults } from './channels/channel-registry.js';
 import { resolveThreadPolicy, resolveUnknownSenderPolicy } from './channels/channel-defaults.js';
 import { gateCommand } from './command-gate.js';
+import { getDeliveryAdapter } from './delivery.js';
 import { getAgentGroup } from './db/agent-groups.js';
 import { recordDroppedMessage } from './db/dropped-messages.js';
 import {
@@ -29,12 +30,15 @@ import {
 } from './db/messaging-groups.js';
 import { findSessionForAgent } from './db/sessions.js';
 import { backfillSession, fanInboundMessage } from './modules/cross-session-context/index.js';
+import { gatherWakeContext, takeWriteTurn } from './wake-context.js';
 import { startTypingRefresh, stopTypingRefresh } from './modules/typing/index.js';
 import { log } from './log.js';
-import { resolveSession, writeSessionMessage, writeOutboundDirect } from './session-manager.js';
+import { resolveSession, withExistingMailboxSession, writeSessionMessage } from './session-manager.js';
 import { requestWake } from './request-wake.js';
 import { getSession } from './db/sessions.js';
+import { commandText, slashCommandName } from './slash-command.js';
 import type { AgentGroup, MessagingGroup, MessagingGroupAgent, Session } from './types.js';
+import type { WakeEvidence } from './mailbox/types.js';
 import type { InboundEvent } from './channels/adapter.js';
 
 function generateId(): string {
@@ -108,6 +112,106 @@ export function setSenderScopeGate(fn: SenderScopeGateFn): void {
     log.warn('Sender-scope gate overwritten');
   }
   senderScopeGate = fn;
+}
+
+/**
+ * Per-wiring engagement-gate hook. For each wired agent, core decides whether
+ * an inbound message will 'wake' the agent, 'accumulate' (stored as context),
+ * or 'drop'. Registered gates then run in registration order before the
+ * message is delivered to that wiring's session mailbox (when core engagement
+ * fires and the access or sender-scope gate refuses, those gates have already
+ * run and may have recorded a drop or sender-approval prompt).
+ *
+ * A gate can only narrow the outcome ('wake' -> 'accumulate' -> 'drop'), so it
+ * can never admit a sender refused by the access or sender-scope gate. A gate
+ * returning 'accumulate' on a wiring whose ignored_message_policy is 'drop'
+ * clamps immediately to 'drop' so subsequent gates see the effective outcome.
+ * Gates are invoked even when the outcome is already 'drop' so rate or loop
+ * limiters can observe unaddressed traffic — note that core only runs access
+ * and sender-scope gates when engagement fires, so 'drop' and 'accumulate' do
+ * not imply an admitted sender.
+ *
+ * Gates receive shallow-isolated snapshots of event, mg, and wiring so
+ * mutations inside a gate cannot alter routing or subsequent wirings. A throw
+ * or invalid return value logs an error and fails closed to 'drop' for that
+ * wiring (later gates for the same wiring see 'drop' and cannot widen it)
+ * without aborting delivery to other wired agents. Returns an idempotent
+ * unregister function.
+ */
+export type EngagementOutcome = 'wake' | 'accumulate' | 'drop';
+
+export interface EngagementGateInput {
+  event: Readonly<InboundEvent>;
+  userId: string | null;
+  mg: Readonly<MessagingGroup>;
+  wiring: Readonly<MessagingGroupAgent>;
+  /** Thread id after the wiring's thread policy (null = no thread). */
+  threadId: string | null;
+  outcome: EngagementOutcome;
+}
+
+export type EngagementGateFn = (input: EngagementGateInput) => EngagementOutcome | Promise<EngagementOutcome>;
+
+const OUTCOME_RANK: Record<EngagementOutcome, number> = { drop: 0, accumulate: 1, wake: 2 };
+
+interface EngagementGateEntry {
+  gate: EngagementGateFn;
+}
+
+const engagementGates = new Set<EngagementGateEntry>();
+
+export function registerEngagementGate(fn: EngagementGateFn): () => void {
+  const entry: EngagementGateEntry = { gate: fn };
+  engagementGates.add(entry);
+  return () => {
+    engagementGates.delete(entry);
+  };
+}
+
+async function applyEngagementGates(input: EngagementGateInput): Promise<EngagementOutcome> {
+  const clamp = (value: EngagementOutcome): EngagementOutcome =>
+    value === 'accumulate' && input.wiring.ignored_message_policy !== 'accumulate' ? 'drop' : value;
+  let outcome = clamp(input.outcome);
+  if (engagementGates.size === 0) return outcome;
+  const snapshot = [...engagementGates];
+  for (const { gate } of snapshot) {
+    const gateEvent: InboundEvent = {
+      ...input.event,
+      message: { ...input.event.message },
+      ...(input.event.replyTo ? { replyTo: { ...input.event.replyTo } } : {}),
+    };
+    let asked: unknown;
+    try {
+      asked = await gate({
+        event: gateEvent,
+        userId: input.userId,
+        mg: { ...input.mg },
+        wiring: { ...input.wiring },
+        threadId: input.threadId,
+        outcome,
+      });
+    } catch (err) {
+      log.error('Engagement gate threw; failing closed to drop for wiring', {
+        messagingGroupId: input.mg.id,
+        agentGroupId: input.wiring.agent_group_id,
+        err,
+      });
+      outcome = 'drop';
+      continue;
+    }
+    if (typeof asked !== 'string' || !Object.hasOwn(OUTCOME_RANK, asked)) {
+      log.error('Engagement gate returned invalid outcome; failing closed to drop for wiring', {
+        messagingGroupId: input.mg.id,
+        agentGroupId: input.wiring.agent_group_id,
+        returned: asked,
+      });
+      outcome = 'drop';
+      continue;
+    }
+    const candidate = asked as EngagementOutcome;
+    if (OUTCOME_RANK[candidate] < OUTCOME_RANK[outcome]) outcome = clamp(candidate);
+  }
+  return outcome;
 }
 
 /**
@@ -395,7 +499,24 @@ export async function routeInbound(event: InboundEvent): Promise<void> {
     const accessOk = engages && (!accessGate || (await accessGate(event, userId, mg, agent.agent_group_id)).allowed);
     const scopeOk = engages && (!senderScopeGate || (await senderScopeGate(event, userId, mg, agent)).allowed);
 
-    if (engages && accessOk && scopeOk) {
+    // Accumulate stores the message as silent context. We allow it when
+    // engagement simply didn't fire, but NOT when engagement fired and
+    // the access/scope gate refused — those refusals are security
+    // decisions about an untrusted sender, and silently storing their
+    // message (which also stages their attachments to disk via
+    // writeSessionMessage → extractAttachmentFiles) is exactly what the
+    // gate is meant to prevent.
+    const accumulates = !engages && agent.ignored_message_policy === 'accumulate';
+    const outcome = await applyEngagementGates({
+      event,
+      userId,
+      mg,
+      wiring: agent,
+      threadId: effectiveThreadId,
+      outcome: engages && accessOk && scopeOk ? 'wake' : accumulates ? 'accumulate' : 'drop',
+    });
+
+    if (outcome === 'wake') {
       await deliverToAgent(agent, agentGroup, mg, event, userId, threadsEnabled, effectiveThreadId, true);
       engagedCount++;
 
@@ -420,14 +541,7 @@ export async function routeInbound(event: InboundEvent): Promise<void> {
           log.warn('adapter.subscribe failed', { channelType: event.channelType, threadId: effectiveThreadId, err });
         });
       }
-    } else if (agent.ignored_message_policy === 'accumulate' && !(engages && (!accessOk || !scopeOk))) {
-      // Accumulate stores the message as silent context. We allow it when
-      // engagement simply didn't fire, but NOT when engagement fired and
-      // the access/scope gate refused — those refusals are security
-      // decisions about an untrusted sender, and silently storing their
-      // message (which also stages their attachments to disk via
-      // writeSessionMessage → extractAttachmentFiles) is exactly what the
-      // gate is meant to prevent.
+    } else if (outcome === 'accumulate') {
       await deliverToAgent(agent, agentGroup, mg, event, userId, threadsEnabled, effectiveThreadId, false);
       accumulatedCount++;
     } else {
@@ -468,11 +582,10 @@ export async function routeInbound(event: InboundEvent): Promise<void> {
  *                      user wants to disambiguate between multiple agents
  *                      wired to one chat, use engage_mode='pattern' with
  *                      the disambiguator as the regex.
- *   'mention-sticky' — platform mention OR an active per-thread session
- *                      already exists for this (agent, mg, thread). The
- *                      session existence IS our subscription state; once
- *                      a thread has engaged us once, follow-ups arrive
- *                      with no mention and should still fire.
+ *   'mention-sticky' — platform mention OR this agent was already woken
+ *                      in an active per-thread session for (agent, mg,
+ *                      thread). A session that holds only accumulated
+ *                      chatter does not count.
  */
 async function evaluateEngage(
   agent: MessagingGroupAgent,
@@ -496,11 +609,11 @@ async function evaluateEngage(
       return isMention;
     case 'mention-sticky': {
       if (isMention) return true;
-      // Sticky follow-up: session already exists for this (agent, mg, thread)
-      // — the thread was activated before, keep firing.
       if (mg.is_group === 0) return false; // DMs never use mention-sticky sensibly
       const existing = await findSessionForAgent(agent.agent_group_id, mg.id, threadId);
-      return existing !== undefined;
+      if (!existing) return false;
+      // An inbox with no evidence (e.g. after a folder reset) keeps the thread active.
+      return (await inboxWakeEvidence(agent.agent_group_id, existing.id)) !== 'chatter';
     }
     default:
       // Unrecognized engage_mode (e.g. stale data from a past CLI version,
@@ -511,6 +624,21 @@ async function evaluateEngage(
         wiring_id: agent.id,
       });
       return false;
+  }
+}
+
+/**
+ * What a session's inbox shows: 'woken' once anything woke the agent there,
+ * 'chatter' when it holds only silent context (ignored_message_policy=
+ * 'accumulate'), 'none' when missing, empty or unreadable.
+ */
+async function inboxWakeEvidence(agentGroupId: string, sessionId: string): Promise<WakeEvidence> {
+  try {
+    return (await withExistingMailboxSession(agentGroupId, sessionId, (mailbox) => mailbox.wakeEvidence())) ?? 'none';
+    // eslint-disable-next-line no-catch-all/no-catch-all -- an unreadable inbox must not drop the message
+  } catch (err) {
+    log.warn('mention-sticky: could not read session inbox, treating thread as active', { sessionId, err });
+    return 'none';
   }
 }
 
@@ -535,13 +663,6 @@ async function deliverToAgent(
     effectiveSessionMode = 'per-thread';
   }
 
-  const { session, created } = await resolveSession(
-    agent.agent_group_id,
-    mg.id,
-    effectiveThreadId,
-    effectiveSessionMode,
-  );
-
   // The inbound row's (channel_type, platform_id, thread_id) is the address
   // the agent's reply will be delivered to. Normally it mirrors the source
   // (stamped from the event, with the wiring's thread policy applied). When
@@ -556,7 +677,10 @@ async function deliverToAgent(
 
   // Command gate: classify slash commands before they reach the container.
   // Filtered commands are dropped silently. Denied admin commands get a
-  // permission-denied response written directly to messages_out.
+  // permission-denied reply sent straight to the chat: outbound.db belongs to
+  // the container, and a host write there can collide with its writes. It runs
+  // before resolveSession: a filtered or denied command creates no session,
+  // which mention-sticky would read as an active thread.
   if (event.message.kind === 'chat' || event.message.kind === 'chat-sdk') {
     const gate = await gateCommand(event.message.content, userId, agent.agent_group_id);
     if (gate.action === 'filter') {
@@ -564,40 +688,72 @@ async function deliverToAgent(
       return;
     }
     if (gate.action === 'deny') {
-      await writeOutboundDirect(session.agent_group_id, session.id, {
-        id: `deny-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
-        kind: 'chat',
-        platformId: deliveryAddr.platformId,
-        channelType: deliveryAddr.channelType,
-        threadId: deliveryAddr.threadId,
-        content: JSON.stringify({ text: `Permission denied: ${gate.command} requires admin access.` }),
-      });
+      // Nobody addressed the agent: a silently accumulated message gets no reply.
+      if (!wake) return;
       log.info('Admin command denied by gate', { command: gate.command, userId, agentGroupId: agent.agent_group_id });
+      const adapter = getDeliveryAdapter();
+      if (!adapter) {
+        log.warn('Permission-denied reply not sent: no delivery adapter', { command: gate.command });
+        return;
+      }
+      try {
+        await adapter.deliver(
+          deliveryAddr.channelType,
+          deliveryAddr.platformId,
+          deliveryAddr.threadId,
+          'chat',
+          JSON.stringify({ text: `Permission denied: ${gate.command} requires admin access.` }),
+          undefined,
+          event.replyTo ? undefined : mg.instance,
+        );
+        // eslint-disable-next-line no-catch-all/no-catch-all -- a failed reply must not fail inbound routing
+      } catch (err) {
+        log.error('Failed to deliver permission-denied reply', { command: gate.command, err });
+      }
       return;
     }
   }
 
-  if (wake) {
-    // Cross-session context backfill: a just-born or long-idle session is
-    // seeded with its conversation's recent top-level timeline from the
-    // conversation's hot set BEFORE the triggering message is written, so
-    // replying to something said in another thread lands with that context
-    // in view. Bounded (K sources, read concurrently); a hot session is a
-    // one-query no-op. Never throws.
-    await backfillSession(agentGroup, session, mg, { created });
-  }
+  const { session, created } = await resolveSession(
+    agent.agent_group_id,
+    mg.id,
+    effectiveThreadId,
+    effectiveSessionMode,
+  );
 
   const messageId = messageIdForAgent(event.message.id, agent.agent_group_id);
-  await writeSessionMessage(session.agent_group_id, session.id, {
-    id: messageId,
-    kind: event.message.kind,
-    timestamp: event.message.timestamp,
-    platformId: deliveryAddr.platformId,
-    channelType: deliveryAddr.channelType,
-    threadId: deliveryAddr.threadId,
-    content: event.message.content,
-    trigger: wake,
-  });
+  // In arrival order: a message waiting for wake context is not overtaken. The
+  // finally releases the turn on every way out, so no exit holds the next message.
+  const turn = takeWriteTurn(session.id);
+  try {
+    if (wake) {
+      // Cross-session context backfill: a just-born or long-idle session is
+      // seeded with its conversation's recent top-level timeline from the
+      // conversation's hot set BEFORE the triggering message is written, so
+      // replying to something said in another thread lands with that context
+      // in view. Bounded (K sources, read concurrently); a hot session is a
+      // one-query no-op. Never throws.
+      await backfillSession(agentGroup, session, mg, { created });
+      // The runner runs a command only when nothing comes before it.
+      if (slashCommandName(commandText(event.message.content)) === null) {
+        await gatherWakeContext({ agentGroup, session, mg, wiring: agent, created, trigger: event.message });
+      }
+    }
+
+    await turn.previous;
+    await writeSessionMessage(session.agent_group_id, session.id, {
+      id: messageId,
+      kind: event.message.kind,
+      timestamp: event.message.timestamp,
+      platformId: deliveryAddr.platformId,
+      channelType: deliveryAddr.channelType,
+      threadId: deliveryAddr.threadId,
+      content: event.message.content,
+      trigger: wake,
+    });
+  } finally {
+    turn.release();
+  }
 
   if (wake && created) {
     // A brand-new engaged session: notify registered modules with the
