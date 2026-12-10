@@ -51,11 +51,12 @@ registerChannelAdapter('linear', {
       ? { clientCredentials: { clientId: env.LINEAR_CLIENT_ID, clientSecret: env.LINEAR_CLIENT_SECRET } }
       : { apiKey: env.LINEAR_API_KEY };
 
+    const mode = env.LINEAR_MODE === 'agent-sessions' ? 'agent-sessions' : 'comments';
     const linearAdapter = createLinearAdapter({
       ...auth,
       webhookSecret: env.LINEAR_WEBHOOK_SECRET,
       userName: env.LINEAR_BOT_USERNAME,
-      mode: env.LINEAR_MODE === 'agent-sessions' ? 'agent-sessions' : 'comments',
+      mode,
     });
 
     // Override channelIdFromThreadId to return a team-based channel ID.
@@ -69,6 +70,8 @@ registerChannelAdapter('linear', {
       concurrency: 'queue',
       supportsThreads: true,
       defaults: LINEAR_DEFAULTS,
+      // A session's mid-turn messages become Thoughts; only the reply is its Response.
+      streamTurns: mode === 'agent-sessions',
     });
   },
   defaults: LINEAR_DEFAULTS,

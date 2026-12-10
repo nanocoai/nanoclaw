@@ -840,7 +840,7 @@ async function finish(sessionId: string, runtime: ActiveSessionRuntime, failure?
     log.error('Failed to record stopped container', { sessionId, containerName, err });
   }
   try {
-    stopTypingRefresh(sessionId);
+    void stopTypingRefresh(sessionId);
   } catch (err) {
     log.error('Failed to stop typing refresh', { sessionId, containerName, err });
   }

@@ -121,3 +121,27 @@ describe('startTypingRefresh — instance forwarding', () => {
     }
   });
 });
+
+describe('stopTypingRefresh', () => {
+  it('waits for a setTyping call already in flight, so it cannot land after the reply', async () => {
+    let land!: () => void;
+    let landed = false;
+    setTypingAdapter({
+      setTyping: () =>
+        new Promise<void>((resolve) => {
+          land = () => {
+            landed = true;
+            resolve();
+          };
+        }),
+    });
+    startTypingRefresh('sess-1', 'ag-1', 'linear', 'linear:ATM', null);
+    let stopped = false;
+    const stop = stopTypingRefresh('sess-1').then(() => (stopped = true));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(stopped).toBe(false);
+    land();
+    await stop;
+    expect(landed && stopped).toBe(true);
+  });
+});
