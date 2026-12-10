@@ -35,7 +35,7 @@ import { fanOutboundMessage } from './modules/cross-session-context/index.js';
 import { log } from './log.js';
 import { normalizeOptions } from './channels/ask-question.js';
 import { clearOutbox, readOutboxFiles, withExistingMailboxSession } from './session-manager.js';
-import { pauseTypingRefreshAfterDelivery, setTypingAdapter } from './modules/typing/index.js';
+import { pauseTypingRefreshAfterDelivery, setTypingAdapter, stopTypingRefresh } from './modules/typing/index.js';
 import { isThreadNotFoundError } from './channels/adapter.js';
 import type { OutboundFile } from './channels/adapter.js';
 import type { AgentGroup, PendingApproval, Session } from './types.js';
@@ -725,6 +725,9 @@ async function deliverMessage(
       : undefined;
 
   let platformMsgId: string | undefined;
+  // Anything but a mid-turn update ends the turn: stop typing before sending,
+  // not after, so a refresh tick in flight can't land after the reply.
+  if (content.interim !== true) await stopTypingRefresh(session.id);
   // One send; a post into a deleted origin thread goes once more, at the chat's top level with a note.
   for (const topLevel of [false, true]) {
     // Agent-asked questions keep their own markup; host-built cards never come

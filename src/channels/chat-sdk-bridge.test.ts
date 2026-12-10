@@ -119,6 +119,50 @@ describe('splitForLimit', () => {
   });
 });
 
+describe('streamTurns', () => {
+  function streamingAdapter() {
+    const { calls, postMessage } = makePostCapture();
+    const streamed: string[][] = [];
+    const stream = async (_tid: string, chunks: AsyncIterable<unknown>): Promise<RawMessage<unknown>> => {
+      const seen: string[] = [];
+      streamed.push(seen);
+      for await (const chunk of chunks) {
+        const c = chunk as { type: string; text?: string; title?: string };
+        seen.push(c.type === 'markdown_text' ? c.text!.trim() : `${c.type}:${c.title}`);
+      }
+      return { id: 'streamed', threadId: 't', raw: {} };
+    };
+    return { calls, streamed, adapter: stubAdapter({ postMessage, stream } as Partial<Adapter>) };
+  }
+
+  it('streams interim messages and ends the stream with the final reply', async () => {
+    const { calls, streamed, adapter } = streamingAdapter();
+    const bridge = createChatSdkBridge({ adapter, supportsThreads: true, streamTurns: true });
+    expect(
+      await bridge.deliver('p', 't', { kind: 'chat', content: { text: 'checking', interim: true } }),
+    ).toBeUndefined();
+    expect(await bridge.deliver('p', 't', { kind: 'chat', content: { text: 'answer' } })).toBe('streamed');
+    expect(streamed).toEqual([['checking', 'task_update:Working', 'answer']]);
+    expect(calls).toEqual([]);
+  });
+
+  it('posts a reply with no open turn as a plain message', async () => {
+    const { calls, streamed, adapter } = streamingAdapter();
+    const bridge = createChatSdkBridge({ adapter, supportsThreads: true, streamTurns: true });
+    await bridge.deliver('p', 't', { kind: 'chat', content: { text: 'answer' } });
+    expect(streamed).toEqual([]);
+    expect(calls).toHaveLength(1);
+  });
+
+  it('leaves interim messages alone without streamTurns', async () => {
+    const { calls, streamed, adapter } = streamingAdapter();
+    const bridge = createChatSdkBridge({ adapter, supportsThreads: true });
+    await bridge.deliver('p', 't', { kind: 'chat', content: { text: 'checking', interim: true } });
+    expect(streamed).toEqual([]);
+    expect(calls).toHaveLength(1);
+  });
+});
+
 describe('attachmentBytesToBase64', () => {
   const bytes = Buffer.from('telegram attachment');
   const expected = bytes.toString('base64');
