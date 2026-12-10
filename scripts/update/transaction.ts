@@ -66,6 +66,8 @@ export interface UpdateState {
   requirements: UpdateRequirement[];
   skillRefresh?: SkillsRefreshReport;
   service?: ServiceHandle;
+  /** Set before cutover stops the service; cleared once a failed attempt has put things back. */
+  serviceStopped?: boolean;
   snapshot?: SnapshotEntry[];
   validation?: string[];
   /** Snapshot size against free space, measured at the end of validate. Dropped when cutover starts its own checks. */
@@ -1136,6 +1138,15 @@ export async function cutoverUpdate(
   }
 }
 
+function forgetServiceStop(state: UpdateState): void {
+  state.serviceStopped = undefined;
+  try {
+    saveState(state);
+  } catch {
+    // A full disk can fail this write; the caller's error names the cause.
+  }
+}
+
 async function cutoverLocked(projectRoot: string, id: string, runtime: UpdateRuntime): Promise<UpdateState> {
   const state = loadState(projectRoot, id);
   if (state.phase !== 'validated') throw new Error(`Cannot cut over from ${state.phase}`);
@@ -1166,11 +1177,26 @@ async function cutoverLocked(projectRoot: string, id: string, runtime: UpdateRun
     throw err;
   }
 
-  state.service = runtime.detectService(state.projectRoot);
+  const detected = runtime.detectService(state.projectRoot);
+  // An attempt killed after it stopped the service left the flag set. If
+  // nothing runs now, the service is down because of this update: keep the
+  // handle recorded then, or finish would leave it off. Its pid is gone.
+  const resumed = state.serviceStopped && state.service?.active && !detected.active && !detected.transitional;
+  state.service = resumed ? { ...state.service!, pid: undefined } : detected;
+  state.serviceStopped = true;
+  // Saved before the stop, so a killed attempt leaves the handle for its retry.
+  saveState(state);
   // Service first, containers second: with the host down nothing can spawn a
   // replacement, so the drain (which stops the labeled set itself) is
   // race-free. If it fails the catch below restarts the old service.
-  await runtime.stopService(state.service);
+  try {
+    // What runs now, not the recorded handle: its pid may belong to another process.
+    await runtime.stopService(detected);
+  } catch (err) {
+    // Not stopped by this update, so the next attempt detects afresh.
+    forgetServiceStop(state);
+    throw err;
+  }
   try {
     await runtime.drainContainers(state.projectRoot);
     state.snapshot = createSnapshot(state);
@@ -1196,6 +1222,8 @@ async function cutoverLocked(projectRoot: string, id: string, runtime: UpdateRun
     }
     if (state.snapshot) await rollbackAfter(err, state, runtime);
     else if (state.service.active) runtime.startService(state.service, state.projectRoot);
+    // The old service is back (or was never running), so the next attempt detects afresh.
+    forgetServiceStop(state);
     throw err;
   }
 }

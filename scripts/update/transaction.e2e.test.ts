@@ -1375,6 +1375,107 @@ describe('update-nanoclaw transaction end to end', () => {
     expect(fs.existsSync(lock)).toBe(false);
   });
 
+  it('restarts the service at finish when a cutover was killed after stopping it and then retried', async () => {
+    const { fixture, runtime, events, prepared, lock } = await validatedWithLock();
+    // A kill right after the stop: the attempt never returns, and none of its cleanup runs.
+    const stop = runtime.stopService;
+    const detect = runtime.detectService;
+    runtime.detectService = (root) => ({ ...detect(root), pid: 1111 });
+    let down = false;
+    runtime.stopService = async (handle) => {
+      await stop(handle);
+      down = true;
+      await new Promise(() => {});
+    };
+    void cutoverUpdate(fixture.install, prepared.id, runtime);
+    await vi.waitFor(() => expect(down).toBe(true));
+    expect(loadState(fixture.install, prepared.id).service).toMatchObject({ active: true, pid: 1111 });
+    // The dead attempt's lock; taking one over is tested above.
+    fs.rmSync(lock);
+
+    // The retry finds the service down. A nohup pid file can still name the old pid.
+    const stopped: ServiceHandle[] = [];
+    runtime.stopService = async (handle) => {
+      stopped.push(handle);
+    };
+    runtime.detectService = (root) => ({ ...detect(root), active: false, pid: 4242 });
+    const cut = await cutoverUpdate(fixture.install, prepared.id, runtime);
+    expect(cut.service?.active).toBe(true);
+    expect(cut.service?.pid).toBeUndefined();
+    // Nothing is stopped through the recorded handle: pid 1111 could be another process by now.
+    expect(stopped).toEqual([expect.objectContaining({ active: false, pid: 4242 })]);
+
+    const before = events.length;
+    expect((await finishUpdate(fixture.install, prepared.id, runtime)).phase).toBe('complete');
+    expect(events.slice(before)).toContain('service start');
+  });
+
+  it('stops a host that is running again when a killed cutover is retried', async () => {
+    const { fixture, runtime, events, prepared, lock } = await validatedWithLock();
+    const stop = runtime.stopService;
+    const detect = runtime.detectService;
+    runtime.detectService = (root) => ({ ...detect(root), pid: 1111 });
+    let hung = false;
+    runtime.stopService = async (handle) => {
+      await stop(handle);
+      hung = true;
+      await new Promise(() => {});
+    };
+    void cutoverUpdate(fixture.install, prepared.id, runtime);
+    await vi.waitFor(() => expect(hung).toBe(true));
+    fs.rmSync(lock);
+
+    // The operator started it again before the retry: that host, not the old pid, is stopped before the snapshot.
+    runtime.detectService = (root) => ({ ...detect(root), pid: 2222 });
+    const stopped: ServiceHandle[] = [];
+    runtime.stopService = async (handle) => {
+      stopped.push(handle);
+      await stop(handle);
+    };
+    const before = events.length;
+    const cut = await cutoverUpdate(fixture.install, prepared.id, runtime);
+    expect(events.slice(before, before + 2)).toEqual(['service stop', 'containers drained']);
+    expect(stopped).toEqual([expect.objectContaining({ active: true, pid: 2222 })]);
+    expect(cut.service?.pid).toBe(2222);
+  });
+
+  it('does not restart a service the operator stopped after a cutover that could not stop it', async () => {
+    const { fixture, runtime, events, prepared } = await validatedWithLock();
+    const stop = runtime.stopService;
+    runtime.stopService = async () => {
+      throw new Error('stop failed');
+    };
+    await expect(cutoverUpdate(fixture.install, prepared.id, runtime)).rejects.toThrow('stop failed');
+    expect(loadState(fixture.install, prepared.id).serviceStopped).toBeUndefined();
+
+    runtime.stopService = stop;
+    const detect = runtime.detectService;
+    runtime.detectService = (root) => ({ ...detect(root), active: false });
+    await cutoverUpdate(fixture.install, prepared.id, runtime);
+    const before = events.length;
+    expect((await finishUpdate(fixture.install, prepared.id, runtime)).phase).toBe('complete');
+    expect(events.slice(before)).not.toContain('service start');
+  });
+
+  it('leaves a service the operator stopped between two cutover attempts stopped', async () => {
+    const { fixture, runtime, events, prepared } = await validatedWithLock();
+    // A first attempt that fails in the drain restarts the old service itself.
+    const drain = runtime.drainContainers;
+    runtime.drainContainers = async () => {
+      throw new Error('drain failed');
+    };
+    await expect(cutoverUpdate(fixture.install, prepared.id, runtime)).rejects.toThrow('drain failed');
+    expect(events.slice(-2)).toEqual(['service stop', 'service start']);
+
+    runtime.drainContainers = drain;
+    const detect = runtime.detectService;
+    runtime.detectService = (root) => ({ ...detect(root), active: false });
+    await cutoverUpdate(fixture.install, prepared.id, runtime);
+    const before = events.length;
+    expect((await finishUpdate(fixture.install, prepared.id, runtime)).phase).toBe('complete');
+    expect(events.slice(before)).not.toContain('service start');
+  });
+
   it('refuses, and deletes nothing, when the cutover lock cannot be read', async () => {
     const { fixture, runtime, events, prepared, lock } = await validatedWithLock();
     fs.writeFileSync(lock, 'not json');
