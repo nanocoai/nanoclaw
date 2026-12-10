@@ -22,7 +22,11 @@ vi.mock('../src/install-slug.js', async (importOriginal) => ({
   getLaunchdLabel: () => 'dev.nanoclaw',
   getSystemdUnit: () => 'nanoclaw.service',
 }));
-vi.mock('../src/env.js', () => ({ readEnvFile: () => host.channels }));
+// Like the real reader: only the keys verify asks for come back.
+vi.mock('../src/env.js', () => ({
+  readEnvFile: (keys: string[]) =>
+    Object.fromEntries(Object.entries(host.channels).filter(([key]) => keys.includes(key))),
+}));
 vi.mock('./platform.js', () => ({
   getPlatform: () => 'linux',
   getServiceManager: () => 'systemd',
