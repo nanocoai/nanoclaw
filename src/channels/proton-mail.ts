@@ -57,6 +57,7 @@ import type {
   ResolvedConversation,
 } from './adapter.js';
 import { normalizeOptions, type NormalizedOption } from './ask-question.js';
+import { renderCardText } from './card-render.js';
 import { registerChannelAdapter } from './channel-registry.js';
 import { resolveQuestionRender } from './question-render-registry.js';
 
@@ -1962,27 +1963,13 @@ export function matchCardReply(input: {
   return { kind: 'answer', token, card, option };
 }
 
-/** Plain text for a send_card display card: its fallback text, plus any link it leaves out. */
-export function renderCardText(card: Record<string, unknown>, fallbackText?: string): string {
-  const parts: string[] = [];
-  const fallback = (fallbackText ?? '').trim();
-  if (fallback) parts.push(fallback);
-  else {
-    if (typeof card.title === 'string' && card.title.trim()) parts.push(card.title.trim());
-    if (typeof card.description === 'string' && card.description.trim()) parts.push(card.description.trim());
-    for (const child of Array.isArray(card.children) ? card.children : []) {
-      const t = typeof child === 'string' ? child : (child as { text?: unknown } | null)?.text;
-      if (typeof t === 'string' && t.trim()) parts.push(t.trim());
-    }
-  }
-  const links: string[] = [];
-  for (const a of Array.isArray(card.actions) ? card.actions : []) {
-    const { label, url } = (a ?? {}) as { label?: unknown; url?: unknown };
-    if (typeof label !== 'string' || typeof url !== 'string' || !/^https?:\/\//i.test(url)) continue;
-    if (!parts.some((p) => p.includes(url))) links.push(`${label}: ${url}`);
-  }
-  if (links.length > 0) parts.push(links.join('\n'));
-  return parts.join('\n\n');
+/**
+ * A display card (send_card) as a mail body. Mail draws tables, so parts that
+ * show something stand in for a fallback that may only point at them. An
+ * invalid card throws, failing its delivery as the Chat SDK bridge does.
+ */
+export function cardMailText(card: Record<string, unknown>, fallbackText?: string): string {
+  return renderCardText(card, fallbackText, { partsOverFallback: true });
 }
 
 export function isLoopbackHost(host: string): boolean {
@@ -3608,7 +3595,7 @@ registerChannelAdapter('proton-mail', {
 
         // A display card (send_card) has no buttons to lose: send it as text.
         if (content.type === 'card' && content.card && typeof content.card === 'object') {
-          const text = renderCardText(content.card as Record<string, unknown>, content.fallbackText as string);
+          const text = cardMailText(content.card as Record<string, unknown>, content.fallbackText as string);
           if (!text) {
             log.warn('send_card payload empty, skipping delivery');
             return;

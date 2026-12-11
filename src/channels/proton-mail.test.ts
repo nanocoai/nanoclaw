@@ -21,7 +21,7 @@ import {
   matchCardReply,
   needsCodeNote,
   newCardToken,
-  renderCardText,
+  cardMailText,
   retryDelayMs,
   addressDomain,
   singleSender,
@@ -1086,11 +1086,11 @@ describe('matchCardReply', () => {
   });
 });
 
-describe('renderCardText', () => {
+describe('cardMailText', () => {
   it('uses the fallback text and adds links it leaves out', () => {
     const card = { title: 'Report', actions: [{ label: 'Open', url: 'https://example.com/r' }] };
-    expect(renderCardText(card, 'Your report is ready')).toBe('Your report is ready\n\nOpen: https://example.com/r');
-    expect(renderCardText(card, 'See https://example.com/r')).toBe('See https://example.com/r');
+    expect(cardMailText(card, 'Your report is ready')).toBe('Your report is ready\n\nOpen: https://example.com/r');
+    expect(cardMailText(card, 'See https://example.com/r')).toBe('See https://example.com/r');
   });
   it('builds text from the card when there is no fallback', () => {
     const card = {
@@ -1099,7 +1099,31 @@ describe('renderCardText', () => {
       children: ['Line one', { text: 'Line two' }],
       actions: [{ label: 'Bad', url: 'javascript:alert(1)' }],
     };
-    expect(renderCardText(card)).toBe('Report\n\nWeekly\n\nLine one\n\nLine two');
+    expect(cardMailText(card)).toBe('Report\n\nWeekly\n\nLine one\n\nLine two');
+  });
+  it('sends the parts a card carries, which the fallback may only point at', () => {
+    const card = {
+      title: 'Sets',
+      children: [
+        { type: 'Fields', children: [{ type: 'Field', props: { label: 'Term', value: 'Spring' } }] },
+        { type: 'Table', props: { headers: ['Set', 'Boys'], rows: [['A', 12]] } },
+      ],
+    };
+    const text = cardMailText(card, 'See the table');
+    expect(text).not.toContain('See the table');
+    expect(text).toContain('Term');
+    expect(text).toContain('Spring');
+    expect(text).toContain('| Set | Boys |');
+    expect(text).toContain('| A | 12 |');
+  });
+  it('keeps a fallback when the card has no parts that show', () => {
+    expect(cardMailText({ title: 'Note', children: [{ type: 'Divider' }] }, 'Plain')).toBe('Plain');
+  });
+  it('refuses an invalid card, so its delivery fails rather than dropping parts', () => {
+    const rows = Array.from({ length: 31 }, (_, i) => [`r${i}`, i]);
+    expect(() => cardMailText({ children: [{ type: 'Table', props: { headers: ['a', 'b'], rows } }] })).toThrow(
+      /send_card card refused/,
+    );
   });
 });
 

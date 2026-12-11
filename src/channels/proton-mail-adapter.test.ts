@@ -984,6 +984,22 @@ describe('message kinds', () => {
     expect(h.sent[0].text).toBe('Your report is ready\n\nOpen: https://example.com/r');
   });
 
+  it('a send_card table reaches the mail; an invalid card fails its delivery', async () => {
+    const { adapter } = await start();
+    const table = (rows: Array<Array<string | number>>) => ({
+      type: 'card',
+      card: { title: 'Sets', children: [{ type: 'Table', props: { headers: ['Set', 'Boys'], rows } }] },
+      fallbackText: 'See the table',
+    });
+    await adapter.deliver(OWNER, null, { kind: 'chat-sdk', content: table([['A', 12]]) });
+    expect(h.sent[0].text).toContain('| A | 12 |');
+    const tooLong = Array.from({ length: 31 }, (_, i) => [`r${i}`, i]);
+    await expect(adapter.deliver(OWNER, null, { kind: 'chat-sdk', content: table(tooLong) })).rejects.toThrow(
+      /send_card card refused/,
+    );
+    expect(h.sent).toHaveLength(1);
+  });
+
   it('an agent edit goes out as a correction threaded onto the edited mail', async () => {
     const { adapter } = await start();
     const first = await adapter.deliver(OWNER, null, { kind: 'chat', content: { text: 'The meeting is at 3pm' } });
