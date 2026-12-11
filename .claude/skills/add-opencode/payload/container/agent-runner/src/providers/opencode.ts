@@ -64,15 +64,35 @@ function killProcessTree(proc: ChildProcess): void {
   }
 }
 
+/**
+ * How much startup output the startup wait keeps. It exists to explain a failed
+ * start, and `opencode serve` keeps logging for the whole life of the
+ * container, so it is a bounded tail rather than everything the server ever
+ * printed.
+ */
+const STARTUP_OUTPUT_LIMIT = 64 * 1024;
+
+/**
+ * The listen line, which ends the startup wait. The trailing newline is
+ * required so a line split across chunks is never matched half-written, and
+ * both output streams are scanned, so the banner is found whichever fd it
+ * lands on.
+ */
+const LISTENING_URL = /opencode server listening on\s+(https?:\/\/[^\s]+)\n/;
+
 export function spawnOpencodeServer(
   config: Record<string, unknown>,
   timeoutMs = 10_000,
+  // Test seam: `OpenCodeSharedRuntimeDeps.spawnServer` bypasses this whole
+  // path, so `opencode.spawn-output.test.ts` drives it with a stand-in process
+  // instead. Defaults to the real spawn.
+  spawnImpl: typeof spawn = spawn,
 ): Promise<{ url: string; proc: ChildProcess }> {
   return new Promise((resolve, reject) => {
     initializeOpenCodeAuth(process.env.XDG_DATA_HOME ?? '/opencode-xdg', process.env.OPENCODE_AUTH_MODE);
     const hostname = '127.0.0.1';
     const port = 4096;
-    const proc = spawn('opencode', ['serve', `--hostname=${hostname}`, `--port=${port}`], {
+    const proc = spawnImpl('opencode', ['serve', `--hostname=${hostname}`, `--port=${port}`], {
       // `opencode serve` has no directory flag. Its cwd is the project root
       // used by native document discovery and built-in filesystem tools.
       cwd: AGENT_DIR,
@@ -82,33 +102,46 @@ export function spawnOpencodeServer(
 
     const id = setTimeout(() => {
       killProcessTree(proc);
+      stop();
       reject(new Error(`Timeout waiting for OpenCode server to start after ${timeoutMs}ms`));
     }, timeoutMs);
 
+    // Startup output is only needed until the listen line arrives or the server
+    // dies, so it is kept as a bounded tail, scanned once per chunk, and its
+    // listener is detached at the first settle. It used to accumulate every
+    // byte for the container's whole life and be re-split whole on each chunk:
+    // one cold start peaked at 14 GB of memory and 3.2 GB of swap, and the
+    // 5-second gateway probe timed out under that pressure.
     let output = '';
-    proc.stdout?.on('data', (chunk: Buffer) => {
-      output += chunk.toString();
-      for (const line of output.split('\n')) {
-        if (line.startsWith('opencode server listening')) {
-          const match = line.match(/on\s+(https?:\/\/[^\s]+)/);
-          if (match) {
-            clearTimeout(id);
-            resolve({ url: match[1], proc });
-          }
-        }
-      }
-    });
-    proc.stderr?.on('data', (chunk: Buffer) => {
-      output += chunk.toString();
-    });
-    proc.on('exit', (code) => {
+
+    function stop(): void {
       clearTimeout(id);
+      proc.stdout?.off('data', onOutput);
+      proc.stderr?.off('data', onOutput);
+    }
+
+    function onOutput(chunk: Buffer): void {
+      output = (output + chunk.toString()).slice(-STARTUP_OUTPUT_LIMIT);
+      const match = LISTENING_URL.exec(output);
+      if (match) {
+        stop();
+        resolve({ url: match[1], proc });
+      }
+    }
+
+    proc.stdout?.on('data', onOutput);
+    proc.stderr?.on('data', onOutput);
+
+    proc.on('exit', (code) => {
+      // A second settle is a no-op, so this only saves rebuilding a failure
+      // message out of the whole log; the retained tail is already capped.
       let msg = `OpenCode server exited with code ${code}`;
       if (output.trim()) msg += `\nServer output: ${output}`;
+      stop();
       reject(new Error(msg));
     });
     proc.on('error', (err) => {
-      clearTimeout(id);
+      stop();
       reject(err);
     });
   });
