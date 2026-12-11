@@ -1,6 +1,34 @@
-import { describe, it, expect, afterEach } from 'bun:test';
+import { describe, it, expect, afterEach, beforeEach, mock } from 'bun:test';
+import * as realChildProcess from 'child_process';
+import { EventEmitter } from 'events';
+import fs from 'fs';
+import os from 'os';
+import path from 'path';
 
-import { buildOpenCodeConfig, resolveOpenCodePromptModel } from './opencode-config.js';
+import { buildOpenCodeConfig, preventOpenCodePluginInstall, resolveOpenCodePromptModel } from './opencode-config.js';
+
+type SpawnCall = { command: string; options: { cwd: string; env: NodeJS.ProcessEnv } };
+const spawnCalls: SpawnCall[] = [];
+let configFolderModeAtSpawn: number | undefined;
+let configFolderToInspect: string | undefined;
+
+// `spawnOpencodeServer` runs OpenCode in /workspace/agent, which only exists in
+// the container, so the spawn is faked. The suite runs with `bun test --isolate`,
+// which keeps this mock in this file; the module's other exports stay real.
+mock.module('child_process', () => ({
+  ...realChildProcess,
+  spawn: (command: string, _args: string[], options: SpawnCall['options']) => {
+    spawnCalls.push({ command, options });
+    if (configFolderToInspect && fs.existsSync(configFolderToInspect)) {
+      configFolderModeAtSpawn = fs.statSync(configFolderToInspect).mode & 0o777;
+    }
+    const fakeProcess = Object.assign(new EventEmitter(), { stdout: new EventEmitter(), stderr: new EventEmitter() });
+    queueMicrotask(() =>
+      fakeProcess.stdout.emit('data', Buffer.from('opencode server listening on http://127.0.0.1:4096\n')),
+    );
+    return fakeProcess;
+  },
+}));
 
 const ENV_KEYS = [
   'OPENCODE_PROVIDER',
@@ -11,7 +39,16 @@ const ENV_KEYS = [
   'OPENCODE_MODEL_CONTEXT_LIMIT',
   'OPENCODE_MODEL_OUTPUT_LIMIT',
   'OPENCODE_MODEL_INPUT_MODALITIES',
+  'HOME',
+  'XDG_DATA_HOME',
+  'XDG_CONFIG_HOME',
 ] as const;
+
+// mkdir applies the umask, so a read-only folder is 0o555 only under a permissive one.
+function readOnlyFolderMode(): number {
+  return 0o555 & ~process.umask();
+}
+
 const saved = Object.fromEntries(ENV_KEYS.map((k) => [k, process.env[k]]));
 afterEach(() => {
   for (const k of ENV_KEYS) {
@@ -379,5 +416,109 @@ describe('provider-owned endpoint defaults', () => {
     expect(entry.models).toMatchObject({
       test: { limit: { context: 32768, output: 4096 }, options: { reasoningEffort: 'high' } },
     });
+  });
+});
+
+function makeWritableAgain(folder: string): void {
+  for (const entry of fs.readdirSync(folder, { withFileTypes: true })) {
+    if (!entry.isDirectory()) continue;
+    const child = path.join(folder, entry.name);
+    fs.chmodSync(child, 0o755);
+    makeWritableAgain(child);
+  }
+}
+
+describe('preventOpenCodePluginInstall', () => {
+  let root: string;
+  beforeEach(() => {
+    root = fs.mkdtempSync(path.join(os.tmpdir(), 'opencode-config-'));
+  });
+  afterEach(() => {
+    makeWritableAgain(root);
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+
+  function modeOf(target: string): number {
+    return fs.statSync(target).mode & 0o777;
+  }
+
+  it('creates the default folder read-only and leaves its parent writable', () => {
+    const home = path.join(root, 'home');
+    preventOpenCodePluginInstall({ HOME: home }, root);
+    expect(modeOf(path.join(home, '.config', 'opencode'))).toBe(readOnlyFolderMode());
+    expect(modeOf(path.join(home, '.config')) & 0o200).toBe(0o200);
+  });
+
+  it('leaves an existing folder and its contents alone', () => {
+    const folder = path.join(root, 'home', '.config', 'opencode');
+    fs.mkdirSync(folder, { recursive: true });
+    fs.writeFileSync(path.join(folder, 'opencode.json'), '{}');
+    preventOpenCodePluginInstall({ HOME: path.join(root, 'home') }, root);
+    expect(modeOf(folder)).toBe(0o755 & ~process.umask());
+    expect(fs.readFileSync(path.join(folder, 'opencode.json'), 'utf8')).toBe('{}');
+  });
+
+  it('uses XDG_CONFIG_HOME when it is set', () => {
+    const configHome = path.join(root, 'custom');
+    preventOpenCodePluginInstall({ HOME: path.join(root, 'home'), XDG_CONFIG_HOME: configHome }, root);
+    expect(modeOf(path.join(configHome, 'opencode'))).toBe(readOnlyFolderMode());
+    expect(fs.existsSync(path.join(root, 'home', '.config'))).toBe(false);
+  });
+
+  it('falls back to the home folder when XDG_CONFIG_HOME is empty', () => {
+    const home = path.join(root, 'home');
+    preventOpenCodePluginInstall({ HOME: home, XDG_CONFIG_HOME: '' }, root);
+    expect(modeOf(path.join(home, '.config', 'opencode'))).toBe(readOnlyFolderMode());
+  });
+
+  it('resolves a relative XDG_CONFIG_HOME against the server working directory', () => {
+    preventOpenCodePluginInstall({ HOME: path.join(root, 'home'), XDG_CONFIG_HOME: 'relative-config' }, root);
+    expect(modeOf(path.join(root, 'relative-config', 'opencode'))).toBe(readOnlyFolderMode());
+    expect(fs.existsSync(path.join(root, 'home', '.config'))).toBe(false);
+  });
+
+  it('does not throw when the folder cannot be created', () => {
+    const blocker = path.join(root, 'blocker');
+    fs.writeFileSync(blocker, '');
+    expect(() =>
+      preventOpenCodePluginInstall(
+        { HOME: path.join(root, 'home'), XDG_CONFIG_HOME: path.join(blocker, 'nested') },
+        root,
+      ),
+    ).not.toThrow();
+    expect(fs.existsSync(path.join(root, 'home', '.config'))).toBe(false);
+  });
+});
+
+describe('spawnOpencodeServer', () => {
+  let root: string;
+  beforeEach(() => {
+    root = fs.mkdtempSync(path.join(os.tmpdir(), 'opencode-spawn-'));
+    spawnCalls.length = 0;
+    configFolderModeAtSpawn = undefined;
+    configFolderToInspect = undefined;
+  });
+  afterEach(() => {
+    makeWritableAgain(root);
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+
+  it('has the config folder read-only before the server process starts, and starts it with the same environment', async () => {
+    const { spawnOpencodeServer } = await import('./opencode.js');
+    const home = path.join(root, 'home');
+    const dataHome = path.join(root, 'data');
+    process.env.HOME = home;
+    process.env.XDG_DATA_HOME = dataHome;
+    delete process.env.XDG_CONFIG_HOME;
+    configFolderToInspect = path.join(home, '.config', 'opencode');
+
+    const { url } = await spawnOpencodeServer({ model: 'test/model' });
+
+    expect(url).toBe('http://127.0.0.1:4096');
+    expect(spawnCalls).toHaveLength(1);
+    expect(spawnCalls[0].command).toBe('opencode');
+    expect(configFolderModeAtSpawn).toBe(readOnlyFolderMode());
+    expect(spawnCalls[0].options.env.HOME).toBe(home);
+    expect(spawnCalls[0].options.env.OPENCODE_CONFIG_CONTENT).toBe(JSON.stringify({ model: 'test/model' }));
   });
 });

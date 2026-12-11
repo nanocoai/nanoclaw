@@ -1,3 +1,7 @@
+import fs from 'fs';
+import os from 'os';
+import path from 'path';
+
 import type { ProviderOptions } from './types.js';
 import type { ResolvedRuntimeConfiguration, RuntimeInferenceInput } from '../provider-contracts/registry.js';
 import { mcpServersToOpenCodeConfig } from './mcp-to-opencode.js';
@@ -18,6 +22,23 @@ export function buildOpenCodeServerEnv(
 }
 function log(message: string): void {
   console.error(`[opencode-provider] ${message}`);
+}
+
+// OpenCode installs its plugin package into a writable global config folder and
+// blocks its event loop while it does. Creating the folder read-only skips that.
+export function preventOpenCodePluginInstall(serverEnv: NodeJS.ProcessEnv, serverCwd: string): void {
+  try {
+    const home = serverEnv.HOME || os.homedir();
+    const configHome = serverEnv.XDG_CONFIG_HOME || path.join(home, '.config');
+    const configFolder = path.resolve(serverCwd, configHome, 'opencode');
+    fs.mkdirSync(path.dirname(configFolder), { recursive: true });
+    fs.mkdirSync(configFolder, { mode: 0o555 });
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'EEXIST') return;
+    log(
+      `Could not create the OpenCode config folder read-only: ${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
 }
 
 // A limit env var must be a bare positive integer (a token count) — units
