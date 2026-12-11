@@ -274,6 +274,81 @@ it('starts fresh when Claude Code refuses the rewind', async () => {
   expect(calls[2]).toMatchObject({ resume: undefined, resumeSessionAt: undefined, resumeDropsTurn: undefined });
 });
 
+it('starts fresh after two rewinds that never started, whatever the error says', async () => {
+  writeTranscript([
+    { uuid: KEPT_ENTRY, parentUuid: null },
+    { uuid: REFUSED_USER, parentUuid: KEPT_ENTRY },
+  ]);
+  const provider = newProvider();
+  scripts.push(refusedTurn());
+  // A rejection in a shape the prefix check does not know, before init.
+  const unknownRejection = [
+    { type: 'result', subtype: 'error_during_execution', is_error: true, errors: ['resume refused: turn range'] },
+  ];
+  scripts.push(unknownRejection, unknownRejection);
+  await drain(provider, SESSION);
+  const { query, results } = await drain(provider, SESSION);
+  // The failed rewind closes its query: a follow-up must start the next try, not land in this one.
+  expect(results).toEqual([{ type: 'result', text: null, isError: true, error: 'resume refused: turn range' }]);
+  expect(() => query.push('Test')).toThrow('Query input is closed');
+  // The count is on disk: a restarted container does not get two more tries.
+  await drain(newProvider(), SESSION);
+  await drain(newProvider(), SESSION);
+  await drain(newProvider(), SESSION);
+
+  expect(calls[1]).toMatchObject({ resume: SESSION, resumeSessionAt: KEPT_ENTRY, resumeDropsTurn: REFUSED_USER });
+  expect(calls[2]).toMatchObject({ resume: SESSION, resumeSessionAt: KEPT_ENTRY, resumeDropsTurn: REFUSED_USER });
+  expect(calls[3]).toMatchObject({ resume: undefined, resumeSessionAt: undefined, resumeDropsTurn: undefined });
+  // The fresh session started, so the saved recovery is gone.
+  expect(calls[4]).toMatchObject({ resume: SESSION, resumeSessionAt: undefined, resumeDropsTurn: undefined });
+});
+
+it('counts failed rewinds in memory when the saved count cannot be updated', async () => {
+  writeTranscript([
+    { uuid: KEPT_ENTRY, parentUuid: null },
+    { uuid: REFUSED_USER, parentUuid: KEPT_ENTRY },
+  ]);
+  scripts.push(refusedTurn());
+  await drain(newProvider(), SESSION);
+  // The marker stays readable, but nothing in its folder can be replaced.
+  const recoveryDir = path.join(tmp, '.claude', 'nanoclaw-refusal-recovery');
+  fs.chmodSync(recoveryDir, 0o500);
+  try {
+    const failed = [{ type: 'result', subtype: 'error_during_execution', is_error: true, errors: ['resume refused'] }];
+    scripts.push(failed, failed);
+    // One restarted container: it reads the marker from disk, then counts on its own.
+    const provider = newProvider();
+    await drain(provider, SESSION);
+    await drain(provider, SESSION);
+    await drain(provider, SESSION);
+  } finally {
+    fs.chmodSync(recoveryDir, 0o700);
+  }
+
+  expect(calls[1]).toMatchObject({ resume: SESSION, resumeSessionAt: KEPT_ENTRY });
+  expect(calls[2]).toMatchObject({ resume: SESSION, resumeSessionAt: KEPT_ENTRY });
+  expect(calls[3]).toMatchObject({ resume: undefined, resumeSessionAt: undefined, resumeDropsTurn: undefined });
+});
+
+it('keeps a rewound query open when a later turn fails for another reason', async () => {
+  writeTranscript([
+    { uuid: KEPT_ENTRY, parentUuid: null },
+    { uuid: REFUSED_USER, parentUuid: KEPT_ENTRY },
+  ]);
+  const provider = newProvider();
+  scripts.push(refusedTurn());
+  // The rewind starts (init), then the turn fails on something unrelated.
+  scripts.push([
+    { type: 'system', subtype: 'init', session_id: SESSION },
+    { type: 'result', subtype: 'error_during_execution', is_error: true, errors: ['upstream timeout'] },
+  ]);
+  await drain(provider, SESSION);
+  const { query } = await drain(provider, SESSION);
+
+  expect(calls[1]).toMatchObject({ resume: SESSION, resumeSessionAt: KEPT_ENTRY });
+  expect(() => query.push('Test')).not.toThrow();
+});
+
 it('does not let another session clear a saved recovery', async () => {
   writeTranscript([
     { uuid: KEPT_ENTRY, parentUuid: null },

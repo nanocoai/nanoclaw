@@ -315,6 +315,12 @@ export class ClaudeProvider implements AgentProvider {
         resumeSessionAt = plan.resumeSessionAt;
         // Claude Code refuses the rewind if it would drop anything but the refused turn.
         resumeDropsTurn = plan.dropsTurn;
+        // Counted before the query starts and saved, so a rewind that never
+        // reaches init, however it fails, is given up after a few tries.
+        applied.rewindAttempts = (applied.rewindAttempts ?? 0) + 1;
+        // Also in memory when it came from disk: the save is best effort.
+        this.pendingRefusal ??= applied;
+        saveRefusalRecovery(configDirectory, applied);
         log(`Safeguard refusal recovery: resuming ${resume} at ${resumeSessionAt}, before the refused turn`);
       } else {
         log(`Safeguard refusal recovery: starting a fresh session (${plan.reason})`);
@@ -386,6 +392,7 @@ export class ClaudeProvider implements AgentProvider {
       let messageCount = 0;
       let lastStreamActivityAt = 0;
       let sessionId = resume;
+      let started = false;
       // A main-thread refusal seen in the current turn, until its result.
       let refusal: { refusedUserMessageUuid: string | null; category: string | null; fellBack: boolean } | null = null;
       for await (const message of sdkResult) {
@@ -407,6 +414,7 @@ export class ClaudeProvider implements AgentProvider {
         const subtype = (message as { subtype?: string }).subtype;
         if (message.type === 'system' && subtype === 'init') {
           sessionId = message.session_id;
+          started = true;
           yield { type: 'init', continuation: message.session_id };
           // The SDK has acted on the recovery, and the poll loop has stored the
           // new continuation; until now a restart redoes the recovery.
@@ -483,6 +491,13 @@ export class ClaudeProvider implements AgentProvider {
             stream.end();
             yield { type: 'result', text: null, isError: true, error: RESUME_REJECTED_NOTICE };
             continue;
+          }
+          // A rewind that failed before the session started, in a shape not
+          // recognised above. Close the query: a follow-up pushed into it
+          // would go nowhere, and only a new query counts the failed try.
+          if (resumeDropsTurn !== undefined && !started && isError) {
+            log('Safeguard refusal recovery: the rewind failed before the session started; closing the query');
+            stream.end();
           }
           const refusedByText =
             isError && (isSafeguardRefusalText(m.result) || !!m.errors?.some((e) => isSafeguardRefusalText(e)));

@@ -24,6 +24,10 @@
  * would still be in the history. The pending recovery is saved next to the
  * transcripts, one file per session, and removed only once the next query has
  * started, so a container restart in between keeps it.
+ *
+ * A rewind that keeps failing before the query starts, for whatever reason,
+ * is given up after `MAX_REWIND_ATTEMPTS` tries: the chat must not stay dead
+ * because a rejection arrived in a shape this file does not recognise.
  */
 import fs from 'node:fs';
 import path from 'node:path';
@@ -48,7 +52,15 @@ export interface PendingRefusalRecovery {
   /** The refused user message, when the SDK identified it. */
   refusedUserMessageUuid: string | null;
   category: string | null;
+  /** Queries already started on this rewind that never reached `init`. */
+  rewindAttempts?: number;
 }
+
+/**
+ * Two, not one: a container killed before the SDK starts is no fault of the
+ * rewind, and its restart should get the same rewind once more.
+ */
+export const MAX_REWIND_ATTEMPTS = 2;
 
 /**
  * Claude Code's answer when the `resumeDropsTurn` check fails. It is final:
@@ -107,6 +119,9 @@ export function findRewindPoint(transcriptPath: string, refusedUserMessageUuid: 
 export function planRefusalResume(pending: PendingRefusalRecovery, transcriptPath: string | null): RefusalResume {
   if (!pending.refusedUserMessageUuid) return { kind: 'fresh', reason: 'refused message not identified' };
   if (!transcriptPath) return { kind: 'fresh', reason: 'transcript not found' };
+  if ((pending.rewindAttempts ?? 0) >= MAX_REWIND_ATTEMPTS) {
+    return { kind: 'fresh', reason: `the rewind did not start in ${MAX_REWIND_ATTEMPTS} tries` };
+  }
   const at = findRewindPoint(transcriptPath, pending.refusedUserMessageUuid);
   return at
     ? { kind: 'rewind', resumeSessionAt: at, dropsTurn: pending.refusedUserMessageUuid }
@@ -155,6 +170,7 @@ export function loadRefusalRecovery(configDirectory: string, sessionId: string):
       sessionId,
       refusedUserMessageUuid: typeof value.refusedUserMessageUuid === 'string' ? value.refusedUserMessageUuid : null,
       category: typeof value.category === 'string' ? value.category : null,
+      rewindAttempts: typeof value.rewindAttempts === 'number' ? value.rewindAttempts : undefined,
     };
   } catch {
     return null;
