@@ -168,6 +168,9 @@ const SDK_NOTICES = new Map([
   ['Prompt is too long', 'This conversation got too long. An admin can send /clear to start a new one.'],
 ]);
 
+/** Sent in place of a turn that ended in a model refusal. Fixed text: the refusal explanation is unstable prose. */
+const REFUSAL_NOTICE = "I can't help with that request. If it was meant differently, try rephrasing it.";
+
 /** The real clock for archive names and rotation stamps; tests hand the history functions a fixed one. */
 const REAL_CLOCK = { now: () => Date.now() };
 
@@ -374,6 +377,16 @@ export class ClaudeProvider implements AgentProvider {
           // Notice first, hint on its own line: setup's ping shows only the first line.
           const hint = SDK_NOTICES.get(candidate);
           const resultAsError = hint ? `${candidate}\n${hint}` : '';
+          // A turn that ends in a refusal (no fallback retry, or the retry
+          // refused too) is a failure with a fixed notice. Passed through, its
+          // empty or partial text reads as an undelivered reply and the
+          // wrap-nudge re-prompts the same request into the same refusal.
+          // Gated on the result's own stop_reason, not on the model_refusal_*
+          // events, whose order and scope (subagent vs main) vary.
+          if ((message as { stop_reason?: string | null }).stop_reason === 'refusal') {
+            yield { type: 'result', text: null, isError: true, error: REFUSAL_NOTICE };
+            continue;
+          }
           yield {
             type: 'result',
             text: resultAsError ? null : (m.result ?? null),
@@ -419,6 +432,26 @@ export class ClaudeProvider implements AgentProvider {
           // Compaction is bookkeeping: log it, count it as activity only.
           log(`Context compacted${detail}.`);
           yield { type: 'activity' };
+        } else if (
+          message.type === 'system' &&
+          (message as { subtype?: string }).subtype === 'model_refusal_no_fallback'
+        ) {
+          const r = message as { original_model?: string; api_refusal_category?: string | null };
+          log(
+            `Model refusal (no fallback): model=${r.original_model ?? '?'} category=${r.api_refusal_category ?? 'none'}`,
+          );
+        } else if (
+          message.type === 'system' &&
+          (message as { subtype?: string }).subtype === 'model_refusal_fallback'
+        ) {
+          const r = message as {
+            original_model?: string;
+            fallback_model?: string;
+            api_refusal_category?: string | null;
+          };
+          log(
+            `Model refusal: retried on ${r.fallback_model ?? '?'} (from ${r.original_model ?? '?'}, category=${r.api_refusal_category ?? 'none'})`,
+          );
         } else if (message.type === 'system' && (message as { subtype?: string }).subtype === 'task_notification') {
           const tn = message as { summary?: string };
           yield { type: 'progress', message: tn.summary || 'Task notification' };
