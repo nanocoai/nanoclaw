@@ -6,7 +6,7 @@ import path from 'node:path';
 import { getUndeliveredMessages } from '../db/messages-out.js';
 import { closeSessionDb, getInboundDb, initTestSessionDb } from '../mailbox/sqlite/connection.js';
 import { processQuery } from '../poll-loop.js';
-import { RESUME_REJECTED_NOTICE, SAFEGUARD_REFUSAL_NOTICE } from './claude-refusal.js';
+import { HISTORY_REFUSED_NOTICE, RESUME_REJECTED_NOTICE, SAFEGUARD_REFUSAL_NOTICE } from './claude-refusal.js';
 import type { AgentProvider } from './types.js';
 
 // Each sdkQuery() call takes the next script and records its options.
@@ -301,6 +301,58 @@ it('starts fresh after two rewinds that never started, whatever the error says',
   expect(calls[3]).toMatchObject({ resume: undefined, resumeSessionAt: undefined, resumeDropsTurn: undefined });
   // The fresh session started, so the saved recovery is gone.
   expect(calls[4]).toMatchObject({ resume: SESSION, resumeSessionAt: undefined, resumeDropsTurn: undefined });
+});
+
+const refusedAgain = [
+  {
+    type: 'system',
+    subtype: 'model_refusal_no_fallback',
+    original_model: 'claude-opus-4-8',
+    api_refusal_category: 'cyber',
+    refused_user_message_uuid: 'user-next',
+  },
+  { type: 'result', subtype: 'success', is_error: true, result: FLAGGED, errors: [] },
+];
+
+it('starts fresh when the turn right after a rewind is refused too', async () => {
+  writeTranscript([
+    { uuid: KEPT_ENTRY, parentUuid: null },
+    { uuid: REFUSED_USER, parentUuid: KEPT_ENTRY },
+    { uuid: 'user-next', parentUuid: KEPT_ENTRY },
+  ]);
+  scripts.push(refusedTurn());
+  // The rewind starts, and the kept history is refused as well.
+  scripts.push([{ type: 'system', subtype: 'init', session_id: SESSION }, ...refusedAgain]);
+  await drain(newProvider(), SESSION);
+  const { results } = await drain(newProvider(), SESSION);
+  // A restarted container reads the fresh start from disk.
+  await drain(newProvider(), SESSION);
+
+  expect(calls[1]).toMatchObject({ resume: SESSION, resumeSessionAt: KEPT_ENTRY });
+  // The notice says the chat starts over; "keep chatting normally" would not be true here.
+  expect(results).toEqual([{ type: 'result', text: FLAGGED, isError: true, error: HISTORY_REFUSED_NOTICE }]);
+  expect(calls[2]).toMatchObject({ resume: undefined, resumeSessionAt: undefined, resumeDropsTurn: undefined });
+});
+
+it('rewinds again when a later turn is refused after the rewound session answered', async () => {
+  writeTranscript([
+    { uuid: KEPT_ENTRY, parentUuid: null },
+    { uuid: REFUSED_USER, parentUuid: KEPT_ENTRY },
+    { uuid: 'user-next', parentUuid: KEPT_ENTRY },
+  ]);
+  const provider = newProvider();
+  scripts.push(refusedTurn());
+  scripts.push([
+    { type: 'system', subtype: 'init', session_id: SESSION },
+    { type: 'result', subtype: 'success', is_error: false, result: 'fine' },
+    ...refusedAgain,
+  ]);
+  await drain(provider, SESSION);
+  await drain(provider, SESSION);
+  await drain(provider, SESSION);
+
+  // The rewound session worked, so the new refusal is its own turn's fault: rewind before it.
+  expect(calls[2]).toMatchObject({ resume: SESSION, resumeSessionAt: KEPT_ENTRY, resumeDropsTurn: 'user-next' });
 });
 
 it('counts failed rewinds in memory when the saved count cannot be updated', async () => {

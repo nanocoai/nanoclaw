@@ -25,6 +25,12 @@
  * transcripts, one file per session, and removed only once the next query has
  * started, so a container restart in between keeps it.
  *
+ * A rewind drops one turn. When the very next turn is refused too, the
+ * history that was kept is what the safeguard objects to (a chat that was
+ * already dead before this code ran, or flagged content in an older,
+ * answered turn), and rewinding again would loop for ever. The next query
+ * then starts fresh.
+ *
  * A rewind that keeps failing before the query starts, for whatever reason,
  * is given up after `MAX_REWIND_ATTEMPTS` tries: the chat must not stay dead
  * because a rejection arrived in a shape this file does not recognise.
@@ -52,6 +58,8 @@ export interface PendingRefusalRecovery {
   /** The refused user message, when the SDK identified it. */
   refusedUserMessageUuid: string | null;
   category: string | null;
+  /** The turn right after a rewind was refused too: the kept history is the problem. */
+  historyRefused?: boolean;
   /** Queries already started on this rewind that never reached `init`. */
   rewindAttempts?: number;
 }
@@ -75,6 +83,10 @@ export function isResumeRejectedText(text: string | null | undefined): boolean {
 /** Channel notice when the rewind was refused and the chat starts over. */
 export const RESUME_REJECTED_NOTICE =
   "I couldn't pick the chat back up after the blocked message, so I've started a fresh conversation. Please send your last message again.";
+
+/** Channel notice when a second refusal in a row means the chat starts over. */
+export const HISTORY_REFUSED_NOTICE =
+  "The AI model's safety filter blocked this message too, so I've started a fresh conversation. Earlier messages in this chat are no longer in view.";
 
 /** How the next query should start after a refusal. */
 export type RefusalResume =
@@ -117,6 +129,7 @@ export function findRewindPoint(transcriptPath: string, refusedUserMessageUuid: 
 
 /** Decide how to resume after a refusal; `transcriptPath` is null when it could not be found. */
 export function planRefusalResume(pending: PendingRefusalRecovery, transcriptPath: string | null): RefusalResume {
+  if (pending.historyRefused) return { kind: 'fresh', reason: 'refused again right after a rewind' };
   if (!pending.refusedUserMessageUuid) return { kind: 'fresh', reason: 'refused message not identified' };
   if (!transcriptPath) return { kind: 'fresh', reason: 'transcript not found' };
   if ((pending.rewindAttempts ?? 0) >= MAX_REWIND_ATTEMPTS) {
@@ -170,6 +183,7 @@ export function loadRefusalRecovery(configDirectory: string, sessionId: string):
       sessionId,
       refusedUserMessageUuid: typeof value.refusedUserMessageUuid === 'string' ? value.refusedUserMessageUuid : null,
       category: typeof value.category === 'string' ? value.category : null,
+      historyRefused: value.historyRefused === true ? true : undefined,
       rewindAttempts: typeof value.rewindAttempts === 'number' ? value.rewindAttempts : undefined,
     };
   } catch {

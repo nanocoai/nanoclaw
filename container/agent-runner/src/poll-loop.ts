@@ -13,6 +13,7 @@ import { touchHeartbeat } from './heartbeat.js';
 import { getAgentMailbox } from './mailbox/index.js';
 import {
   clearContinuation,
+  getContinuation,
   clearCurrentReplyRoute,
   migrateLegacyContinuation,
   setContinuation,
@@ -281,6 +282,13 @@ export async function runPollLoop(config: PollLoopConfig): Promise<void> {
       }
     } catch (err) {
       log(`Query error: ${err instanceof Error ? (err.stack ?? err.message) : String(err)}`);
+
+      // A query stores its session at init. One that started a new session
+      // and then failed must not leave the loop on the session before it:
+      // the next query would resume that one (for Claude, a chat that a
+      // fresh start had just left behind).
+      const stored = getContinuation(config.providerName);
+      if (stored && stored !== continuation) continuation = stored;
 
       // Stale/corrupt continuation recovery: ask the provider whether
       // this error means the stored continuation is unusable, and clear

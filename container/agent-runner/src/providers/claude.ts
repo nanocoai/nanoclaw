@@ -27,14 +27,15 @@ import {
 } from './claude-history.js';
 import {
   clearRefusalRecovery,
+  HISTORY_REFUSED_NOTICE,
   isResumeRejectedText,
   isSafeguardRefusalText,
   loadRefusalRecovery,
-  type PendingRefusalRecovery,
   planRefusalResume,
   RESUME_REJECTED_NOTICE,
   SAFEGUARD_REFUSAL_NOTICE,
   saveRefusalRecovery,
+  type PendingRefusalRecovery,
 } from './claude-refusal.js';
 import { registerProvider } from './provider-registry.js';
 import type { AgentProvider, AgentQuery, ProviderEvent, ProviderOptions, QueryInput } from './types.js';
@@ -393,6 +394,8 @@ export class ClaudeProvider implements AgentProvider {
       let lastStreamActivityAt = 0;
       let sessionId = resume;
       let started = false;
+      // A turn of this query got an answer.
+      let answered = false;
       // A main-thread refusal seen in the current turn, until its result.
       let refusal: { refusedUserMessageUuid: string | null; category: string | null; fellBack: boolean } | null = null;
       for await (const message of sdkResult) {
@@ -512,18 +515,34 @@ export class ClaudeProvider implements AgentProvider {
               `WARNING: turn ended on a safeguard refusal (${refusal?.category ?? 'uncategorized'}); ` +
                 'closing the query so the next one starts before the refused turn',
             );
+            // Refused again in the first turn after a rewind: dropping the
+            // refused turn was not enough, so the kept history is refused too.
+            const historyRefused = resumeSessionAt !== undefined && !answered;
+            if (historyRefused) {
+              log('Safeguard refusal recovery: refused again right after the rewind; the next query starts fresh');
+            }
             if (sessionId) {
-              setPendingRefusal({
-                sessionId,
-                refusedUserMessageUuid: refusal?.refusedUserMessageUuid ?? null,
-                category: refusal?.category ?? null,
-              });
+              setPendingRefusal(
+                {
+                  sessionId,
+                  refusedUserMessageUuid: refusal?.refusedUserMessageUuid ?? null,
+                  category: refusal?.category ?? null,
+                  ...(historyRefused ? { historyRefused: true } : {}),
+                },
+                historyRefused,
+              );
             }
             refusal = null;
             stream.end();
-            yield { type: 'result', text: m.result ?? null, isError: true, error: SAFEGUARD_REFUSAL_NOTICE };
+            yield {
+              type: 'result',
+              text: m.result ?? null,
+              isError: true,
+              error: historyRefused ? HISTORY_REFUSED_NOTICE : SAFEGUARD_REFUSAL_NOTICE,
+            };
             continue;
           }
+          if (!isError) answered = true;
           if (!isError && refusal?.fellBack) {
             // The fallback answered. Claude Code keeps the session on the
             // fallback model from here; put it back on the configured one.
