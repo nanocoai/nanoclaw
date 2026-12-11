@@ -1709,18 +1709,22 @@ describe('update-nanoclaw transaction end to end', () => {
     const fixture = createForkFixture();
     previousUpdateDir = process.env.NANOCLAW_UPDATE_DIR;
     process.env.NANOCLAW_UPDATE_DIR = temp('nanoclaw-update-state-');
-    const { runtime } = fakeRuntime(fixture.install);
+    const { runtime, events } = fakeRuntime(fixture.install);
     const prepared = prepareUpdate({ projectRoot: fixture.install, upstreamRef: 'upstream/main' }, runtime);
     await validateUpdate(fixture.install, prepared.id, runtime);
     // A copy that died mid-way. The disk only has room once it is gone.
     const partial = path.join(prepared.transactionRoot, 'snapshot.new', 'data', 'v2.db');
     write(prepared.transactionRoot, 'snapshot.new/data/v2.db', 'partial');
-    fakeFreeSpace(() =>
-      fs.existsSync(partial) && fs.readFileSync(partial, 'utf8') === 'partial' ? 100 * MIB : 10 * GIB,
-    );
+    fakeFreeSpace(() => {
+      events.push('space check');
+      return fs.existsSync(partial) && fs.readFileSync(partial, 'utf8') === 'partial' ? 100 * MIB : 10 * GIB;
+    });
     try {
+      const before = events.length;
       const state = await cutoverUpdate(fixture.install, prepared.id, runtime);
       expect(state.phase).toBe('cutover');
+      // The check that ran before the stop is the one that had to see the room.
+      expect(events.slice(before, before + 2)).toEqual(['space check', 'service stop']);
       expect(fs.readFileSync(path.join(state.transactionRoot, 'snapshot', 'data/v2.db'), 'utf8')).toBe('old-schema');
     } finally {
       vi.restoreAllMocks();
@@ -1731,12 +1735,17 @@ describe('update-nanoclaw transaction end to end', () => {
     const fixture = createForkFixture();
     previousUpdateDir = process.env.NANOCLAW_UPDATE_DIR;
     process.env.NANOCLAW_UPDATE_DIR = temp('nanoclaw-update-state-');
-    const { runtime } = fakeRuntime(fixture.install);
+    const { runtime, events } = fakeRuntime(fixture.install);
     const prepared = prepareUpdate({ projectRoot: fixture.install, upstreamRef: 'upstream/main' }, runtime);
     await validateUpdate(fixture.install, prepared.id, runtime);
+    fakeFreeSpace(() => {
+      events.push('space check');
+      return 10 * GIB;
+    });
     // Until the service stops, data/ lists a journal that is gone by the time it is
     // stat'ed (ENOENT), and a child of what is now a file (ENOTDIR).
     let live = true;
+    let vanished = 0;
     const stop = runtime.stopService;
     runtime.stopService = async (handle) => {
       live = false;
@@ -1746,11 +1755,17 @@ describe('update-nanoclaw transaction end to end', () => {
     const readdir = fs.readdirSync;
     vi.spyOn(fs, 'readdirSync').mockImplementation(((dir: fs.PathLike, options?: never) => {
       const names = readdir(dir, options);
-      return live && String(dir) === dataDir ? [...names, 'inbound.db-journal', 'v2.db/child'] : names;
+      if (!live || String(dir) !== dataDir) return names;
+      vanished += 1;
+      return [...names, 'inbound.db-journal', 'v2.db/child'];
     }) as typeof fs.readdirSync);
     try {
+      const before = events.length;
       const state = await cutoverUpdate(fixture.install, prepared.id, runtime);
       expect(state.phase).toBe('cutover');
+      // The walk met the vanished entries while the service ran, and still got to its check.
+      expect(vanished).toBeGreaterThan(0);
+      expect(events.slice(before, before + 2)).toEqual(['space check', 'service stop']);
     } finally {
       vi.restoreAllMocks();
     }
