@@ -701,15 +701,30 @@ if (tooDeep(html, workerData.maxDepth)) {
     const open = '[hidden ' + workerData.token + ': ';
     const close = ' /hidden ' + workerData.token + ']';
     const textOf = (n) => (n.type === 'text' ? n.data : (n.children || []).map(textOf).join(''));
+    // html-to-text prints a link's address even when the link has no text, so a
+    // link counts as content: a hidden empty link, or one hidden itself, must
+    // not pass unmarked.
+    const isLink = (n) => n.type === 'tag' && n.name === 'a' && !!(n.attribs && n.attribs.href);
+    const hasLink = (n) => isLink(n) || (n.children || []).some(hasLink);
+    const hasContent = (n) => !!textOf(n).trim() || hasLink(n);
     const mark = (node) => {
-      for (const child of node.children || []) {
+      const children = node.children || [];
+      for (let i = 0; i < children.length; i++) {
+        const child = children[i];
         if (child.type !== 'tag') continue;
         const a = child.attribs || {};
         const unseen = child.name === 'template' || child.name === 'noscript' || 'hidden' in a || isHiddenStyle(a.style || '');
-        if (unseen && textOf(child).trim()) {
+        if (unseen && hasContent(child)) {
           hidden++;
-          child.children.unshift(new Text(open));
-          child.children.push(new Text(close));
+          if (isLink(child)) {
+            // The address prints after the link's text, so marks inside the
+            // link would leave it outside: mark around the link instead.
+            children.splice(i, 1, new Text(open), child, new Text(close));
+            i += 2;
+          } else {
+            child.children.unshift(new Text(open));
+            child.children.push(new Text(close));
+          }
         } else {
           mark(child);
         }
