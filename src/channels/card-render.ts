@@ -94,10 +94,15 @@ function cardBody(card: Record<string, unknown>, children: unknown[], tables: Ca
   return parts;
 }
 
-/** Whether the text holds this URL itself, not a longer one that starts with it. */
+/**
+ * Whether the text holds this URL itself, not a longer one that starts with it.
+ * What follows the URL up to a space is part of a longer URL, unless it is only
+ * the punctuation that ends a sentence or closes a bracket around it.
+ */
 function mentionsUrl(text: string, url: string): boolean {
   for (let i = text.indexOf(url); i !== -1; i = text.indexOf(url, i + 1)) {
-    if (!/[\w\-/.?=&%#~+]/.test(text[i + url.length] ?? '')) return true;
+    const rest = /^[^\s<>"]*/.exec(text.slice(i + url.length))![0];
+    if (!rest.replace(/[.,;:!?)\]}'’”]+$/, '')) return true;
   }
   return false;
 }

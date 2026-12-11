@@ -87,6 +87,14 @@ describe('renderCardText', () => {
     expect(renderCardText({ children: ['see https://a.org/report-2024'], actions })).toBe(
       'see https://a.org/report-2024\n\nR: https://a.org/report',
     );
+    // A longer URL, whatever character continues it, does not hold this one.
+    for (const longer of ['https://a.org/report;v=2', 'https://a.org/report:2', 'https://a.org/report(1)']) {
+      expect(renderCardText({ children: [`see ${longer}`], actions })).toBe(`see ${longer}\n\nR: https://a.org/report`);
+    }
+    // Punctuation that ends the sentence or closes a bracket is not part of it.
+    for (const said of ['see https://a.org/report.', 'see https://a.org/report, then', '(https://a.org/report)']) {
+      expect(renderCardText({ children: [said], actions })).toBe(said);
+    }
   });
 
   it('refuses an invalid card as the bridge does, naming what to fix', () => {
