@@ -64,6 +64,13 @@ another test still imports it:
 grep -rlq --include='*.ts' --exclude='fake-imap*' 'test-utils/fake-imap' src || rm -f src/test-utils/fake-imap.ts src/test-utils/fake-imap.test.ts
 ```
 
+The card renderer came with this skill too. Delete it unless another file
+still imports it:
+
+```bash
+grep -rlq --include='*.ts' --exclude='card-render*' 'card-render' src || rm -f src/channels/card-render.ts src/channels/card-render.test.ts
+```
+
 ## 3. Remove the dependencies
 
 ```bash

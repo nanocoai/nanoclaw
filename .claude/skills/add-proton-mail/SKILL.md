@@ -53,8 +53,9 @@ docker info >/dev/null 2>&1 && command -v openssl >/dev/null
 ### 1. Copy the adapter and its tests
 
 Fetch the `channels` branch and copy the Proton Mail adapter, its registration
-test, its unit and behaviour tests, and the fake IMAP server the behaviour
-tests run against (overwrite — the branch is canonical). The Bridge container
+test, its unit and behaviour tests, the plain-text card renderer it sends
+`send_card` cards through, and the fake IMAP server the behaviour tests run
+against (overwrite — the branch is canonical). The Bridge container
 files (`bridge/`) ship in this skill's own directory and are used in place:
 
 ```nc:copy from-branch:channels
@@ -62,6 +63,8 @@ src/channels/proton-mail.ts
 src/channels/proton-mail-registration.test.ts
 src/channels/proton-mail.test.ts
 src/channels/proton-mail-adapter.test.ts
+src/channels/card-render.ts
+src/channels/card-render.test.ts
 src/test-utils/fake-imap.ts
 src/test-utils/fake-imap.test.ts
 ```
