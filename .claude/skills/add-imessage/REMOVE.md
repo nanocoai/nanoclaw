@@ -25,7 +25,8 @@ harmless):
 
 ```bash
 pnpm pkg delete 'pnpm.overrides[@photon-ai/imessage-kit>better-sqlite3]'   # local backend
-pnpm uninstall chat-adapter-imessage   # local backend
+pnpm uninstall @spectrum-ts/core @spectrum-ts/imessage-local   # local backend
+pnpm uninstall chat-adapter-imessage   # local backend, installs from before the native adapter
 pnpm uninstall spectrum-ts             # hosted backend
 ```
 
