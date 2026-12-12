@@ -171,6 +171,42 @@ install_jq() {
 
 # --- pnpm install ---
 
+# probe_pnpm: whether the first pnpm on PATH runs. It starts pnpm, so it is
+# called only where a step may have changed which pnpm comes first. Sets
+# PNPM_AT to that pnpm, PNPM_ERROR to the line of its output that says why it
+# failed, and PNPM_STATE to:
+#   ok        it runs
+#   missing   there is none
+#   broken    it fails, e.g. a shim from a corepack too old to know the key npm
+#             signs with now ("Cannot find matching keyid")
+#   rejected  corepack refused what it downloaded: the signature or checksum
+#             is wrong, so setup must not get pnpm another way
+probe_pnpm() {
+  local out=""
+  PNPM_ERROR=""
+  hash -r 2>/dev/null || true
+  if ! PNPM_AT=$(command -v pnpm 2>/dev/null); then
+    PNPM_AT=""
+    PNPM_STATE="missing"
+    return 0
+  fi
+  log_mark
+  if out=$(pnpm --version 2>&1); then
+    PNPM_STATE="ok"
+  else
+    case "$out" in
+      *"Signature does not match"* | *"Mismatch hashes"*) PNPM_STATE="rejected" ;;
+      *) PNPM_STATE="broken" ;;
+    esac
+  fi
+  [ -z "$out" ] || printf '%s\n' "$out" >> "$LOG_FILE"
+  if [ "$PNPM_STATE" != "ok" ]; then
+    log_error_line
+    PNPM_ERROR="$ERROR_LINE"
+  fi
+  log "pnpm at $PNPM_AT: $PNPM_STATE"
+}
+
 install_deps() {
   DEPS_OK="false"
   NATIVE_OK="false"
@@ -199,6 +235,9 @@ install_deps() {
     export PATH="$PATH:$HOME/.local/bin"
     log "Found pnpm in $HOME/.local/bin — appended to PATH"
   fi
+
+  local pnpm_before
+  pnpm_before=$(command -v pnpm 2>/dev/null) || pnpm_before=""
 
   # Preferred path: enable corepack so `pnpm` shim lands on PATH.
   if command -v corepack >/dev/null 2>&1; then
@@ -251,10 +290,36 @@ install_deps() {
     log "corepack not available — will fall back to npm-install pnpm"
   fi
 
+  # A pnpm that is found but cannot run would otherwise only fail at pnpm
+  # install, with nothing to say that it is the cause.
+  probe_pnpm
+  if [ "$PNPM_STATE" = "rejected" ]; then
+    log "corepack rejected the pnpm it downloaded — not installing pnpm another way"
+    echo "Corepack refused the pnpm it downloaded: its signature or checksum did not verify:"
+    echo "  ${PNPM_ERROR:-it printed nothing}"
+    echo "Check COREPACK_NPM_REGISTRY and any proxy between this machine and registry.npmjs.org, then re-run setup."
+    return
+  fi
+  if [ "$PNPM_STATE" = "broken" ] && [ -z "$pnpm_before" ]; then
+    # Corepack just wrote it and would write it again on every run, so asking
+    # the user to remove it would not help. Taken back, npm below installs one.
+    pnpm_why="corepack at $(command -v corepack) gives a pnpm that cannot run"
+    pnpm_error="$PNPM_ERROR"
+    pnpm_todo="Update or remove that corepack, then re-run setup. Its full output is in $LOG_FILE"
+    if rm -f "$PNPM_AT" >> "$LOG_FILE" 2>&1; then
+      log "Removed $PNPM_AT, which corepack had just written"
+      probe_pnpm
+    fi
+  fi
+
   # Fallback: some Node installs (older nvm, node@22 keg-only, minimal
-  # distro packages) don't include corepack. Install pnpm directly at the
-  # version pinned via package.json's `packageManager` field.
-  if ! command -v pnpm >/dev/null 2>&1 && command -v npm >/dev/null 2>&1; then
+  # distro packages) don't include corepack, and the pnpm on PATH may not
+  # run. Install pnpm directly at the version pinned via package.json's
+  # `packageManager` field.
+  if [ "$PNPM_STATE" != "ok" ] && command -v npm >/dev/null 2>&1; then
+    if [ "$PNPM_STATE" = "broken" ]; then
+      log "pnpm at $PNPM_AT cannot run — installing one with npm"
+    fi
     local pinned
     pinned=$(grep -E '"packageManager"' "$PROJECT_ROOT/package.json" 2>/dev/null \
       | head -1 \
@@ -306,6 +371,23 @@ install_deps() {
     if [ -n "$npm_prefix" ] && [ -x "$npm_prefix/bin/pnpm" ]; then
       export PATH="$PATH:$npm_prefix/bin"
       log "Appended npm prefix bin to PATH: $npm_prefix/bin"
+    fi
+  fi
+
+  # npm may have put a pnpm that runs ahead of the one that cannot. If not,
+  # that one is what nanoclaw.sh and every later step would run, since the
+  # lookups above only append to PATH.
+  if [ "$PNPM_STATE" = "broken" ]; then
+    hash -r 2>/dev/null || true
+    if [ "$(command -v pnpm)" != "$PNPM_AT" ]; then
+      probe_pnpm
+    fi
+    if [ "$PNPM_STATE" = "broken" ] || [ "$PNPM_STATE" = "rejected" ]; then
+      log "pnpm at $PNPM_AT still comes first on PATH and cannot run"
+      echo "pnpm at $PNPM_AT cannot run:"
+      echo "  ${PNPM_ERROR:-it printed nothing}"
+      echo "Remove it, or put a pnpm that works ahead of it on PATH, then re-run setup."
+      return
     fi
   fi
 
