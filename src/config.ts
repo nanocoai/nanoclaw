@@ -21,6 +21,7 @@ const envConfig = readEnvFile([
   'NANOCLAW_EGRESS_NETWORK',
   'WEBHOOK_PORT',
   'WEBHOOK_HOST',
+  'GATEWAY_WEBHOOK_PORT',
   'NANOCLAW_ABSOLUTE_CEILING_MS',
   'NANOCLAW_CLAIM_STUCK_MS',
 ]);
@@ -124,6 +125,18 @@ export function getWebhookPort(): number {
   const port = Number(raw);
   if (!/^[1-9]\d*$/.test(raw) || !Number.isInteger(port) || port > 65_535) {
     throw new Error(`Invalid WEBHOOK_PORT ${JSON.stringify(raw)}: expected an integer from 1 to 65535`);
+  }
+  return port;
+}
+
+// Port of the loopback server that receives the Gateway listener's forwarded
+// events (Discord). 0, the default, lets the OS pick a free port; set a fixed
+// one when a host firewall has to allow it.
+export function getGatewayWebhookPort(): number {
+  const raw = process.env.GATEWAY_WEBHOOK_PORT || envConfig.GATEWAY_WEBHOOK_PORT || '0';
+  const port = Number(raw);
+  if (!/^(0|[1-9]\d*)$/.test(raw) || port > 65_535) {
+    throw new Error(`Invalid GATEWAY_WEBHOOK_PORT ${JSON.stringify(raw)}: expected an integer from 0 to 65535`);
   }
   return port;
 }
