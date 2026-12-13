@@ -228,6 +228,7 @@ beforeEach(() => {
     vi.stubEnv(key, undefined);
   }
   vi.stubEnv('ONECLI_URL', 'https://configured-vault.example');
+  vi.stubEnv('ONECLI_VAULT_ID', 'vault-fixture');
   vi.stubGlobal(
     'fetch',
     vi.fn(async (_url: string, request: RequestInit) => {
@@ -261,7 +262,7 @@ beforeEach(() => {
                         : fixture.backend === 'custom'
                           ? 'api.openai.com'
                           : 'openrouter.ai'),
-                    scope: 'project',
+                    scope: 'workspace',
                     valueSource: 'inline',
                     pathPattern: null,
                     injectionConfig: { headerName: 'Authorization', valueFormat: 'Bearer {value}' },

@@ -5,7 +5,6 @@ import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import {
-  createdSecretId,
   isSavedProviderCredential,
   providerCredentialFile,
   readProviderCredentials,
@@ -160,13 +159,5 @@ describe('OneCLI provider credential record', () => {
       ids: ['c1', 'o1'],
       duplicates: [],
     });
-  });
-
-  it('reads the id from `onecli secrets create` output, with or without a hint', () => {
-    expect(createdSecretId('{"id":"sec-1","name":"Codex"}')).toBe('sec-1');
-    expect(createdSecretId('{\n  "hint": "next: attach",\n  "id": "sec-2"\n}')).toBe('sec-2');
-    expect(createdSecretId('{"data":{"id":"sec-3"}}')).toBe('sec-3');
-    expect(createdSecretId('Done.')).toBeNull();
-    expect(createdSecretId('{"id":""}')).toBeNull();
   });
 });

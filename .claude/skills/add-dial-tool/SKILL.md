@@ -18,7 +18,7 @@ CLI and the skill file land in every agent's container, but the **key** is
 injected per agent by OneCLI, so the operator chooses which agents get it. The
 key is attached to those agents only; every other agent, and every agent group
 created later, gets no Dial key, and the gateway answers its Dial requests
-with the error code `access_restricted`.
+with the error code `not_in_session`.
 
 Run this from the NanoClaw repo on the host (not from a chat with an agent — the
 container can't install itself). The mechanical steps carry `nc:` directive
@@ -39,15 +39,12 @@ command -v onecli >/dev/null
 
 If it fails, tell the user to run `/init-onecli` first, then retry. Stop here.
 
-This skill attaches the Dial key to chosen agents through the OneCLI agent
-grants API, which gateway 1.44 added; NanoClaw pins 1.45. On an older gateway
-every agent in `all` mode would receive a new key, and the grants commands do not
-exist. A 1.44+ gateway converts `all`-mode agents to grants once, on its first
-start; an agent still in `all` mode means that conversion has not finished, and
-it too would receive the key. So run the shared grants check before anything is
-written: it reads the version of the gateway the `onecli` CLI talks to, checks
-that no agent is in `all` mode, and checks that the `onecli` CLI has the grants
-commands.
+This skill attaches the Dial key to the chosen agent groups' OneCLI agent
+sessions, through `.claude/skills/add-onecli/scripts/grant.ts`, on the OneCLI
+NanoClaw pins and `/add-onecli` set up. On another OneCLI the attach step does
+not work. So run the shared grants check before anything is
+written: it reads the version of this install's OneCLI (`ONECLI_URL` in `.env`),
+checks that `.env` has its key and vault, and checks the `onecli` CLI version.
 The Dial sign-up and credential steps below use the captured version, so they
 cannot run when this check fails:
 
@@ -203,8 +200,8 @@ this adds Dial as a layer on top of it; on one that builds its own it rebuilds:
 ## Register the credential with OneCLI
 
 Read the API key from the host auth file — the single source of truth, written
-by `dial auth login` / `dial auth verify-otp` — and store it in the OneCLI vault
-of the gateway the `onecli` CLI writes to (the one the check above read), for
+by `dial auth login` / `dial auth verify-otp` — and store it in this install's
+OneCLI vault (on the OneCLI the check above read), for
 `api.getdial.ai`, through
 [scripts/dial-secret.ts](scripts/dial-secret.ts). It always writes the value:
 an existing "Dial API" secret may hold a previous account's key (re-onboarding,
@@ -220,22 +217,19 @@ the attach step below uses, so the attach cannot run with any other key:
 
 ## Attach the key to the chosen agents
 
-NanoClaw gives every agent group its own OneCLI agent whose `identifier` is the
-group id, created on the group's first spawn. For each agent group of this
-install: a **chosen** group gets the Dial secret attached, and a chosen group
-that has never spawned gets its OneCLI agent created now, holding the Dial key
-(NanoClaw adds its model credential on its first spawn; if the group spawns
-meanwhile, its agent is read back instead). Every other group has the Dial
-secret detached first, so a failed attach never leaves an unchosen group holding
-the key; this also re-narrows an upgraded install where the 1.44 conversion gave
-the key to every agent. A group with no OneCLI agent is left without one. Attaching and detaching are idempotent and touch only this secret,
-so each agent's other grants stay. Agents that are not this install's groups
-(another install's, or OneCLI's default agent) are left alone. It runs even when an earlier step such as the image build failed, so
-a replaced key is never left attached to nobody. The step prints `allowed:` or
-`withheld:` per group:
+NanoClaw gives every agent group its own OneCLI agent session, and keeps the
+group's grants so its next session starts with them. The step makes the chosen
+groups exactly the groups of this install that hold the Dial secret: it is
+attached to each chosen group (a group that has never spawned gets it with its
+first session) and detached from every other group. Attaching and detaching
+touch only this secret, so each group's other grants stay. Sessions that are not
+this install's groups (another install's, or ones started in the dashboard) are
+left alone. It runs even when an earlier step such as the image build failed, so
+a replaced key is never left attached to nobody. The step prints `allowed:` per
+chosen group:
 
 ```nc:run effect:external
-A=$(printf '%s' '{{dial_scope}}' | tr -d ' '); S='{{dial_secret}}'; G=$(ncl groups list --json --limit 100000) || { echo "could not list agent groups — is the NanoClaw host running?" >&2; exit 1; }; AG=$(onecli agents list --max 0) || { echo "could not list OneCLI agents" >&2; exit 1; }; AG=$(printf '%s' "$AG" | jq -ce 'if type == "array" then . else .data end | arrays | if all(type == "object" and (.id | type) == "string" and .id != "" and (.identifier | type) == "string") then . else error("bad agent list") end') || { echo "could not read the OneCLI agent list" >&2; exit 1; }; printf '%s' "$G" | jq -e '(.data | type) == "array" and all(.data[]; (.id | type) == "string" and (.id | test("\\A[A-Za-z0-9_-]+\\z")))' >/dev/null || { echo "could not read the agent group list" >&2; exit 1; }; L=$(printf '%s' "$G" | jq -r '.data[] | "\(.id)\t\(.name | tostring | gsub("[\t\n\r]"; " "))"') || { echo "could not read the agent group list" >&2; exit 1; }; printf '%s\n' "$L" | while IFS="$(printf '\t')" read -r gid gname; do [ -n "$gid" ] || continue; case ",$A," in *,all,*|*,"$gid",*) ;; *) aid=$(printf '%s' "$AG" | jq -r --arg g "$gid" '.[] | select(.identifier==$g) | .id') || exit 1; if [ -n "$aid" ]; then onecli agents grants detach-secret --id "$aid" --secret-id "$S" >/dev/null || { echo "could not detach the Dial secret from $gname ($gid)" >&2; exit 1; }; fi; echo "withheld:$gid";; esac; done || exit 1; printf '%s\n' "$L" | while IFS="$(printf '\t')" read -r gid gname; do [ -n "$gid" ] || continue; case ",$A," in *,all,*|*,"$gid",*) aid=$(printf '%s' "$AG" | jq -r --arg g "$gid" '.[] | select(.identifier==$g) | .id') || exit 1; [ -n "$aid" ] || aid=$(onecli agents create --name "$gname" --identifier "$gid" 2>/dev/null | jq -r '.id // empty'); [ -n "$aid" ] || aid=$(onecli agents list --max 0 | jq -r --arg g "$gid" '(if type == "array" then . else .data end)[] | select(.identifier==$g) | .id'); [ -n "$aid" ] || { echo "could not create an OneCLI agent for $gname ($gid)" >&2; exit 1; }; onecli agents grants attach-secret --id "$aid" --secret-id "$S" >/dev/null || { echo "could not attach the Dial secret to $gname ($gid)" >&2; exit 1; }; echo "allowed:$gid";; esac; done
+A=$(printf '%s' '{{dial_scope}}' | tr -d ' '); S='{{dial_secret}}'; set --; if [ "$A" = none ]; then set -- --none; else for g in $(printf '%s' "$A" | tr ',' ' '); do set -- "$@" --group "$g"; done; fi; pnpm exec tsx .claude/skills/add-onecli/scripts/grant.ts set "$S" "$@" >/dev/null || { echo "could not attach the Dial secret to exactly: $A" >&2; exit 1; }; [ "$A" = none ] && echo "withheld:every group" || for g in $(printf '%s' "$A" | tr ',' ' '); do echo "allowed:$g"; done
 ```
 
 ## Hand the tool to running agents
@@ -257,13 +251,12 @@ ncl groups list --json --limit 100000 | jq -r '.data[].id' | while read -r gid; 
 
 The chosen agents can now use Dial from inside their containers; the others do
 not hold the key. Auth is injected by OneCLI. Check the error code before the
-status, which the gateway keeps from Dial (401, 403, or 400): `access_restricted`
+status, which the gateway keeps from Dial (401, 403, or 400): `not_in_session`
 means the agent does not hold the Dial key (it was not chosen, or was created
 after the last run: run `/add-dial-tool` again to change that), and
-`credential_not_found` or `app_not_connected` means no stored key matched the
-request. A `401` with none of these codes comes from Dial and means the key is
-stale.
-Check which agents hold it with `onecli agents grants list --id <agent-id>`. Verify from a
+`no_service` means no stored key matched the request. A `401` with none of these
+codes comes from Dial and means the key is stale.
+Check which agents hold it with `pnpm exec tsx .claude/skills/add-onecli/scripts/grant.ts list`. Verify from a
 chat with a chosen agent: "run dial doctor" or "text +1… hi".
 
 To uninstall: see [REMOVE.md](REMOVE.md). To wire Dial as a **messaging
@@ -274,9 +267,9 @@ channel** too, run `/add-dial`.
 **`command -v onecli` fails.** OneCLI is not installed or not on `PATH`. Run
 `/init-onecli`, then re-run this skill.
 
-**The gateway version check stops.** The gateway is not on the pinned 1.45, or
-an agent is still in `all` mode because the gateway's one-time grant conversion
-has not finished. Follow `docs/onecli-upgrades.md`; do not attach the key by hand.
+**The gateway version check stops.** OneCLI is not on the pinned version, or is
+not set up for this install. Follow `docs/onecli-upgrades.md`; do not attach the
+key by hand.
 
 **`ncl` can't reach the host.** The agent list and the attach step talk to the
 running NanoClaw service. Start it (`pnpm run dev`, or restart the service) and
@@ -289,19 +282,19 @@ the `ag-…` id exactly; names are not accepted.
 `dial auth login <email> --force`, then `dial auth verify-otp --code <code>`, and
 re-run.
 
-**A chosen agent gets `401` or `access_restricted`.** Check the error code
-first. `access_restricted` comes from the gateway, whatever the status: the
+**A chosen agent gets `401` or `not_in_session`.** Check the error code
+first. `not_in_session` comes from the gateway, whatever the status: the
 agent group was created after the last run, so it does not hold the key.
-`credential_not_found` or `app_not_connected` means no stored key matched the
+`no_service` means no stored key matched the
 request. A `401` with none of these codes comes from Dial: the vault secret is
 stale (a different account's key, or a rotated one). Re-run this skill: it
 rewrites the secret with the key the host is signed in with and attaches it to
 the agents you choose.
 
 **An agent you left out can still use Dial.** It holds the key from before: an
-agent that is not one of this install's groups (another install on the same
-gateway, or OneCLI's default agent) is never touched. Detach it by hand with
-`onecli agents grants detach-secret --id <agent-id> --secret-id <dial-secret-id>`.
+agent session that is not one of this install's groups (another install on the
+same gateway, or one started in the dashboard) is never touched. Remove the Dial
+secret from that session on its page in the OneCLI dashboard.
 
 **`dial: command not found` inside a container.** The image predates the manifest
 entry. Run `./container/build.sh`, then `ncl groups restart --id <group-id>` so the

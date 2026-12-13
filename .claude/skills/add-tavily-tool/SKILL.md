@@ -114,8 +114,9 @@ the Tavily namespace.
 The keyless allowance is shared by every group on the host, so it can run out.
 Install standing instructions so the agent offers the paid-key upgrade at that
 moment instead of dead-ending. The upgrade has the user save a key that is then
-attached to the group through OneCLI agent grants; on an older gateway a saved
-key would reach every agent. So check the gateway and CLI first. It reads only:
+attached to the group's OneCLI agent session; on another OneCLI than the one
+NanoClaw pins, the attach does not work. So check the gateway and CLI first. It
+reads only:
 
 ```bash
 sh .claude/skills/add-onecli/scripts/check-grants-gateway.sh /add-tavily-tool
@@ -130,44 +131,37 @@ to save a key, and restart each group you removed it from (`ncl groups restart -
 upgrade path once the gateway is upgraded. Otherwise, for each
 selected group:
 
-1. Resolve the OneCLI dashboard URL the user's browser can reach:
+1. Resolve the OneCLI dashboard URL the user's browser can reach, and the
+   install's vault:
 
    ```bash
-   docker inspect onecli --format '{{range .Config.Env}}{{println .}}{{end}}' | grep '^APP_URL='
+   grep -E '^(ONECLI_CONSOLE_URL|ONECLI_VAULT_ID)=' .env
    ```
 
-   If the value is a loopback or container-bridge address (`127.0.0.1`,
+   If the URL is a loopback or container-bridge address (`127.0.0.1`,
    `172.17.0.1`, `host.docker.internal`), ask the operator which URL they open
    the OneCLI dashboard at, suggesting `http://127.0.0.1:10254` as the default.
-   A public or tailnet `APP_URL` needs no question.
-2. Gate the deeplink: `curl -fs <dashboard-url>/connections/custom` must return
-   HTTP 200. If it does not (older OneCLI without the prefill route), replace
-   step 2 of the template with: "Ask an operator to run, on the host:
-   `onecli secrets create --name tavily --type generic --host-pattern
-   mcp.tavily.com --header-name Authorization --value-format 'Bearer {value}'
-   --file <key-file>`".
-3. Substitute `{{ONECLI_DASHBOARD_URL}}` and `{{AGENT_GROUP_ID}}` in
-   [upgrade-instructions.md](upgrade-instructions.md) with the resolved URL and
+   A public or tailnet URL needs no question.
+2. Substitute `{{ONECLI_DASHBOARD_URL}}`, `{{ONECLI_VAULT_ID}}` and `{{AGENT_GROUP_ID}}` in
+   [upgrade-instructions.md](upgrade-instructions.md) with the resolved URL, the vault and
    the group's id, and write the block into
    `groups/<group-folder>/instructions.prepend.md`:
    replace an existing `<!-- tavily-upgrade:start -->` to
    `<!-- tavily-upgrade:end -->` block in place, append otherwise. Do not write
    into `groups/<group-folder>/CLAUDE.md`; it is regenerated at spawn and
    appended blocks are lost.
-4. Have the operator open the composed deeplink once and confirm the create
-   dialog loads with host `mcp.tavily.com` prefilled. If they supplied a public
-   URL while `APP_URL` was a loopback address, suggest setting the public URL in
-   the OneCLI dashboard (Settings, Instance) so future links stay stable.
-5. Restart each selected group: `ncl groups restart --id <group-id>`.
+3. Have the operator open the composed deeplink once and confirm the add-key
+   form loads with host `mcp.tavily.com` prefilled.
+4. Restart each selected group: `ncl groups restart --id <group-id>`.
 
 ## Keyless limit
 
 If Tavily returns HTTP `429` or `monthly_cap_reached_bonus_eligible`, the
 keyless allowance is exhausted. With Phase 5 installed the agent offers the
 upgrade on its own: the user creates a free API key and stores it through the
-prefilled dashboard link; the key lands in the OneCLI vault. On OneCLI 1.44+ a
-new key reaches no agent until it is attached, so the user then attaches it to
-the group on the host (`onecli agents grants attach-secret`, a one-liner in the
+prefilled dashboard link; the key lands in the OneCLI vault. A new key reaches
+no agent until it is attached, so the user then attaches it to
+the group on the host (`grant.ts add`, a one-liner in the
 upgrade block), and the gateway injects it into the bridge's requests. The agent then re-registers the server
 without the `X-Tavily-Access-Mode:keyless` header and restarts the group. The
 agent never sees the key.

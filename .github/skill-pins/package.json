@@ -23,7 +23,7 @@
     "@grpc/grpc-js": "1.14.5",
     "@grpc/proto-loader": "0.8.1",
     "@microsoft/teams.cli": "3.0.2",
-    "@onecli-sh/sdk": "2.2.1",
+    "@onecli-sh/sdk": "4.6.0",
     "@openai/codex": "0.177.1",
     "@opencode-ai/sdk": "1.18.25",
     "@resend/chat-sdk-adapter": "0.3.0",
@@ -154,7 +154,7 @@
       ]
     },
     "@onecli-sh/sdk": {
-      "version": "2.2.1",
+      "version": "4.6.0",
       "sources": [
         ".claude/skills/add-onecli/SKILL.md nc:dep manager:pnpm"
       ]

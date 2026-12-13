@@ -24,7 +24,7 @@ see or handle credential values directly.
 You have direct HTTP access to external APIs. OAuth apps (Gmail, GitHub,
 Google Calendar, Google Drive, etc.) and API key services are all available
 through the gateway. Just make the request directly; the gateway injects
-credentials if the service is connected and attached to this agent. If not,
+credentials if the service is in this agent group's session. If not,
 it returns an error that says what is missing (see below).
 
 ## Making Requests
@@ -58,8 +58,8 @@ https://www.onecli.sh/docs/guides/credential-stubs/general-app
 Check the `error` code in the response before the status. The gateway keeps
 the service's status, which can be 400, 401 or 403.
 
-**`app_not_connected` or `credential_not_found`: no stored credential matched
-this request.** Usually none is stored yet. Show the user the link from the
+**`no_service`: nothing in this vault matches this request.** Usually none
+is stored yet. Show the user the link from the
 response: `connect_url` for an app, `secret_url` for an API key (the response
 says how to finish the link). If the user says a key is already saved, its
 host or path pattern may not cover this URL: ask them to check it in the
@@ -71,24 +71,29 @@ OneCLI dashboard instead of saving another.
 If the response has no link, tell the user to open the OneCLI dashboard and
 connect the service there.
 
-**`access_restricted`: OneCLI holds a credential for this host, but none this
-agent can use for this request.** That does not prove the service you
-called is connected, whatever the response's message says. Several apps can
-share one host: Gmail, Google Calendar and Google Drive all use
-`www.googleapis.com`, so a Calendar request gets `access_restricted` when only
-Drive is connected. Ask an admin to check in the OneCLI dashboard that the
-service you called is connected, to connect it if it is not, and then to
-attach it to this agent, which the dashboard names after this agent group.
-If it is already attached, its sign-in may have stopped working: ask them to
-reconnect it. For an app, the response's `manage_url` opens that app's page:
-it offers to connect the app when no account is there, and each connected
-account has its agent access. For an API key, the admin turns it on from this
-agent's page. Saving a key or connecting an app through a link does not give
-it to you. Until then, every retry gets the same error.
+**`not_in_session`: the vault has this service, but this agent group's
+session was not given it.** Show the user the response's `manage_url`: a
+person adds the service to this session there. Saving a key or connecting an
+app through a link does not give it to you. Until then, every retry gets the
+same error.
+
+**`permission_not_set` or `permission_never`: your session has the service,
+but the vault gives agents nothing from it.** Show the user the response's
+`manage_url`: only a person changes what agents may do with it.
+
+**`service_needs_reconnect` or `credential_unavailable`: the stored sign-in
+or key stopped working.** Show the user `connect_url` or `manage_url` to
+reconnect it.
+
+**`manual_approval_denied`: a person declined the call, or it waited too
+long.** Do not send it again on your own: tell the user.
+
+**`session_over` or `session_paused`: this agent group's session ended or
+is paused.** Tell the user; NanoClaw starts a new session on your next run.
 
 **Retry once the user confirms.** After a connect link, tell the user up
-front that the first retry may return `access_restricted` until the
-credential is attached. A `401` with none of these codes comes from the
+front that the first retry may return `not_in_session` until the
+service is added to this session. A `401` with none of these codes comes from the
 service itself and usually means the stored key is wrong or expired. Do not
 retry in a loop.
 

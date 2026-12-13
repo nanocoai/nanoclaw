@@ -26,8 +26,8 @@ Detach the Vercel secret from every agent, then delete it. If OneCLI holds more 
 ```bash
 (
 VERCEL_SECRET=""
-L=$(onecli secrets list --max 0) && [ -n "$(printf '%s' "$L" | tr -d '[:space:]')" ] || { echo "could not list OneCLI secrets" >&2; exit 1; }
-T=$(printf '%s' "$L" | jq -c '[(if type == "array" then . else .data end)[] | select(.hostPattern == "api.vercel.com") | {id, name, createdAt}]') || { echo "could not read the OneCLI secret list" >&2; exit 1; }
+L=$(pnpm exec tsx .claude/skills/add-onecli/scripts/onecli.ts vaults services list) && [ -n "$(printf '%s' "$L" | tr -d '[:space:]')" ] || { echo "could not list OneCLI secrets" >&2; exit 1; }
+T=$(printf '%s' "$L" | jq -c '[(if type == "array" then . else .data end)[] | select((.hosts // []) | index("api.vercel.com")) | {id, name, createdAt}]') || { echo "could not read the OneCLI secret list" >&2; exit 1; }
 if [ -n "$VERCEL_SECRET" ]; then
   S=$(printf '%s' "$T" | jq -r --arg s "$VERCEL_SECRET" '.[] | select(.id == $s) | .id'); [ -n "$S" ] || { echo "'$VERCEL_SECRET' is not a Vercel token in OneCLI" >&2; exit 1; }
 else
@@ -38,11 +38,8 @@ else
        echo "set VERCEL_SECRET to the one to remove (check its name and time; ask if unsure) and run this again" >&2; exit 1 ;;
   esac
 fi
-AG=$(onecli agents list --max 0) || { echo "could not list OneCLI agents" >&2; exit 1; }
-for agent in $(printf '%s' "$AG" | jq -r '.data[].id'); do
-  onecli agents grants detach-secret --id "$agent" --secret-id "$S" >/dev/null
-done
-onecli secrets delete --id "$S"
+pnpm exec tsx .claude/skills/add-onecli/scripts/grant.ts remove "$S" --all-groups >/dev/null
+pnpm exec tsx .claude/skills/add-onecli/scripts/onecli.ts vaults services delete "$S" --yes
 )
 ```
 

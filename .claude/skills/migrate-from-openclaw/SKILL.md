@@ -391,16 +391,17 @@ D=$(mktemp -d) || exit 1
 trap 'rm -rf "$D"' EXIT
 jq -er '<path to the key>' <source file> > "$D/key" 2>/dev/null \
   || { echo "no key at that path in that file" >&2; exit 1; }
-onecli secrets create --name Anthropic --type anthropic \
-  --file "$D/key" --host-pattern api.anthropic.com >/dev/null 2>&1 \
-  || { echo "OneCLI did not save the key: check that onecli secrets list works, then retry" >&2; exit 1; }
+pnpm exec tsx .claude/skills/add-onecli/scripts/onecli.ts vaults services add --name Anthropic \
+  --provider anthropic < "$D/key" >/dev/null 2>&1 \
+  || { echo "OneCLI did not save the key: check that the add-onecli onecli.ts vaults services list works, then retry" >&2; exit 1; }
 )
 ```
 
 For other container-facing keys discovered in plugins (e.g. OpenAI), the same
-way with `--name OpenAI --type api_key --host-pattern api.openai.com`.
+way with `--name OpenAI --host api.openai.com`.
 
-Run it on the user's behalf; confirm with `onecli secrets list`.
+Run it on the user's behalf; confirm with
+`pnpm exec tsx .claude/skills/add-onecli/scripts/onecli.ts vaults services list`.
 
 **Caveats:** `keyRef`/`tokenRef` with `source:"exec"` or `source:"file"` can't
 be auto-extracted — ask the user to paste it. Then, as in `/add-vercel`, run
