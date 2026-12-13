@@ -49,22 +49,25 @@ mkdir -p store/auth
 rm -f store/pairing-code.txt
 
 echo "[relink] pairing ($METHOD). On the bot's phone: WhatsApp -> Linked Devices -> Link a Device."
-pnpm exec tsx setup/whatsapp-auth.ts "${AUTH_ARGS[@]}" &
-AUTH_PID=$!
-
-# Surface the pairing code prominently (the auth tool also writes it here).
+# Run the auth step in the FOREGROUND. It must keep the terminal — backgrounding
+# it makes it exit immediately (rc=0) without ever pairing. Use the supported
+# entrypoint `setup/index.ts --step whatsapp-auth` (calling setup/whatsapp-auth.ts
+# directly is a no-op). Surface the code via a harmless background file-poller.
+POLLER=""
 if [ "$METHOD" = pairing-code ]; then
-  for _ in $(seq 1 20); do
-    if [ -s store/pairing-code.txt ]; then
-      echo; echo "  >>> PAIRING CODE: $(cat store/pairing-code.txt)   — enter it on the phone (~60s) <<<"; echo
-      break
-    fi
-    kill -0 "$AUTH_PID" 2>/dev/null || break
-    sleep 1
-  done
+  ( for _ in $(seq 1 30); do
+      if [ -s store/pairing-code.txt ]; then
+        printf '\n  >>> PAIRING CODE: %s   — enter it on the phone (~60s) <<<\n\n' "$(cat store/pairing-code.txt)"
+        break
+      fi
+      sleep 1
+    done ) &
+  POLLER=$!
 fi
 
-wait "$AUTH_PID"; AUTH_RC=$?
+pnpm exec tsx setup/index.ts --step whatsapp-auth -- "${AUTH_ARGS[@]}"
+AUTH_RC=$?
+[ -n "$POLLER" ] && kill "$POLLER" 2>/dev/null || true
 if [ "$AUTH_RC" = 0 ] && linked; then OK=1; else OK=0; fi
 
 if [ "$OK" = 1 ]; then
