@@ -87,7 +87,7 @@ curl --proto '=https' -fsSL https://onecli.sh/install | ONECLI_VERSION=<onecli-g
 
 The installer takes its version from the `sh` side of the pipe. `ONECLI_VERSION=3.3.1 curl … | sh` gives the version to `curl` instead, and installs the newest release.
 
-It replaces the 1.x container and keeps the database and data volumes. A 1.x database needs a one-time move to vaults that only 3.1.0 makes, so the installer runs 3.1.0 and its vault move first (`Moving it to vaults with 3.1.0 first...`, then `Vaults moved.`), gives the gateway the certificate files 1.x wrote, and then installs the pin. A warning that the gateway cache flush did not reach the gateway is expected during the move. It must end with `OneCLI is running!` and exit 0.
+It replaces the 1.x container and keeps the database and data volumes. A 1.x database needs a one-time move to vaults that only 3.1.0 makes, so the installer runs 3.1.0 and its vault move first (`Moving it to vaults with 3.1.0 first...`, then `Vaults moved.`), gives the gateway the certificate files 1.x wrote, and then installs the pin. A warning that the gateway cache flush did not reach the gateway is expected during the move. It must end with `OneCLI is running!` and exit 0. If it stops before that for another reason, run the same command again.
 
 If it stops with `The vault move did not finish`, the lines above that error say what the move refused, with ids only, and OneCLI is stopped: [roll back](#rolling-back), and open an issue with that output.
 
