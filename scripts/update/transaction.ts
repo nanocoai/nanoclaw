@@ -69,6 +69,12 @@ export interface UpdateState {
   /** Set before cutover stops the service; cleared once a failed attempt has put things back. */
   serviceStopped?: boolean;
   snapshot?: SnapshotEntry[];
+  /**
+   * The service has run since `snapshot` was taken, so restoring it would
+   * replace newer data (#4605). Set when a rollback starts the old service
+   * again, or a cutover finds it running; cleared by the next snapshot.
+   */
+  snapshotStale?: boolean;
   validation?: string[];
   /** Snapshot size against free space, measured at the end of validate. Dropped when cutover starts its own checks. */
   snapshotSpace?: SnapshotSpaceReport;
@@ -1085,6 +1091,12 @@ function manualRecovery(err: unknown, restored: boolean, state: UpdateState, run
 
 async function rollbackLocal(state: UpdateState, runtime: UpdateRuntime): Promise<void> {
   if (!state.service) throw new Error('Update state has no captured service handle for rollback');
+  if (state.snapshotStale) {
+    throw new Error(
+      'NanoClaw has run since the snapshot of this update was taken. ' +
+        'Restoring it would replace newer data, so nothing was changed.',
+    );
+  }
   // Fail closed while the service is still up and the checkout still at the new
   // head: a missing snapshot or a repointed symlink cannot be fixed by anything
   // below, and discovering it after the stop/reset leaves the operator with a
@@ -1115,6 +1127,15 @@ async function rollbackLocal(state: UpdateState, runtime: UpdateRuntime): Promis
     throw new Error(manualRecovery(err, restored, state, runtime));
   }
   if (state.service?.active) {
+    // Once the old service runs again the snapshot is out of date (#4605).
+    // Saved first, so a controller killed during the health check leaves it marked.
+    state.snapshotStale = true;
+    try {
+      saveState(state);
+    } catch {
+      // A full disk can fail this write; the service must still come back.
+    }
+    // A failed start keeps the mark: the host may have run and written before the command failed.
     runtime.startService(state.service, state.projectRoot);
     if (!(await runtime.verifyHealth(state.service, state.projectRoot))) {
       throw new Error('Rollback restored code and state, but the previous service failed health verification');
@@ -1197,6 +1218,9 @@ async function cutoverLocked(projectRoot: string, id: string, runtime: UpdateRun
   // handle recorded then, or finish would leave it off. Its pid is gone.
   const resumed = state.serviceStopped && state.service?.active && !detected.active && !detected.transitional;
   state.service = resumed ? { ...state.service!, pid: undefined } : detected;
+  // An earlier attempt's snapshot stays the rollback point only while the
+  // service has been down since it was taken. Running now, it is out of date.
+  if (state.snapshot && (detected.active || detected.transitional)) state.snapshotStale = true;
   state.serviceStopped = true;
   // Saved before the stop, so a killed attempt leaves the handle for its retry.
   saveState(state);
@@ -1214,6 +1238,7 @@ async function cutoverLocked(projectRoot: string, id: string, runtime: UpdateRun
   try {
     await runtime.drainContainers(state.projectRoot);
     state.snapshot = createSnapshot(state);
+    state.snapshotStale = undefined;
     saveState(state);
     git(runtime, state.projectRoot, ['reset', '--hard', state.targetHead]);
     // From the live checkout, now exactly the validated commit, and before
@@ -1234,7 +1259,7 @@ async function cutoverLocked(projectRoot: string, id: string, runtime: UpdateRun
       // A full disk can fail this write too. The old service must still come
       // back, and the error thrown below still names the cause.
     }
-    if (state.snapshot) await rollbackAfter(err, state, runtime);
+    if (state.snapshot && !state.snapshotStale) await rollbackAfter(err, state, runtime);
     else if (state.service.active) runtime.startService(state.service, state.projectRoot);
     // The old service is back (or was never running), so the next attempt detects afresh.
     forgetServiceStop(state);
@@ -1430,6 +1455,9 @@ export function summarizeState(state: UpdateState): Record<string, unknown> {
     validation: state.validation,
     snapshotSpace: state.snapshotSpace,
     lastError: state.lastError,
-    rollback: state.snapshot ? `pnpm exec tsx scripts/update-nanoclaw.ts rollback --id ${state.id}` : undefined,
+    rollback:
+      state.snapshot && !state.snapshotStale
+        ? `pnpm exec tsx scripts/update-nanoclaw.ts rollback --id ${state.id}`
+        : undefined,
   };
 }
