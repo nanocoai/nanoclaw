@@ -98,6 +98,7 @@ payload/container/agent-runner/src/providers/opencode.factory.test.ts -> contain
 payload/container/agent-runner/src/providers/opencode.memory.test.ts -> container/agent-runner/src/providers/opencode.memory.test.ts
 payload/container/agent-runner/src/providers/opencode.native.test.ts -> container/agent-runner/src/providers/opencode.native.test.ts
 payload/container/agent-runner/src/providers/opencode.question.test.ts -> container/agent-runner/src/providers/opencode.question.test.ts
+payload/container/agent-runner/src/providers/opencode.spawn-output.test.ts -> container/agent-runner/src/providers/opencode.spawn-output.test.ts
 payload/container/agent-runner/src/providers/opencode.shared-runtime.test.ts -> container/agent-runner/src/providers/opencode.shared-runtime.test.ts
 payload/container/agent-runner/src/providers/opencode.sse-cleanup.test.ts -> container/agent-runner/src/providers/opencode.sse-cleanup.test.ts
 payload/container/agent-runner/src/providers/opencode.ts -> container/agent-runner/src/providers/opencode.ts
