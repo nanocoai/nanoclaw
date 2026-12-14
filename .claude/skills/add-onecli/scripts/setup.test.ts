@@ -654,4 +654,31 @@ describe('allowModelKeys', () => {
       ['svc-claude-2', { service: 'allow', tools: [{ tool: 't1', level: 'never' }] }],
     ]);
   });
+
+  it('also sets the keys a 1.x agent held to allow, but not apps or keys no agent held', async () => {
+    const data = path.join(dir, 'data');
+    saveLegacyGrants(data, {
+      groups: {
+        'ag-a': { name: 'A', serviceIds: ['svc-tavily', 'svc-gmail'] },
+        'ag-b': { name: 'B', serviceIds: ['svc-echo'] },
+      },
+      services: { 'svc-tavily': { name: 'Tavily' }, 'svc-gmail': { name: 'Gmail' }, 'svc-echo': { name: 'Echo' } },
+    });
+    const level = (service: 'allow' | 'ask' | 'never' | null) => ({ service, allow: 0, ask: 0, never: 0 });
+    const { client, sdk } = fakeClient([], {
+      'vault-1': [
+        service({ id: 'svc-tavily', name: 'Tavily', permissionSummary: level('ask') }),
+        service({ id: 'svc-echo', name: 'Echo', permissionSummary: level('never') }),
+        service({ id: 'svc-gmail', name: 'Gmail', kind: 'app', permissionSummary: level('ask') }),
+        service({ id: 'svc-unheld', name: 'Unheld', permissionSummary: level('ask') }),
+      ],
+    });
+    const setPermissions = vi.fn(async () => ({}));
+    Object.assign(client.services, {
+      getPermissions: vi.fn(async () => ({ service: 'ask', tools: [] })),
+      setPermissions,
+    });
+    expect(await allowModelKeys(sdk, 'vault-1', data)).toEqual(['Tavily']);
+    expect(setPermissions.mock.calls).toEqual([['svc-tavily', { service: 'allow', tools: [] }]]);
+  });
 });

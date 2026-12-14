@@ -657,17 +657,22 @@ export async function adoptUpgradedGroups(
 }
 
 /**
- * After an upgrade: the model keys NanoClaw recorded must reach agents with no
- * approval on every call, as on 1.x. The move sets a key several old agents
- * did not share to ask, and leaves one no agent held unset. Only the
- * recorded model keys at ask or unset change; their tool levels are kept.
+ * After an upgrade: keys must reach agents with no approval on every call, as
+ * on 1.x, where a key could not ask. The move sets a key several old agents
+ * did not share to ask, and leaves one no agent held unset. At ask or unset,
+ * the model keys NanoClaw recorded change, and so do the keys (not apps) that
+ * `legacy-grants.json` shows a group held: each group got back only what it
+ * held, so no group gains access. App tools could ask on 1.x, so apps stay as
+ * the move left them. Tool levels are kept.
  */
 export async function allowModelKeys(client: OneCLI, vaultId: string, dir: string): Promise<string[]> {
   const models = new Set(Object.values(readProviderCredentials(dir).providers).flat());
+  const held = new Set(Object.values(readLegacyGrants(dir)?.groups ?? {}).flatMap((group) => group.serviceIds));
   const changed: string[] = [];
   for await (const service of client.services.iterate(vaultId)) {
+    const key = models.has(service.id) || (service.kind !== 'app' && held.has(service.id));
     // A key a person set to never stays never.
-    if (!models.has(service.id) || service.permissionSummary.service === 'allow') continue;
+    if (!key || service.permissionSummary.service === 'allow') continue;
     if (service.permissionSummary.service === 'never') continue;
     const current = await client.services.getPermissions(service.id);
     await client.services.setPermissions(service.id, {
@@ -894,7 +899,7 @@ export async function run(args: string[]): Promise<void> {
       ? {
           UPGRADED_GROUPS: upgrade.adopted,
           LEGACY_GRANTS: upgrade.snapshot ? 'used' : 'none',
-          ...(upgrade.allowed.length ? { MODEL_KEYS_SET_TO_ALLOW: upgrade.allowed.join(', ') } : {}),
+          ...(upgrade.allowed.length ? { KEYS_SET_TO_ALLOW: upgrade.allowed.join(', ') } : {}),
           ...(upgrade.ungranted.length
             ? {
                 UNGRANTED_SERVICES: upgrade.ungranted.join(', '),
@@ -906,7 +911,7 @@ export async function run(args: string[]): Promise<void> {
             ? {
                 ASK_SERVICES: asking.join(', '),
                 ASK_HINT:
-                  'OneCLI asks a person before each call with these (the move from 1.x sets a key several agents did not share to ask). To let agents use one freely: pnpm exec tsx .claude/skills/add-onecli/scripts/grant.ts level <service> allow',
+                  'OneCLI asks a person before each call with these (the move from 1.x sets an app or key several agents did not share to ask). To let agents use one freely: pnpm exec tsx .claude/skills/add-onecli/scripts/grant.ts level <service> allow',
               }
             : {}),
         }

@@ -36,6 +36,8 @@ From 3.0 on, OneCLI has vaults, services and agent sessions in place of agents, 
 
 Start from **OneCLI 1.45.0**, the previous pin. On an older 1.x, first follow [the 1.45 guide](https://github.com/nanocoai/nanoclaw/blob/eab515915d922f7d9ae3d9d70af8bb6cdfa45e18/.claude/skills/add-onecli/payload/docs/onecli-upgrades.md) to 1.45.0. On a OneCLI shared by several NanoClaw installs, every one of them does steps 1 to 3 before anyone does step 4.
 
+Anything else on this host that runs as a 1.x agent, such as a service started with `onecli run --agent <name>`, stops working: the move ends the 1.x agents, and the current onecli CLI has no `--agent`. Give each one its own agent session (`onecli sessions create`) and run it with that session's token in `ONECLI_AGENT_TOKEN`.
+
 ### Step 1. Stop NanoClaw
 
 A running NanoClaw keeps starting agents with 1.x tokens while OneCLI moves, and keeps the host's socket the new version needs:
@@ -112,7 +114,7 @@ It finds the upgraded OneCLI and prints a status block. On an upgraded install i
 - creates the OneCLI owner when there is none (a 1.x install has no people), saves that sign-in in `data/onecli/console-login.json` and makes NanoClaw's key. If it stops with `onecli_owner_exists`, OneCLI already has an owner: follow its hint.
 - picks the vault the move made from this install's workspace (`VAULT`) and saves `ONECLI_URL` (now the API, port 10256), `ONECLI_VAULT_ID`, `ONECLI_API_KEY` and `ONECLI_CONSOLE_URL` in `.env`.
 - gives each agent group what its 1.x agent held, from `legacy-grants.json` (`UPGRADED_GROUPS`, `LEGACY_GRANTS: used`). `LEGACY_GRANTS: none` means it had no saved copy: groups that shared a vault get only their model key.
-- sets the model keys NanoClaw recorded back to Allow (`MODEL_KEYS_SET_TO_ALLOW`), so agents answer without an approval card on every model call. A key you set to Never stays Never.
+- sets the model keys NanoClaw recorded, and the keys each group's 1.x agent held, back to Allow (`KEYS_SET_TO_ALLOW`): on 1.x a key never asked. A key you set to Never stays Never, and apps stay as the move left them.
 - lists the services no group holds (`UNGRANTED_SERVICES`) and the services whose every call waits for a person (`ASK_SERVICES`). Give a service to the groups that should use it with `pnpm exec tsx .claude/skills/add-onecli/scripts/grant.ts set <service> --group <agent-group-id>` (`grant.ts list` shows the groups and what each holds), and let agents use one freely with `grant.ts level <service> allow`.
 - replaces a 1.x `ONECLI_VERSION` left in `~/.onecli/.env` with the running version.
 
