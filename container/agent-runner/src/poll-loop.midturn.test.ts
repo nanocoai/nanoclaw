@@ -168,6 +168,44 @@ describe('mid-turn <message> block delivery', () => {
     expect(JSON.parse(out[0].content).text).toBe('Deploy is done.');
   });
 
+  it('leaves a follow-up unclaimed when the query is closed to input but still ending', async () => {
+    seedDest();
+    let closed = false;
+    let sawClosed = 0;
+    const pushes: string[] = [];
+    async function* events(): AsyncGenerator<ProviderEvent> {
+      yield { type: 'init', continuation: 's1' };
+      yield { type: 'result', text: null, isError: true, error: 'refused' };
+      // The provider closed its input; the query ends only after the poller
+      // has met the pending follow-up twice.
+      closed = true;
+      insertMessage('m2', 'chat', { sender: 'User', text: 'follow-up after the close' });
+      const deadline = Date.now() + 5000;
+      while (sawClosed < 2 && Date.now() < deadline) await new Promise((r) => setTimeout(r, 50));
+    }
+    const query: AgentQuery = {
+      push: (m: string) => {
+        if (closed) throw new Error('Query input is closed');
+        pushes.push(m);
+      },
+      end: () => {},
+      get closed() {
+        if (closed) sawClosed += 1;
+        return closed;
+      },
+      events: events(),
+      abort: () => {},
+    };
+
+    await processQuery(query, CHAT_ROUTING, ['m1'], 'claude', undefined, 'prompt', undefined, true);
+
+    // The poller reached the claim step with the follow-up pending.
+    expect(sawClosed).toBeGreaterThanOrEqual(2);
+    expect(pushes).toEqual([]);
+    // No claim: the next query's first poll takes the row at once.
+    expect(getOutboundDb().prepare("SELECT status FROM processing_ack WHERE message_id = 'm2'").all()).toEqual([]);
+  });
+
   it('a follow-up pushed while the turn is still streaming does not double-deliver the repeated block', async () => {
     seedDest();
     const block = '<message to="discord-main">The answer is 4.</message>';
