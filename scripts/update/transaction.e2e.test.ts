@@ -1439,6 +1439,45 @@ describe('update-nanoclaw transaction end to end', () => {
     expect(cut.service?.pid).toBe(2222);
   });
 
+  it('restarts the service at finish when a cutover is retried after its automatic rollback failed', async () => {
+    const { fixture, runtime, events, prepared } = await validatedWithLock();
+    // The target build fails, then the rollback's own build of the old code fails too.
+    const baseRun = runtime.runner.run.bind(runtime.runner);
+    const failures = ['target build failed', 'old build failed'];
+    runtime.runner.run = (command, args, cwd = fixture.install) => {
+      if (command === 'pnpm' && args[1] === 'build' && failures.length > 0) throw new Error(failures.shift());
+      return baseRun(command, args, cwd);
+    };
+    await expect(cutoverUpdate(fixture.install, prepared.id, runtime)).rejects.toThrow(
+      'target build failed\nThe automatic rollback failed too: old build failed',
+    );
+    // The service is still down because of this update, so the flag and the handle stay.
+    expect(loadState(fixture.install, prepared.id)).toMatchObject({
+      phase: 'validated',
+      serviceStopped: true,
+      service: { active: true },
+    });
+
+    // The failed rollback did not start it either.
+    expect(events).not.toContain('service start');
+
+    // The retry finds nothing running, and detection names another unit.
+    const detect = runtime.detectService;
+    runtime.detectService = (root) => ({ ...detect(root), active: false, name: 'detected-on-retry' });
+    const cut = await cutoverUpdate(fixture.install, prepared.id, runtime);
+    expect(cut.service).toMatchObject({ active: true, name: 'nanoclaw-test' });
+
+    // Finish starts the recorded handle, not the one the retry detected.
+    const started: ServiceHandle[] = [];
+    const start = runtime.startService;
+    runtime.startService = (handle, root) => {
+      started.push(handle);
+      return start(handle, root);
+    };
+    expect((await finishUpdate(fixture.install, prepared.id, runtime)).phase).toBe('complete');
+    expect(started).toEqual([expect.objectContaining({ mode: 'systemd-user', active: true, name: 'nanoclaw-test' })]);
+  });
+
   it('does not restart a service the operator stopped after a cutover that could not stop it', async () => {
     const { fixture, runtime, events, prepared } = await validatedWithLock();
     const stop = runtime.stopService;
