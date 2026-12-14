@@ -60,14 +60,19 @@ file. Host-native configuration remains separate.
 
 Pinned OpenCode may try to install its own plugin package in the global config
 folder, `<config home>/opencode`. The install blocks OpenCode's event loop for
-about a minute in a new container, so the runner's 60 s silence watchdog can
-kill the first turn. OpenCode skips the install when it cannot write to that
+about a minute in a new container; one install that reaches the registry
+through a TLS-intercepting gateway measured 6 to 7 minutes. Turns that run
+during that time stall, and the runner's 60 s silence watchdog can kill the
+first one. OpenCode skips the install when it cannot write to that
 folder. Before it starts the server, the provider tries to create a missing
 folder read-only, and leaves a folder another process created first alone. This
 only suppresses the install in the default folder, and only when the folder was
 created and the write check fails. A writable existing folder, a process with
 `CAP_DAC_OVERRIDE`, or a writable `OPENCODE_CONFIG_DIR` can still trigger the
-install. The standard container runs unprivileged. Offline native tests
+install. The standard container runs unprivileged. The skip is a rule inside
+pinned OpenCode, not a documented option: after any change to the OpenCode pin,
+send a first prompt to a new container and check that the turn completes with
+no registry request for `@opencode-ai/plugin`. Offline native tests
 establish that model turns, compaction and Task children work without a
 package-registry response. Existing containers must be recreated after refresh
 to discard config symlinks from the earlier payload.
