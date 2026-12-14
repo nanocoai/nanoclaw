@@ -280,11 +280,17 @@ Report:
 - detected service mode and health result; and
 - remaining diff from official upstream.
 
-Manual rollback remains available while the snapshot is retained:
+Manual rollback remains available while the snapshot is retained and NanoClaw
+has not run on the old code since it was taken:
 
 ```bash
 pnpm exec tsx scripts/update-nanoclaw.ts rollback --id "$id"
 ```
+
+Once a rollback or a failed attempt has started the old service again, the
+controller refuses a further rollback: the snapshot is older than the live data.
+`status` then shows no rollback command. Keep the live data and run the update
+again.
 
 Do not describe the Git tag alone as full rollback. The transaction snapshot is
 what restores SQLite and other mutable local state. Keep the newest successful

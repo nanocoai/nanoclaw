@@ -1089,13 +1089,30 @@ function manualRecovery(err: unknown, restored: boolean, state: UpdateState, run
   ].join('\n');
 }
 
+const STALE_SNAPSHOT =
+  'NanoClaw has run since the snapshot of this update was taken. ' +
+  'Restoring it would replace newer data, so nothing was changed. ' +
+  'NanoClaw keeps the data it has now.';
+
 async function rollbackLocal(state: UpdateState, runtime: UpdateRuntime): Promise<void> {
   if (!state.service) throw new Error('Update state has no captured service handle for rollback');
-  if (state.snapshotStale) {
-    throw new Error(
-      'NanoClaw has run since the snapshot of this update was taken. ' +
-        'Restoring it would replace newer data, so nothing was changed.',
-    );
+  if (state.snapshotStale) throw new Error(STALE_SNAPSHOT);
+  const running = runtime.detectService(state.projectRoot);
+  // A rollback that failed after the reset prints steps that end with starting
+  // NanoClaw by hand. Running on the old code again, it has written since the snapshot.
+  // With no commit to move back to, the head says nothing about that.
+  if (
+    (running.active || running.transitional) &&
+    state.targetHead !== state.originalHead &&
+    git(runtime, state.projectRoot, ['rev-parse', 'HEAD']) === state.originalHead
+  ) {
+    state.snapshotStale = true;
+    try {
+      saveState(state);
+    } catch {
+      // A full disk can fail this write; the refusal below still protects the data.
+    }
+    throw new Error(STALE_SNAPSHOT);
   }
   // Fail closed while the service is still up and the checkout still at the new
   // head: a missing snapshot or a repointed symlink cannot be fixed by anything
@@ -1105,7 +1122,7 @@ async function rollbackLocal(state: UpdateState, runtime: UpdateRuntime): Promis
   // Stop via the captured handle so an under-reporting detection cannot skip it;
   // stopService is idempotent, so a host cutover already stopped is fine.
   const live = withRecordedNohupHost(state.service, state.projectRoot, runtime.serviceEnv);
-  const wasRunning = runtime.detectService(state.projectRoot).active;
+  const wasRunning = running.active;
   await runtime.stopService(live);
   try {
     // Agent containers outlive the host's SIGTERM and still mount the data/ the restore replaces.
