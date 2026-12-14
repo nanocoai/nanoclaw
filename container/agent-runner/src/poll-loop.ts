@@ -517,6 +517,10 @@ export async function processQuery(
         // Accumulated context must not engage a warm query by itself.
         if (!newMessages.some((m) => m.trigger === 1)) return;
 
+        // A closed query takes no more input. Leave the rows unclaimed so the
+        // next query takes them at once, not after the host's claim sweep.
+        if (query.closed) return;
+
         const newIds = newMessages.map((m) => m.id);
         markProcessing(newIds);
 

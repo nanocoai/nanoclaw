@@ -130,6 +130,10 @@ class MessageStream {
     this.waiting?.();
   }
 
+  get closed(): boolean {
+    return this.done;
+  }
+
   async *[Symbol.asyncIterator](): AsyncGenerator<SDKUserMessage> {
     while (true) {
       while (this.queue.length > 0) {
@@ -615,6 +619,9 @@ export class ClaudeProvider implements AgentProvider {
     return {
       push: (msg) => stream.push(msg),
       end: () => stream.end(),
+      get closed() {
+        return stream.closed;
+      },
       events: translateEvents(),
       abort: () => {
         aborted = true;
