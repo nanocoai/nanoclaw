@@ -1510,7 +1510,9 @@ describe('update-nanoclaw transaction end to end', () => {
     // The retry finds nothing running, and detection names another unit.
     const detect = runtime.detectService;
     runtime.detectService = (root) => ({ ...detect(root), active: false, name: 'detected-on-retry' });
+    expect(loadState(fixture.install, prepared.id).rollbackDataStamp).toBeDefined();
     const cut = await cutoverUpdate(fixture.install, prepared.id, runtime);
+    expect(cut.rollbackDataStamp).toBeUndefined();
     expect(cut.service).toMatchObject({ active: true, name: 'nanoclaw-test' });
 
     // Finish starts the recorded handle, not the one the retry detected.
@@ -2008,12 +2010,27 @@ describe('update-nanoclaw transaction end to end', () => {
     expect(fs.readFileSync(db, 'utf8')).toBe('written-by-a-host-that-started-and-exited');
   });
 
+  async function simulateManualRestart(root: string, crash = false): Promise<void> {
+    // Cross a filesystem clock tick even on Linux runners with coarse ctime.
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    const breaker = path.join(root, 'data/circuit-breaker.json');
+    fs.writeFileSync(breaker, '{"attempt":2}');
+    if (!crash) fs.unlinkSync(breaker);
+  }
+
   it.each([
-    ['started by hand: rollback refused', true, rollbackUpdate],
-    ['started by hand: finish refused', true, finishUpdate],
-    ['still stopped: restored', false, rollbackUpdate],
-  ])('a retry after a rollback build failure (%s)', async (_, startedByHand, retry) => {
+    ['running', 'rollback'],
+    ['running', 'finish'],
+    ['restarted then stopped', 'rollback'],
+    ['restarted then stopped', 'finish'],
+    ['restarted then crashed', 'rollback'],
+    ['never restarted', 'rollback'],
+  ])('a retry after a rollback build failure (%s, %s)', async (host, command) => {
+    const retry = command === 'finish' ? finishUpdate : rollbackUpdate;
+    const startedByHand = host !== 'never restarted';
     const fixture = createForkFixture();
+    const breaker = path.join(fixture.install, 'data', 'circuit-breaker.json');
+    if (host === 'restarted then crashed') fs.writeFileSync(breaker, '{"attempt":1}');
     previousUpdateDir = process.env.NANOCLAW_UPDATE_DIR;
     process.env.NANOCLAW_UPDATE_DIR = temp('nanoclaw-update-state-');
     const { runtime, events } = fakeRuntime(fixture.install, { health: [!startedByHand] });
@@ -2034,9 +2051,14 @@ describe('update-nanoclaw transaction end to end', () => {
     failBuild = false;
 
     const detect = runtime.detectService;
-    runtime.detectService = (root) => ({ ...detect(root), active: startedByHand });
+    runtime.detectService = (root) => ({ ...detect(root), active: host === 'running' });
     const db = path.join(fixture.install, 'data', 'v2.db');
     fs.writeFileSync(db, 'written-after-the-failed-rollback');
+    // A clean shutdown removes the breaker. A crash can leave an existing file overwritten.
+    if (host === 'restarted then stopped' || host === 'restarted then crashed') {
+      await simulateManualRestart(fixture.install, host === 'restarted then crashed');
+      expect(summarizeState(loadState(fixture.install, state.id)).rollback).toBeUndefined();
+    }
     const before = events.length;
     if (startedByHand) {
       await expect(retry(fixture.install, state.id, runtime)).rejects.toThrow('NanoClaw has run since');
@@ -2044,6 +2066,7 @@ describe('update-nanoclaw transaction end to end', () => {
       expect(loadState(fixture.install, state.id).targetHead).toBe(state.targetHead);
       expect(fs.readFileSync(db, 'utf8')).toBe('written-after-the-failed-rollback');
       expect(loadState(fixture.install, state.id).snapshotStale).toBe(true);
+      expect(summarizeState(loadState(fixture.install, state.id)).rollback).toBeUndefined();
     } else {
       const done = await retry(fixture.install, state.id, runtime);
       expect(done.phase).toBe('rolled-back');
@@ -2052,11 +2075,12 @@ describe('update-nanoclaw transaction end to end', () => {
   });
 
   it.each([
-    ['stopped by the first attempt', true],
-    ['not running before the update', false],
+    ['stopped by the first attempt', true, false],
+    ['not running before the update', false, false],
+    ['started and stopped by hand', true, true],
   ])(
-    "a retry that fails before its own snapshot restores the earlier attempt's copy when the service stayed down (%s)",
-    async (_, wasRunning) => {
+    'a failed cutover retry restores the prior snapshot only if the service stayed down (%s)',
+    async (_, wasRunning, restarted) => {
       const fixture = createForkFixture();
       previousUpdateDir = process.env.NANOCLAW_UPDATE_DIR;
       process.env.NANOCLAW_UPDATE_DIR = temp('nanoclaw-update-state-');
@@ -2076,9 +2100,9 @@ describe('update-nanoclaw transaction end to end', () => {
       await expect(cutoverUpdate(fixture.install, state.id, runtime)).rejects.toThrow('old build failed');
       expect(loadState(fixture.install, state.id).snapshotStale).toBeUndefined();
 
-      // The failed rollback left the live copy half restored.
       const db = path.join(fixture.install, 'data/v2.db');
-      fs.writeFileSync(db, 'half-restored');
+      fs.writeFileSync(db, restarted ? 'new messages' : 'half-restored');
+      if (restarted) await simulateManualRestart(fixture.install);
 
       // Second cutover: nothing runs, and the disk fills while the snapshot is copied.
       runtime.detectService = (root) => ({ ...detect(root), active: false });
@@ -2098,6 +2122,12 @@ describe('update-nanoclaw transaction end to end', () => {
         await expect(cutoverUpdate(fixture.install, state.id, runtime)).rejects.toThrow('ENOSPC');
       } finally {
         vi.restoreAllMocks();
+      }
+      if (restarted) {
+        expect(events.slice(before)).not.toContain('gateways restarted');
+        expect(fs.readFileSync(db, 'utf8')).toBe('new messages');
+        expect(loadState(fixture.install, state.id).snapshotStale).toBe(true);
+        return;
       }
       // The earlier copy is still current: restore it, rebuild, and start the
       // old service if it ran before the update.

@@ -75,6 +75,8 @@ export interface UpdateState {
    * again, or a cutover finds it running; cleared by the next snapshot.
    */
   snapshotStale?: boolean;
+  /** Startup evidence captured when rollback hands control back to the operator. */
+  rollbackDataStamp?: string;
   validation?: string[];
   /** Snapshot size against free space, measured at the end of validate. Dropped when cutover starts its own checks. */
   snapshotSpace?: SnapshotSpaceReport;
@@ -1089,6 +1091,34 @@ function manualRecovery(err: unknown, restored: boolean, state: UpdateState, run
   ].join('\n');
 }
 
+// The startup breaker predates the updater. Hosts write it before opening the DB.
+// Clean shutdown removes it, but the directory change survives. Also check the
+// file itself for a crash after overwriting an existing breaker. Other changes
+// to directory entries conservatively invalidate the snapshot too.
+function rollbackDataStamp(root: string): string | undefined {
+  try {
+    const data = path.join(root, 'data');
+    return [data, path.join(data, 'circuit-breaker.json')]
+      .map((file) => {
+        const stat = fs.statSync(file, { bigint: true, throwIfNoEntry: false });
+        return stat ? `${stat.dev}:${stat.ino}:${stat.ctimeNs}:${stat.size}` : 'absent';
+      })
+      .join('/');
+  } catch {
+    // An unreadable directory cannot establish that the service stayed down.
+    return undefined;
+  }
+}
+
+function recordStoppedRollback(state: UpdateState): void {
+  state.rollbackDataStamp = rollbackDataStamp(state.projectRoot);
+  if (!state.rollbackDataStamp) state.snapshotStale = true;
+}
+
+function rollbackDataChanged(state: UpdateState): boolean {
+  return state.rollbackDataStamp !== undefined && state.rollbackDataStamp !== rollbackDataStamp(state.projectRoot);
+}
+
 const STALE_SNAPSHOT =
   'NanoClaw has run since the snapshot of this update was taken. ' +
   'Restoring it would replace newer data, so nothing was changed. ' +
@@ -1101,9 +1131,10 @@ function assertSnapshotFresh(state: UpdateState, runtime: UpdateRuntime): Servic
   // NanoClaw by hand. Running on the old code again, it has written since the snapshot.
   // With no commit to move back to, the head says nothing about that.
   if (
-    (running.active || running.transitional) &&
-    state.targetHead !== state.originalHead &&
-    git(runtime, state.projectRoot, ['rev-parse', 'HEAD']) === state.originalHead
+    rollbackDataChanged(state) ||
+    ((running.active || running.transitional) &&
+      state.targetHead !== state.originalHead &&
+      git(runtime, state.projectRoot, ['rev-parse', 'HEAD']) === state.originalHead)
   ) {
     state.snapshotStale = true;
     try {
@@ -1146,12 +1177,20 @@ async function rollbackLocal(state: UpdateState, runtime: UpdateRuntime): Promis
     runtime.restartGateways(state.projectRoot);
     installAndBuild(state.projectRoot, state, runtime);
   } catch (err) {
-    throw new Error(manualRecovery(err, restored, state, runtime));
+    recordStoppedRollback(state);
+    const recovery = manualRecovery(err, restored, state, runtime);
+    try {
+      saveState(state);
+    } catch {
+      throw new Error(`${recovery}\nCould not save rollback state. Do not retry this update after starting NanoClaw.`);
+    }
+    throw new Error(recovery);
   }
   if (state.service?.active) {
     // Once the old service runs again the snapshot is out of date (#4605).
     // Saved first, so a controller killed during the health check leaves it marked.
     state.snapshotStale = true;
+    state.rollbackDataStamp = undefined;
     try {
       saveState(state);
     } catch {
@@ -1162,6 +1201,8 @@ async function rollbackLocal(state: UpdateState, runtime: UpdateRuntime): Promis
     if (!(await runtime.verifyHealth(state.service, state.projectRoot))) {
       throw new Error('Rollback restored code and state, but the previous service failed health verification');
     }
+  } else {
+    recordStoppedRollback(state);
   }
   state.phase = 'rolled-back';
   state.completedAt = new Date().toISOString();
@@ -1242,7 +1283,9 @@ async function cutoverLocked(projectRoot: string, id: string, runtime: UpdateRun
   state.service = resumed ? { ...state.service!, pid: undefined } : detected;
   // An earlier attempt's snapshot stays the rollback point only while the
   // service has been down since it was taken. Running now, it is out of date.
-  if (state.snapshot && (detected.active || detected.transitional)) state.snapshotStale = true;
+  if (state.snapshot && (detected.active || detected.transitional || rollbackDataChanged(state))) {
+    state.snapshotStale = true;
+  }
   state.serviceStopped = true;
   // Saved before the stop, so a killed attempt leaves the handle for its retry.
   saveState(state);
@@ -1261,6 +1304,7 @@ async function cutoverLocked(projectRoot: string, id: string, runtime: UpdateRun
     await runtime.drainContainers(state.projectRoot);
     state.snapshot = createSnapshot(state);
     state.snapshotStale = undefined;
+    state.rollbackDataStamp = undefined;
     saveState(state);
     git(runtime, state.projectRoot, ['reset', '--hard', state.targetHead]);
     // From the live checkout, now exactly the validated commit, and before
@@ -1480,7 +1524,7 @@ export function summarizeState(state: UpdateState): Record<string, unknown> {
     snapshotSpace: state.snapshotSpace,
     lastError: state.lastError,
     rollback:
-      state.snapshot && !state.snapshotStale
+      state.snapshot && !state.snapshotStale && !rollbackDataChanged(state)
         ? `pnpm exec tsx scripts/update-nanoclaw.ts rollback --id ${state.id}`
         : undefined,
   };

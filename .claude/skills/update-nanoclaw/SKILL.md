@@ -288,7 +288,9 @@ pnpm exec tsx scripts/update-nanoclaw.ts rollback --id "$id"
 ```
 
 Once a rollback or a failed attempt has started the old service again, the
-controller refuses a further rollback: the snapshot is older than the live data.
+controller refuses a further rollback. After a failed rollback, even a manual
+start followed by a stop can leave newer data. Changes to entries directly
+under `data/` can also trigger this safeguard while the service is down.
 `status` then shows no rollback command. Keep the live data and run the update
 again.
 
