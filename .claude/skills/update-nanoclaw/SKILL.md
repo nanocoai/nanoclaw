@@ -1,282 +1,302 @@
 ---
 name: update-nanoclaw
-description: Efficiently bring upstream NanoClaw updates into a customized install, with preview, selective cherry-pick, and low token usage.
+description: Transactionally update a customized NanoClaw checkout from official upstream without exposing live mounted source, with fork-safe skill refresh, mutable-state snapshots, migration gates, exact-code upgrade markers, detected service restart, health verification, and automatic local rollback. Use for routine merge, rebase, or selective upstream updates.
 ---
 
-# About
+# Update NanoClaw
 
-Your NanoClaw fork drifts from upstream as you customize it. This skill pulls upstream changes into your install without losing your modifications.
+Update a customized install through an isolated, resumable transaction. The
+live checkout is not touched until the staged result has passed validation.
 
-Run `/update-nanoclaw` in Claude Code.
+Use ordinary conversation for decisions and confirmations. Do not depend on
+Claude Code, Codex, OpenCode, or any provider-specific question/skill tool.
 
-## How it works
+## Safety contract
 
-**Preflight**: checks for clean working tree (`git status --porcelain`). If `upstream` remote is missing, asks you for the URL (defaults to `https://github.com/nanocoai/nanoclaw.git`) and adds it. Detects the upstream branch name (`main` or `master`).
+- Require a clean live checkout.
+- Stage Git integration, dependency installation, installed-skill refresh, and
+  tests in a separate worktree.
+- Resolve registry branches from the remote that actually carries them.
+- Stop the detected service and drain this install's active containers before
+  changing source mounted into agent containers.
+- Snapshot `.env`, `data/`, `groups/`, `store/`, and manual-service state before
+  cutover. Sockets and other ephemeral special files are intentionally omitted.
+- Gate every breaking migration and external version-pin move.
+- Stamp the exact Git commit/tree only after all required work succeeds.
+- Restart through the detected launchd, user-systemd, system-systemd, or nohup
+  mode; require process state, `data/ncl.sock`, and `bin/ncl groups list`.
+- Refuse cutover while an unmanaged `pnpm dev`/Node host is running. Stop that
+  process explicitly, update offline, then start it again manually.
+- On build or health failure, restore Git and the mutable-state snapshot, rebuild
+  the previous image, restart the previous service, and health-check it.
 
-**Backup**: creates a timestamped backup branch and tag (`backup/pre-update-<hash>-<timestamp>`, `pre-update-<hash>-<timestamp>`) before touching anything. Safe to run multiple times.
+## 1. Load the newest controller without changing the live tree
 
-**Preview**: runs `git log` and `git diff` against the merge base to show upstream changes since your last sync. Groups changed files into categories:
-- **Skills** (`.claude/skills/`): unlikely to conflict unless you edited an upstream skill
-- **Host source** (`src/`): may conflict if you modified the same files
-- **Container** (`container/`): triggers container rebuild
-- **Build/config** (`package.json`, `pnpm-lock.yaml`, `tsconfig*.json`): lockfile changes trigger dep install
+Confirm the live tree is clean:
 
-**Update paths** (you pick one):
-- `merge` (default): `git merge upstream/<branch>`. Resolves all conflicts in one pass.
-- `cherry-pick`: `git cherry-pick <hashes>`. Pull in only the commits you want.
-- `rebase`: `git rebase upstream/<branch>`. Linear history, but conflicts resolve per-commit.
-- `abort`: just view the changelog, change nothing.
-
-**Conflict preview**: before merging, runs a dry-run (`git merge --no-commit --no-ff`) to show which files would conflict. You can still abort at this point.
-
-**Conflict resolution**: opens only conflicted files, resolves the conflict markers, keeps your local customizations intact.
-
-**Validation**: runs `pnpm run build` and `pnpm test`. If container files changed, also runs the container typecheck and `./container/build.sh`.
-
-**Breaking changes check**: after validation, reads CHANGELOG.md for any `[BREAKING]` entries introduced by the update. If found, shows each breaking change and offers to run the recommended skill to migrate.
-
-## Rollback
-
-The backup tag is printed at the end of each run:
-```
-git reset --hard pre-update-<hash>-<timestamp>
+```bash
+git status --porcelain
 ```
 
-Backup branch `backup/pre-update-<hash>-<timestamp>` also exists.
+Stop if it prints anything. Setup commits the files it applies as
+`setup: apply <skill>` commits unless `NANOCLAW_SETUP_COMMIT=0` was set.
+Treat anything left as part of the install: show it, ask the user to commit it
+as a local customization, then re-check. Never stash it, since the updater
+discovers installed skills from these files.
 
-## Token usage
+Use the official remote if one already exists. Otherwise add it as `upstream`:
 
-Only opens files with actual conflicts. Uses `git log`, `git diff`, and `git status` for everything else. Does not scan or refactor unrelated code.
+```bash
+if git remote get-url upstream >/dev/null 2>&1; then
+  upstream_remote=upstream
+elif git remote get-url origin 2>/dev/null | grep -Eq '(^|[:/])nanocoai/nanoclaw(.git)?$'; then
+  upstream_remote=origin
+else
+  git remote add upstream https://github.com/nanocoai/nanoclaw.git
+  upstream_remote=upstream
+fi
+git fetch "$upstream_remote" --prune
+```
 
----
+Select `main` when present, otherwise `master`:
 
-# Goal
-Help a user with a customized NanoClaw install safely incorporate upstream changes without a fresh reinstall and without blowing tokens.
+```bash
+if git show-ref --verify --quiet "refs/remotes/$upstream_remote/main"; then
+  upstream_ref="$upstream_remote/main"
+elif git show-ref --verify --quiet "refs/remotes/$upstream_remote/master"; then
+  upstream_ref="$upstream_remote/master"
+else
+  echo "Official remote has neither main nor master" >&2
+  exit 1
+fi
+```
 
-# Operating principles
-- Never proceed with a dirty working tree.
-- Always create a rollback point (backup branch + tag) before touching anything.
-- Prefer git-native operations (fetch, merge, cherry-pick). Do not manually rewrite files except conflict markers.
-- Default to MERGE (one-pass conflict resolution). Offer REBASE as an explicit option.
-- Keep token usage low: rely on `git status`, `git log`, `git diff`, and open only conflicted files.
+Materialize the newest controller from that ref. This is the self-update seam:
+an older local skill still executes the newest safety code before any mutation.
+The controller always comes from `main`; the ref it merges follows the channel
+(step 2).
 
-# Step 0: Preflight (stop early if unsafe)
-Run:
-- `git status --porcelain`
-If output is non-empty:
-- Tell the user to commit or stash first, then stop.
+```bash
+# pwd -P: on macOS mktemp returns a path through the /var symlink, and a
+# symlinked argv defeats Node's import.meta main-module guard — the controller
+# then exits 0 having done NOTHING. Canonicalize before use.
+controller_dir="$(cd "$(mktemp -d)" && pwd -P)"
+# Extract all of scripts/, not a hand-listed subset. These paths are a
+# contract: older copies of this skill extract exactly them from the newest
+# ref, so the controller must load from them alone, with no node_modules.
+# scripts/update/controller-archive.test.ts enforces it.
+git archive "$upstream_ref" scripts src/install-slug.ts | tar -x -C "$controller_dir"
+```
 
-Confirm remotes:
-- `git remote -v`
-If `upstream` is missing:
-- Ask the user for the upstream repo URL (default: `https://github.com/nanocoai/nanoclaw.git`).
-- Add it: `git remote add upstream <user-provided-url>`
-- Then: `git fetch upstream --prune`
+## 2. Choose the channel, the Git strategy, and prepare
 
-Determine the upstream branch name:
-- `git branch -r | grep upstream/`
-- If `upstream/main` exists, use `main`.
-- If only `upstream/master` exists, use `master`.
-- Otherwise, ask the user which branch to use.
-- Store this as UPSTREAM_BRANCH for all subsequent commands. Every command below that references `upstream/main` should use `upstream/$UPSTREAM_BRANCH` instead.
+Channels (`NANOCLAW_UPDATE_CHANNEL` in `.env`; `--channel <name>` overrides it
+once): `stable` (default) = newest annotated `vX.Y.Z` tag; `beta` = newest
+`-beta.N` or `-rc.N` if newer than stable (beta.N < rc.N < the release);
+`edge` = upstream `main`. Change the default only
+with `set-channel` (below), never by editing `.env`.
 
-Fetch:
-- `git fetch upstream --prune`
+Default to `merge`. Use `rebase` only when the user explicitly wants linear
+history. Use `cherry-pick` only with an explicit comma-separated commit list.
 
-# Step 1: Create a safety net
-Capture current state:
-- `HASH=$(git rev-parse --short HEAD)`
-- `TIMESTAMP=$(date +%Y%m%d-%H%M%S)`
+```bash
+pnpm exec tsx "$controller_dir/scripts/update-nanoclaw.ts" prepare \
+  --project-root "$PWD" --remote "$upstream_remote" --strategy merge
+```
 
-Create backup branch and tag (using timestamp to avoid collisions on retry):
-- `git branch backup/pre-update-$HASH-$TIMESTAMP`
-- `git tag pre-update-$HASH-$TIMESTAMP`
+The JSON result is `nanoclaw-update/v1`. Record its `id`, `stageRoot`, backup
+branch/tag, changed files, and requirements. The live `HEAD` is still unchanged.
+Tell the user the `channel` and `upstreamRef`. Then:
 
-Save the tag name for later reference in the summary and rollback instructions.
+- **Nothing new** (stable/beta, `phase: prepared`, `targetHead` equals
+  `originalHead`): say "Already on the newest release (vX.Y.Z)", still run
+  step 3 (it refreshes installed skills), and `abandon` if `targetHead` is
+  still unchanged.
+- **Error `code: ahead-of-release`** (nothing staged): ask once, "This install
+  is newer than the latest release, `<tag>`. Keep getting the newest code from
+  `main` (edge), or switch to releases and wait for the next one (stable)?"
+  Save the answer, then on edge re-run `prepare` with `--channel edge`; on
+  stable stop, as there is nothing to update until the next release:
 
-# Step 2: Preview what upstream changed (no edits yet)
-Compute common base:
-- `BASE=$(git merge-base HEAD upstream/$UPSTREAM_BRANCH)`
-
-Show upstream commits since BASE:
-- `git log --oneline $BASE..upstream/$UPSTREAM_BRANCH`
-
-Show local commits since BASE (custom drift):
-- `git log --oneline $BASE..HEAD`
-
-Show file-level impact from upstream:
-- `git diff --name-only $BASE..upstream/$UPSTREAM_BRANCH`
-
-Bucket the upstream changed files:
-- **Skills** (`.claude/skills/`): unlikely to conflict unless the user edited an upstream skill
-- **Host source** (`src/`): may conflict if user modified the same files
-- **Container** (`container/`): triggers container rebuild (+ typecheck if `agent-runner/src/` changed)
-- **Build/config** (`package.json`, `pnpm-lock.yaml`, `tsconfig*.json`): lockfile changes trigger dep install
-- **Other**: docs, tests, setup scripts, misc
-
-**Large drift check:** If the upstream commit count and age suggest the user has a lot of catching up to do, mention that `/migrate-nanoclaw` might be a better fit — it extracts customizations and reapplies them on clean upstream instead of merging. Offer it as an option but don't push.
-
-Present these buckets to the user and ask them to choose one path using AskUserQuestion:
-- A) **Full update**: merge all upstream changes
-- B) **Selective update**: cherry-pick specific upstream commits
-- C) **Abort**: they only wanted the preview
-- D) **Rebase mode**: advanced, linear history (warn: resolves conflicts per-commit)
-
-If Abort: stop here.
-
-# Step 3: Conflict preview (before committing anything)
-If Full update or Rebase:
-- Dry-run merge to preview conflicts. Run these as a single chained command so the abort always executes:
+  ```bash
+  pnpm exec tsx "$controller_dir/scripts/update-nanoclaw.ts" set-channel \
+    --project-root "$PWD" --channel edge   # or stable
   ```
-  git merge --no-commit --no-ff upstream/$UPSTREAM_BRANCH; git diff --name-only --diff-filter=U; git merge --abort
-  ```
-- If conflicts were listed: show them and ask user if they want to proceed.
-- If no conflicts: tell user it is clean and proceed.
 
-# Step 4A: Full update (MERGE, default)
-Run:
-- `git merge upstream/$UPSTREAM_BRANCH --no-edit`
+If `phase` is `conflict`, resolve conflicts only inside `stageRoot`, preserving
+intentional local customizations. Complete the merge/rebase/cherry-pick there,
+commit it, then run:
 
-If conflicts occur:
-- Run `git status` and identify conflicted files.
-- For each conflicted file:
-  - Open the file.
-  - Resolve only conflict markers.
-  - Preserve intentional local customizations.
-  - Incorporate upstream fixes/improvements.
-  - Do not refactor surrounding code.
-  - `git add <file>`
-- When all resolved:
-  - If merge did not auto-commit: `git commit --no-edit`
-
-# Step 4B: Selective update (CHERRY-PICK)
-If user chose Selective:
-- Recompute BASE if needed: `BASE=$(git merge-base HEAD upstream/$UPSTREAM_BRANCH)`
-- Show commit list again: `git log --oneline $BASE..upstream/$UPSTREAM_BRANCH`
-- Ask user which commit hashes they want.
-- Apply: `git cherry-pick <hash1> <hash2> ...`
-
-If conflicts during cherry-pick:
-- Resolve only conflict markers, then:
-  - `git add <file>`
-  - `git cherry-pick --continue`
-If user wants to stop:
-  - `git cherry-pick --abort`
-
-# Step 4C: Rebase (only if user explicitly chose option D)
-Run:
-- `git rebase upstream/$UPSTREAM_BRANCH`
-
-If conflicts:
-- Resolve conflict markers only, then:
-  - `git add <file>`
-  - `git rebase --continue`
-If it gets messy (more than 3 rounds of conflicts):
-  - `git rebase --abort`
-  - Recommend merge instead.
-
-# Step 4.5: Install dependencies (if lockfiles changed)
-Check if the merge changed any lockfiles or package manifests:
-- `git diff <backup-tag-from-step-1>..HEAD --name-only | grep -E '^(pnpm-lock\.yaml|package\.json)$'`
-  - If matched: `pnpm install`
-- `git diff <backup-tag-from-step-1>..HEAD --name-only | grep -E '^container/agent-runner/(bun\.lock|package\.json)$'`
-  - If matched AND `command -v bun` succeeds: `cd container/agent-runner && bun install`
-  - If bun is not installed on the host, skip — container deps will be installed during `./container/build.sh`
-
-Skip this step if neither lockfile changed.
-
-# Step 5: Validation
-Check which areas changed to determine what to validate:
-- `CHANGED_FILES=$(git diff --name-only <backup-tag-from-step-1>..HEAD)`
-
-**Host build** (always):
-- `pnpm run build`
-- `pnpm test` (do not fail the flow if tests are not configured)
-
-**Container typecheck** (only if `container/agent-runner/src/` files are in CHANGED_FILES AND bun types are available):
-- Check: `pnpm exec tsc -p container/agent-runner/tsconfig.json --noEmit`
-- If this fails because bun types are missing (`Cannot find type definition file for 'bun'`), skip with a note — type errors will surface at container runtime instead
-
-**Container image rebuild** (only if any `container/` files are in CHANGED_FILES):
-- `./container/build.sh`
-
-If build fails:
-- Show the error.
-- Only fix issues clearly caused by the merge (missing imports, type mismatches from merged code).
-- Do not refactor unrelated code.
-- If unclear, ask the user before making changes.
-
-# Step 6: Breaking changes check
-After validation succeeds, check if the update introduced any breaking changes.
-
-Determine which CHANGELOG entries are new by diffing against the backup tag:
-- `git diff <backup-tag-from-step-1>..HEAD -- CHANGELOG.md`
-
-Parse the diff output for lines that contain `[BREAKING]` anywhere in the line. Each such line is one breaking change entry. The format is:
-```
-[BREAKING] <description>. Run `/<skill-name>` to <action>.
+```bash
+pnpm exec tsx "$controller_dir/scripts/update-nanoclaw.ts" resume \
+  --project-root "$PWD" --id "$id"
 ```
 
-If no `[BREAKING]` lines are found:
-- Skip this step silently. Proceed to Step 7 (skill updates check).
+Never merge a lockfile (`pnpm-lock.yaml`, `container/agent-runner/bun.lock`)
+by hand. With `merge`, `prepare` regenerates them itself when they are the only
+conflicts (listed under `regeneratedLockfiles`): it starts from upstream's
+lockfile, so a version pinned only in the local lockfile, not in
+`package.json`, becomes upstream's. Tell the user. If other files conflict too,
+resolve and `git add` those, leave the lockfiles alone, and run `resume`
+without committing: it regenerates the lockfiles and commits the merge. With
+`rebase` or `cherry-pick`, check out upstream's copy (`--ours` during a rebase,
+`--theirs` in a cherry-pick), run `pnpm install --lockfile-only` (or
+`bun install --lockfile-only` in `container/agent-runner`), and add it.
 
-If one or more `[BREAKING]` lines are found:
-- Display a warning header to the user: "This update includes breaking changes that may require action:"
-- For each breaking change, display the full description.
-- Collect all skill names referenced in the breaking change entries (the `/<skill-name>` part).
-- Use AskUserQuestion to ask the user which migration skills they want to run now. Options:
-  - One option per referenced skill (e.g., "Run /add-whatsapp to re-add WhatsApp channel")
-  - "Skip — I'll handle these manually"
-- Set `multiSelect: true` so the user can pick multiple skills if there are several breaking changes.
-- For each skill the user selects, invoke it using the Skill tool.
-- After all selected skills complete (or if user chose Skip), proceed to Step 7 (skill updates check).
+Run every transaction command from `$controller_dir`, not from `stageRoot`: a
+cherry-pick stage can still hold the old controller. If `$controller_dir` is
+gone (a reboot clears temp directories), recreate it with the step 1 commands
+without fetching again.
 
-# Step 7: Check for skill and channel/provider updates
+Show the user the upstream commits, changed-file buckets, requirements, and any
+resolved conflicts. To stop with no live mutation:
 
-## 7a: Skill branches
-Check if skills are distributed as branches in this repo:
-- `git branch -r --list 'upstream/skill/*'`
+```bash
+pnpm exec tsx "$controller_dir/scripts/update-nanoclaw.ts" abandon \
+  --project-root "$PWD" --id "$id"
+```
 
-If any `upstream/skill/*` branches exist:
-- Use AskUserQuestion to ask: "Upstream has skill branches. Would you like to check for skill updates?"
-  - Option 1: "Yes, check for updates" (description: "Runs /update-skills to check for and apply skill branch updates")
-  - Option 2: "No, skip" (description: "You can run /update-skills later any time")
-- If user selects yes, invoke `/update-skills` using the Skill tool.
+## 3. Validate the staged result
 
-## 7b: Channel and provider updates
-Detect installed channels by reading `src/channels/index.ts` and collecting all `import './<name>.js';` lines (excluding `cli`). For providers, check `src/providers/index.ts` the same way.
+```bash
+pnpm exec tsx "$controller_dir/scripts/update-nanoclaw.ts" validate \
+  --project-root "$PWD" --id "$id"
+```
 
-If any channels/providers are installed AND `upstream/channels` or `upstream/providers` branches exist:
-- List the installed channels/providers.
-- Use AskUserQuestion to ask: "Would you like to update your installed channels/providers? Re-running `/add-<name>` is safe — it only updates code files, credentials and wiring are untouched."
-  - One option per installed channel/provider (e.g., "Update Slack (/add-slack)")
-  - "Skip — I'll update them later"
-  - Set `multiSelect: true`
-- For each selected option, invoke the corresponding `/add-<channel>` or `/add-<provider>` skill.
+Validation performs a fork-safe structured refresh of every installed channel
+and provider, and of the selected gateway when gateway core or that gateway's
+own skill changed. On a skill-only change, a gateway it cannot resolve is
+skipped and named in the validation checks. It commits refreshed payloads in
+the staging branch, installs frozen dependencies, runs the host build and full
+host tests, and, when `container/agent-runner` changed, installs its
+dependencies and typechecks it. That leg uses host Bun, or else the exact Bun
+version pinned by `container/Dockerfile` through pnpm. If neither can run, the
+update is not blocked, but the validation checks say the agent-runner source
+was NOT typechecked and why; tell the user. A provider skill that declares
+Bun dependencies does not require Bun on the host: refresh runs the exact Bun
+version pinned by `container/Dockerfile` through pnpm. Any selected skill
+refresh or validation failure blocks cutover and the completion stamp.
 
-If no channels/providers are installed, skip silently.
+A refresh failure names each failed skill and its error, shortened. The full
+text is under `skillRefresh` in:
 
-Proceed to Step 8.
+```bash
+pnpm exec tsx "$controller_dir/scripts/update-nanoclaw.ts" status \
+  --project-root "$PWD" --id "$id"
+```
 
-# Step 8: Summary + rollback instructions
-Show:
-- Backup tag: the tag name created in Step 1
-- New HEAD: `git rev-parse --short HEAD`
-- Upstream HEAD: `git rev-parse --short upstream/$UPSTREAM_BRANCH`
-- Conflicts resolved (list files, if any)
-- Breaking changes applied (list skills run, if any)
-- Remaining local diff vs upstream: `git diff --name-only upstream/$UPSTREAM_BRANCH..HEAD`
+Fix only failures caused by the staged update, inside `stageRoot`, commit the
+fix, and re-run validation. Do not mutate the live checkout to repair staging.
 
-Tell the user:
-- To rollback: `git reset --hard <backup-tag-from-step-1>`
-- Backup branch also exists: `backup/pre-update-<HASH>-<TIMESTAMP>`
-- Restart the service to apply changes. The unit/label names are per-install — derive them with `setup/lib/install-slug.sh`. Run from your NanoClaw project root:
-  - **macOS (Darwin)**: `source setup/lib/install-slug.sh && launchctl kickstart -k gui/$(id -u)/$(launchd_label)`
-  - **Linux**: `source setup/lib/install-slug.sh && systemctl --user restart $(systemd_unit)` (or, if you want to confirm the unit name first: `systemctl --user list-units --type=service | grep "$(. setup/lib/install-slug.sh && systemd_unit)"`)
-  - **Manual** (no service found): restart `pnpm run dev`
+## 4. Confirm and cut over
 
+Before downtime, show the exact changed files, required migrations, detected
+backup tag, rollback command, and validate's `snapshotSpace.summary`. When
+`snapshotSpace.fits` is false, cutover refuses, with NanoClaw still running:
+with `neededBytes` set, help free space first; without it, the measure itself
+failed, so fix the cause the summary names. Ask for one confirmation to begin
+cutover.
 
-## Diagnostics
+```bash
+pnpm exec tsx "$controller_dir/scripts/update-nanoclaw.ts" cutover \
+  --project-root "$PWD" --id "$id"
+```
 
-1. Use the Read tool to read `.claude/skills/update-nanoclaw/diagnostics.md`.
-2. Follow every step in that file before finishing.
+Cutover stops the detected service, then stops this install's labeled agent
+containers (an agent mid-turn loses that turn; wait for a quiet moment if that
+matters), snapshots mutable state, resets the live branch to the
+validated target, installs frozen dependencies, builds the host, and updates
+the agent image when `container/` changed. Hardened-image installs use `pull`;
+local-image installs build locally. The service remains stopped while required
+migrations are pending.
+
+## 5. Complete every requirement
+
+Process requirements one at a time.
+
+- For a referenced local guide, read it from the cut-over checkout and follow
+  its detect, fix, verify, and rollback sections.
+- For a referenced `/<skill>`, read that skill's current `SKILL.md` and follow
+  it directly. Do not require a harness-specific skill invocation feature.
+- For OneCLI pin moves, follow `docs/onecli-upgrades.md`; record the exact old
+  version or rollback command because OneCLI is outside the Git snapshot.
+
+If a migration intentionally changes tracked files, review and commit those
+changes before acknowledging it. Finish refuses a dirty cut-over checkout.
+
+After verification, acknowledge the requirement:
+
+```bash
+pnpm exec tsx "$controller_dir/scripts/update-nanoclaw.ts" ack \
+  --project-root "$PWD" --id "$id" \
+  --requirement "$requirement_id" --status succeeded
+```
+
+For an external component, also pass a concise exact rollback instruction:
+
+```bash
+... ack ... --rollback "restore onecli-gateway to <old-version>"
+```
+
+Use `--status failed` when verification fails. A pending or failed requirement
+blocks finish; never offer “restart anyway.” The state snapshot is the recovery
+path for forward local migrations.
+
+## 6. Finish and health-check
+
+```bash
+pnpm exec tsx "$controller_dir/scripts/update-nanoclaw.ts" finish \
+  --project-root "$PWD" --id "$id"
+```
+
+Finish stamps the exact version/commit/tree, restarts the service mode detected
+before cutover, and waits for the process, CLI socket, and a real CLI request.
+Only `phase: complete` is success.
+
+After success, remove the staging worktree and its temporary branch from the
+live checkout. This keeps the backup branch/tag and mutable snapshot intact for
+rollback:
+
+```bash
+pnpm exec tsx scripts/update-nanoclaw.ts cleanup --id "$id"
+```
+
+If health fails, the controller restores the previous Git commit and mutable
+state, rebuilds the previous image, restarts the old service, and verifies it.
+If an external component was changed, also execute the recorded external
+rollback instruction and verify that component; Git cannot restore it.
+
+## 7. Report and retain one rollback point
+
+Report:
+
+- transaction id and final phase;
+- old, target, and official upstream commits;
+- backup branch/tag and mutable snapshot location;
+- conflicts resolved;
+- registry remotes and refreshed skills;
+- validation and image result;
+- completed migrations and external rollback instructions;
+- detected service mode and health result; and
+- remaining diff from official upstream.
+
+Manual rollback remains available while the snapshot is retained:
+
+```bash
+pnpm exec tsx scripts/update-nanoclaw.ts rollback --id "$id"
+```
+
+Do not describe the Git tag alone as full rollback. The transaction snapshot is
+what restores SQLite and other mutable local state. Keep the newest successful
+transaction until the next update completes. Then preview older terminal
+transactions that are safe to prune:
+
+```bash
+pnpm exec tsx scripts/update-nanoclaw.ts prune --id "$id" --dry-run
+```
+
+Show the `removed` list and ask for confirmation. If confirmed, run the same
+command without `--dry-run`. Pruning keeps the selected transaction, every
+newer transaction, and every nonterminal transaction. It removes older terminal
+snapshots and their staging/backup Git references. Never delete transaction
+directories directly.
