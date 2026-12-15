@@ -40,6 +40,10 @@ jobs:
       - name: Format check
         run: pnpm run format:check
 
+      # Warnings do not fail this step; only rules set to "error" do.
+      - name: Lint
+        run: pnpm run lint
+
       - name: Typecheck host
         run: pnpm exec tsc --noEmit
 
