@@ -26,7 +26,7 @@ function which(cmd: string): string {
 }
 
 const BASH = which('bash');
-const TOOLS = ['bash', 'cp', 'grep', 'head', 'mkdir', 'sed', 'sleep', 'tail', 'wc'].map(
+const TOOLS = ['bash', 'cp', 'grep', 'head', 'mkdir', 'rm', 'sed', 'sleep', 'tail', 'wc'].map(
   (tool) => [tool, which(tool)] as const,
 );
 
@@ -142,9 +142,11 @@ describe('setup.sh install_deps', () => {
     );
 
   // Under setup.sh's own shell options, with the package.json it reads the pnpm pin from.
-  function installDeps(): { status: number | null; out: string } {
+  // `first` holds the folders node_use_patched put ahead of PATH.
+  function installDeps(first: string[] = []): { status: number | null; out: string } {
     fs.writeFileSync(path.join(tmp, 'package.json'), '{\n  "packageManager": "pnpm@10.0.0"\n}\n');
     return run(`set -euo pipefail
+PATH=${[...first, '$PATH'].join(':')}
 PROJECT_ROOT=${tmp}; LOG_FILE=${tmp}/boot.log; PLATFORM=linux NODE_OK=true
 log() { echo "$*" >> "$LOG_FILE"; }
 ${setupFunctions()}
@@ -167,7 +169,7 @@ echo "DEPS_OK=$DEPS_OK"`);
     fakeNode(localBin, OLDER);
     stub(localBin, 'pnpm', pnpmStub());
     installDeps();
-    expect(calls()).toEqual(['pnpm install node=v24.22.1']);
+    expect(calls()).toEqual(['pnpm --version node=v24.22.1', 'pnpm install node=v24.22.1']);
   });
 
   it('keeps the checked Node first when corepack puts its shim in ~/.local/bin', () => {
@@ -178,7 +180,7 @@ echo "DEPS_OK=$DEPS_OK"`);
     // A corepack that can only write where it is told to, as next to a root-owned node.
     stub(bin, 'corepack', `if [ "$2" = --install-directory ]; then cp -p ${shim}/pnpm "$3/pnpm"; fi`);
     installDeps();
-    expect(calls()).toEqual(['pnpm install node=v24.22.1']);
+    expect(calls()).toEqual(['pnpm --version node=v24.22.1', 'pnpm install node=v24.22.1']);
   });
 
   it('keeps the checked Node first when npm installs pnpm under ~/.local', () => {
@@ -381,6 +383,124 @@ echo "DEPS_OK=$DEPS_OK"`);
     const r = installDeps();
     expect(r.out).toContain('Could not install pnpm without root. Run this, then re-run setup:');
     expect(r.out).toContain('npm install -g pnpm@10.0.0 --prefix ~/.local');
+  });
+
+  describe('with a pnpm that cannot run', () => {
+    const KEYID = 'Internal Error: Cannot find matching keyid';
+    const shims = () => path.join(tmp, 'shims');
+    const stale = () => path.join(tmp, 'stale');
+
+    /** A pnpm that fails as corepack's shim does: by default one from a corepack too old for npm's signing key. */
+    function failingPnpm(dir: string, error = KEYID): string {
+      stub(dir, 'pnpm', `echo "failing pnpm $1" >> ${log}; echo "${error}" >&2; exit 1`);
+      return path.join(dir, 'pnpm');
+    }
+
+    /** A corepack whose `enable` copies `shim` next to itself, or to --install-directory. */
+    function corepackWriting(dir: string, shim: string, { nextToItself = true } = {}): void {
+      const plain = nextToItself
+        ? `cp -p ${shim} "\${0%/*}/pnpm"`
+        : 'echo "Error: EACCES: permission denied" >&2; exit 1';
+      stub(dir, 'corepack', `if [ "$2" = --install-directory ]; then cp -p ${shim} "$3/pnpm"; else ${plain}; fi`);
+    }
+
+    /** What install-node.sh leaves for a Node without corepack: ~/.local/bin/pnpm links to a pnpm npm has yet to install. */
+    function nodeenvNode(): void {
+      const nodeBin = path.join(home, 'node', 'bin');
+      stub(shims(), 'pnpm', pnpmStub());
+      fakeNode(localBin, '26.13.0');
+      fs.symlinkSync(path.join(nodeBin, 'pnpm'), path.join(localBin, 'pnpm'));
+      stub(
+        localBin,
+        'npm',
+        `case "$1" in install) mkdir -p ${nodeBin} && cp -p ${shims()}/pnpm ${nodeBin}/pnpm ;; config) echo ${home}/node ;; esac`,
+      );
+    }
+
+    it("takes back the shim an older Node's corepack wrote, and installs pnpm with npm", () => {
+      const usrLocal = path.join(tmp, 'usr-local', 'bin');
+      fakeNode(usrLocal, '20.19.5');
+      corepackWriting(usrLocal, failingPnpm(stale()));
+      nodeenvNode();
+      const r = installDeps([localBin, usrLocal]);
+      expect(r.out).toContain('DEPS_OK=true');
+      expect(calls()).toEqual(['failing pnpm --version', 'pnpm install node=v26.13.0']);
+      expect(fs.existsSync(path.join(usrLocal, 'pnpm'))).toBe(false);
+      expect(logged()).toContain(`${KEYID}\n`);
+    });
+
+    it('gets past a pnpm it did not write when npm puts one ahead of it, and leaves that pnpm alone', () => {
+      const usrLocal = path.join(tmp, 'usr-local', 'bin');
+      fakeNode(usrLocal, '20.19.5');
+      failingPnpm(usrLocal);
+      nodeenvNode();
+      const r = installDeps([localBin, usrLocal]);
+      expect(r.out).toContain('DEPS_OK=true');
+      expect(calls()).toEqual(['failing pnpm --version', 'pnpm --version node=v26.13.0', 'pnpm install node=v26.13.0']);
+      expect(fs.existsSync(path.join(usrLocal, 'pnpm'))).toBe(true);
+    });
+
+    it('names that pnpm when it still comes first after npm installs one behind it', () => {
+      fakeNode(bin, '24.22.1');
+      failingPnpm(bin);
+      stub(shims(), 'pnpm', pnpmStub());
+      stub(
+        bin,
+        'npm',
+        `[ "$1 $2 $4" = "install -g --prefix" ] && mkdir -p "$5/bin" && cp -p ${shims()}/pnpm "$5/bin/pnpm"`,
+      );
+      const r = installDeps();
+      expect(r.out).toContain(
+        `pnpm at ${bin}/pnpm cannot run:\n  ${KEYID}\nRemove it, or put a pnpm that works ahead of it on PATH, then re-run setup.\n`,
+      );
+      expect(r.out).toContain('DEPS_OK=false');
+      expect(calls()).toEqual(['failing pnpm --version']);
+      expect(fs.existsSync(path.join(bin, 'pnpm'))).toBe(true);
+      expect(fs.existsSync(path.join(localBin, 'pnpm'))).toBe(true);
+    });
+
+    it('takes back a shim that cannot run from ~/.local/bin, so a re-run does not find it first', () => {
+      const prefix = path.join(tmp, 'npm-prefix');
+      fakeNode(bin, '24.22.1');
+      corepackWriting(bin, failingPnpm(stale()), { nextToItself: false });
+      stub(shims(), 'pnpm', pnpmStub());
+      stub(
+        bin,
+        'npm',
+        `case "$1" in install) mkdir -p ${prefix}/bin && cp -p ${shims()}/pnpm ${prefix}/bin/pnpm ;; config) echo ${prefix} ;; esac`,
+      );
+      const r = installDeps();
+      expect(r.out).toContain('DEPS_OK=true');
+      expect(calls()).toEqual(['failing pnpm --version', 'pnpm install node=v24.22.1']);
+      expect(fs.existsSync(path.join(localBin, 'pnpm'))).toBe(false);
+    });
+
+    it('names corepack when the pnpm it gives cannot run and there is no npm', () => {
+      fakeNode(bin, '24.22.1');
+      corepackWriting(bin, failingPnpm(stale()));
+      const r = installDeps();
+      expect(r.out).toContain(
+        `Could not install pnpm: corepack at ${bin}/corepack gives a pnpm that cannot run:\n  ${KEYID}\nUpdate or remove that corepack, then re-run setup. Its full output is in ${tmp}/boot.log\n`,
+      );
+      expect(r.out).not.toContain('without root');
+      expect(r.out).toContain('DEPS_OK=false');
+    });
+
+    it.each([
+      ['signature', 'Internal Error: Signature does not match'],
+      ['checksum', 'Internal Error: Mismatch hashes. Expected abc, got def'],
+    ])("stops, and installs pnpm no other way, when corepack's download fails its %s check", (_, error) => {
+      fakeNode(bin, '24.22.1');
+      corepackWriting(bin, failingPnpm(stale(), error));
+      stub(bin, 'npm', `echo "npm $*" >> ${log}`);
+      const r = installDeps();
+      expect(r.out).toContain(
+        `Corepack refused the pnpm it downloaded: its signature or checksum did not verify:\n  ${error}\nCheck COREPACK_NPM_REGISTRY and any proxy between this machine and registry.npmjs.org, then re-run setup.\n`,
+      );
+      expect(r.out).toContain('DEPS_OK=false');
+      expect(calls()).toEqual(['failing pnpm --version']);
+      expect(fs.existsSync(path.join(bin, 'pnpm'))).toBe(true);
+    });
   });
 });
 
