@@ -58,11 +58,11 @@ Both paths end with Bun running the same source file from `/app/src/index.ts`.
 
 `.github/workflows/ci.yml` runs independent jobs side by side, so a failure in one does not stop the others:
 
-- **`checks`** installs host deps (`pnpm install --frozen-lockfile`) and container deps (`bun install --frozen-lockfile` in `container/agent-runner/`), then runs in order:
+- **`checks`** installs host deps (`pnpm install --frozen-lockfile`) and container deps (`bun install --frozen-lockfile` in `container/agent-runner/`), then runs these checks. Each one runs even when an earlier one failed, so one run reports every problem:
   1. `pnpm run format:check`
-  2. `pnpm run lint` (ESLint over `src/`; rules set to `error` fail the run, warnings do not)
-  3. `pnpm exec tsc --noEmit` (host typecheck)
-  4. `pnpm exec tsc -p container/agent-runner/tsconfig.json --noEmit` (container typecheck)
+  2. `pnpm exec tsc --noEmit` (host typecheck)
+  3. `pnpm exec tsc -p container/agent-runner/tsconfig.json --noEmit` (container typecheck)
+  4. `pnpm run lint` (ESLint over `src/`; rules set to `error` fail the run, warnings do not)
 - **`test`** runs the host tests (`pnpm exec vitest run`) in shards, on each supported Node version.
 - **`container-test`** runs `bun run test` in `container/agent-runner/` (`bun test --isolate`).
 - **`iron-front`** and **`skill-pins`** check the front proxy and the skill pin mirror.

@@ -32,23 +32,31 @@ jobs:
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
           bun-version: 1.4.4
-      - run: pnpm install --frozen-lockfile
+      - id: host-deps
+        run: pnpm install --frozen-lockfile
       - name: Install agent-runner deps (Bun)
+        id: runner-deps
         working-directory: container/agent-runner
         run: bun install --frozen-lockfile
 
+      # Each check below runs even when an earlier one failed, so one run
+      # reports every problem. Each is skipped only when an install it needs failed.
       - name: Format check
+        if: ${{ !cancelled() && steps.host-deps.outcome == 'success' }}
         run: pnpm run format:check
 
-      # Warnings do not fail this step; only rules set to "error" do.
-      - name: Lint
-        run: pnpm run lint
-
       - name: Typecheck host
+        if: ${{ !cancelled() && steps.host-deps.outcome == 'success' }}
         run: pnpm exec tsc --noEmit
 
       - name: Typecheck container
+        if: ${{ !cancelled() && steps.host-deps.outcome == 'success' && steps.runner-deps.outcome == 'success' }}
         run: pnpm exec tsc -p container/agent-runner/tsconfig.json --noEmit
+
+      # Warnings do not fail this step; only rules set to "error" do.
+      - name: Lint
+        if: ${{ !cancelled() && steps.host-deps.outcome == 'success' }}
+        run: pnpm run lint
 
   test:
     runs-on: ubuntu-26.04
