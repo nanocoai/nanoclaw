@@ -93,8 +93,9 @@ describe('spawnOpencodeServer startup output', () => {
   it('takes only a whole listen line, not text that mentions one', async () => {
     const { proc, stdout, stderr } = fakeServer();
     const started = spawnOpencodeServer({}, 1_000, () => proc);
-    stderr.emit('data', Buffer.from('warn: previous opencode server listening on http://127.0.0.1:9999\n'));
-    stderr.emit('data', Buffer.from('opencode server listening on\nhttp://127.0.0.1:9999\n'));
+    stdout.emit('data', Buffer.from('warn: previous opencode server listening on http://127.0.0.1:9999\n'));
+    stdout.emit('data', Buffer.from('opencode server listening on\nhttp://127.0.0.1:9999\n'));
+    expect(stdout.listenerCount('data')).toBe(1);
     // A whole listen line on stderr is not the answer either: only stdout is.
     stderr.emit('data', Buffer.from('opencode server listening on http://127.0.0.1:9999\n'));
     expect(stderr.listenerCount('data')).toBe(1);
@@ -118,8 +119,9 @@ describe('spawnOpencodeServer startup output', () => {
     expect(stdout.listenerCount('data')).toBe(0);
     expect(stderr.listenerCount('data')).toBe(0);
     // The start path still locks the config folder, so the server cannot
-    // install its plugin package there.
-    expect(statSync(path.join(dir, 'config', 'opencode')).mode & 0o777).toBe(0o555);
+    // install its plugin package there. Only the write bits are checked: the
+    // other bits depend on the umask of the machine running the test.
+    expect(statSync(path.join(dir, 'config', 'opencode')).mode & 0o222).toBe(0);
     // Ongoing server logs reach nobody, and the exit that ends the container
     // cannot re-settle the promise that already resolved.
     stdout.emit('data', Buffer.from('a'.repeat(400_000)));
