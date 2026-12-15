@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it } from 'bun:test';
 import type { ChildProcess } from 'node:child_process';
 import { EventEmitter } from 'node:events';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { chmodSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 
@@ -29,18 +29,30 @@ function fakeServer(): { proc: ChildProcess; stdout: EventEmitter; stderr: Event
   return { proc: proc as unknown as ChildProcess, stdout, stderr };
 }
 
+// `spawnOpencodeServer` writes under these: auth under the data home, and a
+// read-only `opencode` folder under the config home (HOME/.config when
+// XDG_CONFIG_HOME is unset). All three point at a temp folder so a test run
+// never touches the real home.
+const ISOLATED_ENV = ['HOME', 'XDG_DATA_HOME', 'XDG_CONFIG_HOME'] as const;
+
 let dir: string;
-let previousXdg: string | undefined;
+let previousEnv: Record<string, string | undefined>;
 
 beforeEach(() => {
   dir = mkdtempSync(path.join(tmpdir(), 'opencode-spawn-'));
-  previousXdg = process.env.XDG_DATA_HOME;
-  process.env.XDG_DATA_HOME = dir;
+  previousEnv = Object.fromEntries(ISOLATED_ENV.map((name) => [name, process.env[name]]));
+  process.env.HOME = dir;
+  process.env.XDG_DATA_HOME = path.join(dir, 'data');
+  process.env.XDG_CONFIG_HOME = path.join(dir, 'config');
 });
 
 afterEach(() => {
-  if (previousXdg === undefined) delete process.env.XDG_DATA_HOME;
-  else process.env.XDG_DATA_HOME = previousXdg;
+  for (const name of ISOLATED_ENV) {
+    if (previousEnv[name] === undefined) delete process.env[name];
+    else process.env[name] = previousEnv[name];
+  }
+  // The config folder is created read-only; make it writable so it can go.
+  chmodSync(path.join(dir, 'config', 'opencode'), 0o755);
   rmSync(dir, { recursive: true, force: true });
 });
 
