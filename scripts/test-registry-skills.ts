@@ -405,7 +405,7 @@ async function testSkill(
 
   for (const branch of meta.branches) pinRegistryRef(root, branch, refs[branch]);
   const byLine = new Map(directives.map((directive) => [directive.line, directive]));
-  let current = directives[0];
+  let current: (typeof directives)[number] | undefined = directives[0];
 
   const apply = (effects = skipEffects) =>
     applySkill(meta.dir, root, {
@@ -440,7 +440,9 @@ async function testSkill(
   }
   if (roundTrip) {
     const installed = before ? snapshot(root) : undefined;
-    await removeSkill(root, result.journal, (cmd) => command(cmd, root));
+    await removeSkill(root, result.journal, async (cmd) => {
+      await command(cmd, root);
+    });
     if (before && installed) {
       assertSnapshot('provider removal did not restore the exact checkout', before, snapshot(root));
       const verification = await verifyProviderContracts(root, { exec: (cmd, cwd) => command(cmd, cwd) });

@@ -236,6 +236,8 @@ cd container/agent-runner && bun install   # After editing agent-runner deps
 cd container/agent-runner && bun run test  # Container tests (bun test --isolate, as CI runs them)
 ```
 
+The TypeScript files in `setup/` and `scripts/` have their own typecheck: `pnpm run typecheck:tools`.
+
 Container typecheck is a separate tsconfig — if you edit `container/agent-runner/src/`, run `pnpm exec tsc -p container/agent-runner/tsconfig.json --noEmit` from root (or `bun run typecheck` from `container/agent-runner/`).
 
 Service management (`<slug>` is per checkout; from the project root, `source setup/lib/install-slug.sh && systemd_unit` prints the unit name):
