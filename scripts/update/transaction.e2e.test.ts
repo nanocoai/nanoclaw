@@ -2009,13 +2009,14 @@ describe('update-nanoclaw transaction end to end', () => {
   });
 
   it.each([
-    ['started by hand: refused', true],
-    ['still stopped: restored', false],
-  ])('a rollback rerun after one that failed at its build (%s)', async (_, startedByHand) => {
+    ['started by hand: rollback refused', true, rollbackUpdate],
+    ['started by hand: finish refused', true, finishUpdate],
+    ['still stopped: restored', false, rollbackUpdate],
+  ])('a retry after a rollback build failure (%s)', async (_, startedByHand, retry) => {
     const fixture = createForkFixture();
     previousUpdateDir = process.env.NANOCLAW_UPDATE_DIR;
     process.env.NANOCLAW_UPDATE_DIR = temp('nanoclaw-update-state-');
-    const { runtime, events } = fakeRuntime(fixture.install);
+    const { runtime, events } = fakeRuntime(fixture.install, { health: [!startedByHand] });
     let state = prepareUpdate({ projectRoot: fixture.install, upstreamRef: 'upstream/main' }, runtime);
     state = await validateUpdate(fixture.install, state.id, runtime);
     await cutoverUpdate(fixture.install, state.id, runtime);
@@ -2038,12 +2039,13 @@ describe('update-nanoclaw transaction end to end', () => {
     fs.writeFileSync(db, 'written-after-the-failed-rollback');
     const before = events.length;
     if (startedByHand) {
-      await expect(rollbackUpdate(fixture.install, state.id, runtime)).rejects.toThrow('NanoClaw has run since');
-      expect(events.slice(before)).not.toContain('service stop');
+      await expect(retry(fixture.install, state.id, runtime)).rejects.toThrow('NanoClaw has run since');
+      expect(events.slice(before)).toEqual([]);
+      expect(loadState(fixture.install, state.id).targetHead).toBe(state.targetHead);
       expect(fs.readFileSync(db, 'utf8')).toBe('written-after-the-failed-rollback');
       expect(loadState(fixture.install, state.id).snapshotStale).toBe(true);
     } else {
-      const done = await rollbackUpdate(fixture.install, state.id, runtime);
+      const done = await retry(fixture.install, state.id, runtime);
       expect(done.phase).toBe('rolled-back');
       expect(fs.readFileSync(db, 'utf8')).toBe('old-schema');
     }

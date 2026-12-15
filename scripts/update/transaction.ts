@@ -1094,8 +1094,7 @@ const STALE_SNAPSHOT =
   'Restoring it would replace newer data, so nothing was changed. ' +
   'NanoClaw keeps the data it has now.';
 
-async function rollbackLocal(state: UpdateState, runtime: UpdateRuntime): Promise<void> {
-  if (!state.service) throw new Error('Update state has no captured service handle for rollback');
+function assertSnapshotFresh(state: UpdateState, runtime: UpdateRuntime): ServiceHandle {
   if (state.snapshotStale) throw new Error(STALE_SNAPSHOT);
   const running = runtime.detectService(state.projectRoot);
   // A rollback that failed after the reset prints steps that end with starting
@@ -1114,6 +1113,12 @@ async function rollbackLocal(state: UpdateState, runtime: UpdateRuntime): Promis
     }
     throw new Error(STALE_SNAPSHOT);
   }
+  return running;
+}
+
+async function rollbackLocal(state: UpdateState, runtime: UpdateRuntime): Promise<void> {
+  if (!state.service) throw new Error('Update state has no captured service handle for rollback');
+  const running = assertSnapshotFresh(state, runtime);
   // Fail closed while the service is still up and the checkout still at the new
   // head: a missing snapshot or a repointed symlink cannot be fixed by anything
   // below, and discovering it after the stop/reset leaves the operator with a
@@ -1311,6 +1316,8 @@ export async function finishUpdate(
   const unresolved = state.requirements.filter((requirement) => requirement.status !== 'succeeded');
   if (unresolved.length > 0) throw new Error(`Unresolved migrations: ${unresolved.map((item) => item.id).join(', ')}`);
   assertClean(runtime, state.projectRoot, 'Cut-over checkout');
+  // A retry after manual recovery must not erase the target that distinguishes a rollback from a no-op update.
+  assertSnapshotFresh(state, runtime);
   state.targetHead = git(runtime, state.projectRoot, ['rev-parse', 'HEAD']);
   state.changedFiles = git(runtime, state.projectRoot, ['diff', '--name-only', state.originalHead, state.targetHead])
     .split('\n')
