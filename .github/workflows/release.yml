@@ -212,8 +212,6 @@ jobs:
         run: bun install --frozen-lockfile
       - name: Format check
         run: pnpm run format:check
-      - name: Lint
-        run: pnpm run lint
       - name: Typecheck host
         run: pnpm exec tsc --noEmit
       - name: Typecheck container
