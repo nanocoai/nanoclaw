@@ -205,6 +205,42 @@ export function withProviderEnv(contribution: OneCLIContribution, baseUrl = anth
   };
 }
 
+/**
+ * Claude Code makes no model call without a credential in its env. The
+ * gateway puts the real one on the wire, so a Claude agent gets a placeholder
+ * of its key's kind, as OneCLI 1.x's container config gave it: a Claude
+ * subscription token needs CLAUDE_CODE_OAUTH_TOKEN (the gateway replaces its
+ * Authorization header), an API key ANTHROPIC_API_KEY. The key is the one the
+ * gateway injects (a vault key before an org key, then the lowest id), and
+ * OneCLI keeps its kind as metadata. A custom endpoint gets its own
+ * (withProviderEnv). An unreachable API stops the spawn.
+ */
+export async function claudeAuthEnv(
+  provider: string | undefined,
+  vault: string,
+  dataDir = DATA_DIR,
+  baseUrl = anthropicBaseUrl,
+): Promise<Record<string, string>> {
+  if (provider !== 'claude' || baseUrl) return {};
+  const response = await fetch(`${apiBase}/v1/secrets`, {
+    headers: { Authorization: `Bearer ${onecliApiKey ?? ''}`, 'X-Workspace-Id': vault },
+    signal: AbortSignal.timeout(5_000),
+  });
+  if (response.status >= 500) throw new Error(`OneCLI secret metadata unavailable: status ${response.status}`);
+  const rows: unknown = response.ok ? await response.json() : [];
+  const keys = (Array.isArray(rows) ? rows : []).filter(
+    (row): row is { id: string; scope?: unknown; metadata?: { authMode?: unknown } | null } =>
+      !!row && typeof row === 'object' && row.type === 'anthropic' && typeof row.id === 'string',
+  );
+  const recorded = new Set(readProviderCredentials(dataDir).providers.claude ?? []);
+  const granted = keys.some((key) => recorded.has(key.id)) ? keys.filter((key) => recorded.has(key.id)) : keys;
+  const rank = (key: (typeof keys)[number]) => `${key.scope === 'workspace' ? 0 : 1}${key.id}`;
+  const injected = granted.sort((a, b) => (rank(a) < rank(b) ? -1 : 1))[0];
+  return injected?.metadata?.authMode === 'oauth'
+    ? { CLAUDE_CODE_OAUTH_TOKEN: 'placeholder' }
+    : { ANTHROPIC_API_KEY: 'placeholder' };
+}
+
 function stopHealthMonitor(): void {
   if (healthTimer) clearInterval(healthTimer);
   healthTimer = null;
@@ -449,11 +485,14 @@ async function ensureSession(input: GatewaySessionInput, signal: AbortSignal): P
     credentialStubs: await credentialStubs(input.provider, session.vaultId),
   };
   const accountId = await stubAccountId(config, session.vaultId);
+  const claudeEnv = await claudeAuthEnv(input.provider, session.vaultId);
   log.info('OneCLI gateway applied', { agentGroupId: input.key.agentGroupId, sessionId: input.key.sessionId });
+  const contribution = withProviderEnv(contributionFromConfig(config, input.key.agentGroupId, DATA_DIR, accountId));
   return {
     ...monitorLease(signal),
     contribution: {
-      ...withProviderEnv(contributionFromConfig(config, input.key.agentGroupId, DATA_DIR, accountId)),
+      ...contribution,
+      env: { ...contribution.env, ...claudeEnv },
       networkAccess: {
         endpoint: 'host.docker.internal',
         target: { kind: 'runtime', identity: gatewayContainer },

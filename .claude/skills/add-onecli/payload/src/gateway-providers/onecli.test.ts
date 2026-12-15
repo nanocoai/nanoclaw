@@ -71,6 +71,7 @@ vi.mock('../env.js', () => ({
 }));
 
 import {
+  claudeAuthEnv,
   containerEnv,
   contributionFromConfig,
   grantProviderCredentials,
@@ -725,6 +726,66 @@ describe('OneCLI gateway package', () => {
       first.abort();
       second.abort();
     }
+  });
+
+  describe('Claude login placeholder', () => {
+    const secrets = (...rows: Array<Record<string, unknown>>) => {
+      fetchRoutes['/v1/secrets'] = () => Response.json(rows);
+    };
+    const key = (id: string, authMode: string, scope = 'workspace') => ({
+      id,
+      type: 'anthropic',
+      scope,
+      metadata: { authMode },
+    });
+
+    it('gives a Claude agent the placeholder of its key kind when no custom endpoint is set', async () => {
+      secrets(key('sec-api', 'api-key'));
+      await expect(claudeAuthEnv('claude', 'vault1', ADAPTER_DATA, '')).resolves.toEqual({
+        ANTHROPIC_API_KEY: 'placeholder',
+      });
+      secrets(key('sec-oauth', 'oauth'), { id: 'sec-openai', type: 'openai', metadata: { authMode: 'api-key' } });
+      await expect(claudeAuthEnv('claude', 'vault1', ADAPTER_DATA, '')).resolves.toEqual({
+        CLAUDE_CODE_OAUTH_TOKEN: 'placeholder',
+      });
+      expect(fetchMock).toHaveBeenCalledWith('http://localhost:1/v1/secrets', {
+        headers: { Authorization: 'Bearer unused', 'X-Workspace-Id': 'vault1' },
+        signal: expect.any(AbortSignal),
+      });
+    });
+
+    it('follows the key the gateway injects: recorded, then the vault one, then the lowest id', async () => {
+      secrets(key('sec-b', 'oauth'), key('sec-a', 'api-key'), key('sec-0org', 'api-key', 'organization'));
+      await expect(claudeAuthEnv('claude', 'vault1', ADAPTER_DATA, '')).resolves.toEqual({
+        ANTHROPIC_API_KEY: 'placeholder',
+      });
+      await recordProviderCredentials(ADAPTER_DATA, 'claude', ['sec-b', 'sec-0org']);
+      await expect(claudeAuthEnv('claude', 'vault1', ADAPTER_DATA, '')).resolves.toEqual({
+        CLAUDE_CODE_OAUTH_TOKEN: 'placeholder',
+      });
+    });
+
+    it('defaults to the API key placeholder for a key with no kind or a refused read, and stops on an API outage', async () => {
+      secrets({ id: 'sec-legacy', type: 'anthropic', metadata: null });
+      await expect(claudeAuthEnv('claude', 'vault1', ADAPTER_DATA, '')).resolves.toEqual({
+        ANTHROPIC_API_KEY: 'placeholder',
+      });
+      fetchRoutes['/v1/secrets'] = () => new Response('no', { status: 403 });
+      await expect(claudeAuthEnv('claude', 'vault1', ADAPTER_DATA, '')).resolves.toEqual({
+        ANTHROPIC_API_KEY: 'placeholder',
+      });
+      fetchRoutes['/v1/secrets'] = () => new Response('down', { status: 503 });
+      await expect(claudeAuthEnv('claude', 'vault1', ADAPTER_DATA, '')).rejects.toThrow('status 503');
+    });
+
+    it('leaves other agents and a custom endpoint alone, without a read', async () => {
+      await expect(claudeAuthEnv('codex', 'vault1', ADAPTER_DATA, '')).resolves.toEqual({});
+      await expect(claudeAuthEnv(undefined, 'vault1', ADAPTER_DATA, '')).resolves.toEqual({});
+      await expect(claudeAuthEnv('claude', 'vault1', ADAPTER_DATA, 'https://anthropic.example.com')).resolves.toEqual(
+        {},
+      );
+      expect(fetched('/v1/secrets')).toBe(false);
+    });
   });
 
   describe('ChatGPT login stand-in', () => {
