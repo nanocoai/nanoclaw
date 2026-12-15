@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it } from 'bun:test';
 import type { ChildProcess } from 'node:child_process';
 import { EventEmitter } from 'node:events';
-import { chmodSync, mkdtempSync, rmSync } from 'node:fs';
+import { chmodSync, existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 
@@ -13,20 +13,24 @@ import { spawnOpencodeServer } from './opencode.js';
  * chunk boundaries are exact and no test needs an `opencode` binary or a real
  * `/workspace/agent` cwd.
  */
-function fakeServer(): { proc: ChildProcess; stdout: EventEmitter; stderr: EventEmitter } {
+function fakeServer(): { proc: ChildProcess; stdout: EventEmitter; stderr: EventEmitter; kills: () => number } {
   const stdout = new EventEmitter();
   const stderr = new EventEmitter();
+  let kills = 0;
   const proc = Object.assign(new EventEmitter(), {
     // No pid: killProcessTree falls through to proc.kill(), so a timeout in a
     // test can never signal a real process group on the test host.
     pid: undefined,
     stdout,
     stderr,
-    kill: () => true,
+    kill: () => {
+      kills += 1;
+      return true;
+    },
     exitCode: null,
     signalCode: null,
   });
-  return { proc: proc as unknown as ChildProcess, stdout, stderr };
+  return { proc: proc as unknown as ChildProcess, stdout, stderr, kills: () => kills };
 }
 
 // `spawnOpencodeServer` writes under these: auth under the data home, and a
@@ -52,7 +56,8 @@ afterEach(() => {
     else process.env[name] = previousEnv[name];
   }
   // The config folder is created read-only; make it writable so it can go.
-  chmodSync(path.join(dir, 'config', 'opencode'), 0o755);
+  const configFolder = path.join(dir, 'config', 'opencode');
+  if (existsSync(configFolder)) chmodSync(configFolder, 0o755);
   rmSync(dir, { recursive: true, force: true });
 });
 
@@ -72,6 +77,35 @@ describe('spawnOpencodeServer startup output', () => {
     const startedWhole = spawnOpencodeServer({}, 1_000, () => whole.proc);
     whole.stdout.emit('data', Buffer.from('opencode server listening on http://127.0.0.1:4096\n'));
     await expect(startedWhole).resolves.toEqual({ url: 'http://127.0.0.1:4096', proc: whole.proc });
+  });
+
+  it('keeps the two streams apart while a listen line is still arriving', async () => {
+    const { proc, stdout, stderr } = fakeServer();
+    const started = spawnOpencodeServer({}, 1_000, () => proc);
+    stdout.emit('data', Buffer.from('opencode server listening on http://127.0.0.1:40'));
+    // A newline on stderr must not end the half-written stdout line at port 40.
+    stderr.emit('data', Buffer.from('a warning\n'));
+    expect(stdout.listenerCount('data')).toBe(1);
+    stdout.emit('data', Buffer.from('96\n'));
+    await expect(started).resolves.toEqual({ url: 'http://127.0.0.1:4096', proc });
+  });
+
+  it('takes only a whole listen line, not text that mentions one', async () => {
+    const { proc, stdout, stderr } = fakeServer();
+    const started = spawnOpencodeServer({}, 1_000, () => proc);
+    stderr.emit('data', Buffer.from('warn: previous opencode server listening on http://127.0.0.1:9999\n'));
+    stderr.emit('data', Buffer.from('opencode server listening on\nhttp://127.0.0.1:9999\n'));
+    expect(stderr.listenerCount('data')).toBe(1);
+    // A Windows-style line ending still counts as the end of the line.
+    stdout.emit('data', Buffer.from('opencode server listening on http://127.0.0.1:4096\r\n'));
+    await expect(started).resolves.toEqual({ url: 'http://127.0.0.1:4096', proc });
+  });
+
+  it('finds a listen line that is followed by more output than it keeps', async () => {
+    const { proc, stdout } = fakeServer();
+    const started = spawnOpencodeServer({}, 1_000, () => proc);
+    stdout.emit('data', Buffer.from(`opencode server listening on http://127.0.0.1:4096\n${'a'.repeat(100_000)}`));
+    await expect(started).resolves.toEqual({ url: 'http://127.0.0.1:4096', proc });
   });
 
   it('stops reading output once the server is up', async () => {
@@ -99,10 +133,11 @@ describe('spawnOpencodeServer startup output', () => {
   });
 
   it('gives up at the deadline and stops reading output', async () => {
-    const { proc, stdout, stderr } = fakeServer();
+    const { proc, stdout, stderr, kills } = fakeServer();
     const started = spawnOpencodeServer({}, 20, () => proc);
     stdout.emit('data', Buffer.from('plugin install noise\n'));
     await expect(started).rejects.toThrow(/Timeout waiting for OpenCode server to start after 20ms/);
+    expect(kills()).toBe(1);
     expect(stdout.listenerCount('data')).toBe(0);
     expect(stderr.listenerCount('data')).toBe(0);
   });

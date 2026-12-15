@@ -66,20 +66,22 @@ function killProcessTree(proc: ChildProcess): void {
 }
 
 /**
- * How much startup output the startup wait keeps. It exists to explain a failed
- * start, and `opencode serve` keeps logging for the whole life of the
- * container, so it is a bounded tail rather than everything the server ever
- * printed.
+ * How much startup output the startup wait keeps, split evenly between stdout
+ * and stderr. It exists to explain a failed start, and `opencode serve` keeps
+ * logging for the whole life of the container, so it is a bounded tail rather
+ * than everything the server ever printed.
  */
 const STARTUP_OUTPUT_LIMIT = 64 * 1024;
+const STARTUP_STREAM_LIMIT = STARTUP_OUTPUT_LIMIT / 2;
 
 /**
- * The listen line, which ends the startup wait. The trailing newline is
- * required so a line split across chunks is never matched half-written, and
- * both output streams are scanned, so the banner is found whichever fd it
- * lands on.
+ * The listen line, which ends the startup wait. It must be a whole line: the
+ * leading newline keeps other text that only mentions a listening server from
+ * matching, and the trailing one keeps a line split across chunks from being
+ * matched half-written. Each stream's tail starts with a newline, so the first
+ * line of output can match too.
  */
-const LISTENING_URL = /opencode server listening on\s+(https?:\/\/[^\s]+)\n/;
+const LISTENING_URL = /\nopencode server listening on[ \t]+(https?:\/\/[^\s]+)\r?\n/;
 
 export function spawnOpencodeServer(
   config: Record<string, unknown>,
@@ -111,35 +113,46 @@ export function spawnOpencodeServer(
 
     // Startup output is only needed until the listen line arrives or the server
     // dies, so it is kept as a bounded tail, scanned once per chunk, and its
-    // listener is detached at the first settle. It used to accumulate every
+    // listeners are detached at the first settle. It used to accumulate every
     // byte for the container's whole life and be re-split whole on each chunk:
     // one cold start peaked at 14 GB of memory and 3.2 GB of swap, and the
     // 5-second gateway probe timed out under that pressure.
-    let output = '';
+    //
+    // Each stream has its own tail, so output on one can never be spliced into
+    // a listen line that is still arriving on the other.
+    const tails = { stdout: '\n', stderr: '\n' };
+
+    function reader(stream: keyof typeof tails): (chunk: Buffer) => void {
+      return (chunk) => {
+        // Scan before trimming: one large chunk may hold the listen line
+        // followed by more than the tail keeps.
+        const text = tails[stream] + chunk.toString();
+        tails[stream] = text.slice(-STARTUP_STREAM_LIMIT);
+        const match = LISTENING_URL.exec(text);
+        if (match) {
+          stop();
+          resolve({ url: match[1], proc });
+        }
+      };
+    }
+    const onStdout = reader('stdout');
+    const onStderr = reader('stderr');
 
     function stop(): void {
       clearTimeout(id);
-      proc.stdout?.off('data', onOutput);
-      proc.stderr?.off('data', onOutput);
+      proc.stdout?.off('data', onStdout);
+      proc.stderr?.off('data', onStderr);
     }
 
-    function onOutput(chunk: Buffer): void {
-      output = (output + chunk.toString()).slice(-STARTUP_OUTPUT_LIMIT);
-      const match = LISTENING_URL.exec(output);
-      if (match) {
-        stop();
-        resolve({ url: match[1], proc });
-      }
-    }
-
-    proc.stdout?.on('data', onOutput);
-    proc.stderr?.on('data', onOutput);
+    proc.stdout?.on('data', onStdout);
+    proc.stderr?.on('data', onStderr);
 
     proc.on('exit', (code) => {
       // A second settle is a no-op, so this only saves rebuilding a failure
       // message out of the whole log; the retained tail is already capped.
       let msg = `OpenCode server exited with code ${code}`;
-      if (output.trim()) msg += `\nServer output: ${output}`;
+      const output = `${tails.stdout}${tails.stderr}`.trim();
+      if (output) msg += `\nServer output: ${output}`;
       stop();
       reject(new Error(msg));
     });
