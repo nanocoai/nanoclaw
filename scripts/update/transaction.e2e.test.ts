@@ -2061,7 +2061,9 @@ describe('update-nanoclaw transaction end to end', () => {
     }
     const before = events.length;
     if (startedByHand) {
-      await expect(retry(fixture.install, state.id, runtime)).rejects.toThrow('NanoClaw has run since');
+      await expect(retry(fixture.install, state.id, runtime)).rejects.toThrow(
+        'Keep your current data and run the update again.',
+      );
       expect(events.slice(before)).toEqual([]);
       expect(loadState(fixture.install, state.id).targetHead).toBe(state.targetHead);
       expect(fs.readFileSync(db, 'utf8')).toBe('written-after-the-failed-rollback');

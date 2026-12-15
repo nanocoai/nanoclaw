@@ -1122,7 +1122,7 @@ function rollbackDataChanged(state: UpdateState): boolean {
 const STALE_SNAPSHOT =
   'NanoClaw has run since the snapshot of this update was taken. ' +
   'Restoring it would replace newer data, so nothing was changed. ' +
-  'NanoClaw keeps the data it has now.';
+  'Keep your current data and run the update again.';
 
 function assertSnapshotFresh(state: UpdateState, runtime: UpdateRuntime): ServiceHandle {
   if (state.snapshotStale) throw new Error(STALE_SNAPSHOT);

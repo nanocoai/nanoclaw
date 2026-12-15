@@ -291,8 +291,12 @@ Once a rollback or a failed attempt has started the old service again, the
 controller refuses a further rollback. After a failed rollback, even a manual
 start followed by a stop can leave newer data. Changes to entries directly
 under `data/` can also trigger this safeguard while the service is down.
-`status` then shows no rollback command. Keep the live data and run the update
-again.
+`status` then shows no rollback command.
+
+If `finish` refuses a stale snapshot, keep the live data and start a new update
+from step 1. The old transaction stays in `cutover`. Neither `abandon` nor
+`cleanup` can close it. If the new update also fails, keep both transaction
+IDs and the error messages for troubleshooting.
 
 Do not describe the Git tag alone as full rollback. The transaction snapshot is
 what restores SQLite and other mutable local state. Keep the newest successful
