@@ -280,40 +280,29 @@ Report:
 - detected service mode and health result; and
 - remaining diff from official upstream.
 
-Manual rollback remains available while the snapshot is retained and NanoClaw
-has not run on the old code since it was taken:
+Only roll back if the snapshot exists, the old service hasn't restarted,
+and `status` offers rollback.
 
 ```bash
 pnpm exec tsx scripts/update-nanoclaw.ts rollback --id "$id"
 ```
 
-Once a rollback or a failed attempt has started the old service again, the
-controller refuses a further rollback. After a failed rollback, even a manual
-start followed by a stop can leave newer data. Changes to entries directly
-under `data/` can also trigger this safeguard while the service is down.
-`status` then shows no rollback command.
-
-If `finish` refuses a stale snapshot, keep the live data, save the old ID as
-`stale_id`, and start a new update from step 1. If the new update also fails,
-keep both IDs and the errors for troubleshooting.
-
-After the new update succeeds, check the old ID with the current controller.
+If `finish` rejects a stale snapshot, keep the live data, set `stale_id="$id"`,
+and restart at step 1. If the new update fails, keep both IDs and errors.
+If it succeeds, check the old ID.
 
 ```bash
 pnpm exec tsx "$controller_dir/scripts/update-nanoclaw.ts" status --project-root "$PWD" --id "$stale_id"
 ```
 
-Only if the old update shows `phase: cutover` and `snapshotStale: true`, ask
-the operator whether to close it. Wait for any running update command to exit.
-With approval, run the following command using the old ID.
+Only abandon the old ID if `phase: cutover` and `snapshotStale: true`.
+Wait for other update commands to exit and get operator approval first.
 
 ```bash
 pnpm exec tsx "$controller_dir/scripts/update-nanoclaw.ts" abandon --project-root "$PWD" --id "$stale_id"
 ```
 
-This marks the old update as abandoned. Its snapshot, staging tree and Git
-backups stay on disk until pruning. Use the **new successful ID** as `id`
-below so its rollback point stays intact.
+`abandon` keeps the files. Prune with the **new successful ID** as `id`.
 
 Do not describe the Git tag alone as full rollback. The transaction snapshot is
 what restores SQLite and other mutable local state. Keep the newest successful
