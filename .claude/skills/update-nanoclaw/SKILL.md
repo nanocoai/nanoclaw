@@ -293,10 +293,27 @@ start followed by a stop can leave newer data. Changes to entries directly
 under `data/` can also trigger this safeguard while the service is down.
 `status` then shows no rollback command.
 
-If `finish` refuses a stale snapshot, keep the live data and start a new update
-from step 1. The old transaction stays in `cutover`. Neither `abandon` nor
-`cleanup` can close it. If the new update also fails, keep both transaction
-IDs and the error messages for troubleshooting.
+If `finish` refuses a stale snapshot, keep the live data, save the old ID as
+`stale_id`, and start a new update from step 1. If the new update also fails,
+keep both IDs and the errors for troubleshooting.
+
+After the new update succeeds, check the old ID with the current controller.
+
+```bash
+pnpm exec tsx "$controller_dir/scripts/update-nanoclaw.ts" status --project-root "$PWD" --id "$stale_id"
+```
+
+Only if the old update shows `phase: cutover` and `snapshotStale: true`, ask
+the operator whether to close it. Wait for any running update command to exit.
+With approval, run the following command using the old ID.
+
+```bash
+pnpm exec tsx "$controller_dir/scripts/update-nanoclaw.ts" abandon --project-root "$PWD" --id "$stale_id"
+```
+
+This marks the old update as abandoned. Its snapshot, staging tree and Git
+backups stay on disk until pruning. Use the **new successful ID** as `id`
+below so its rollback point stays intact.
 
 Do not describe the Git tag alone as full rollback. The transaction snapshot is
 what restores SQLite and other mutable local state. Keep the newest successful

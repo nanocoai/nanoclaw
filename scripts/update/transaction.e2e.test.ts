@@ -6,6 +6,7 @@ import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import {
+  abandonUpdate,
   acknowledgeRequirement,
   cleanupUpdate,
   cutoverUpdate,
@@ -1042,6 +1043,50 @@ describe('update-nanoclaw transaction end to end', () => {
       `Missing .claude/skills/add-${long}/SKILL.md`,
     ]);
   });
+
+  it('only an explicitly abandoned stale cutover can be pruned after a newer update', async () => {
+    const { install } = createForkFixture();
+    previousUpdateDir = process.env.NANOCLAW_UPDATE_DIR;
+    process.env.NANOCLAW_UPDATE_DIR = temp('nanoclaw-update-state-');
+    const { runtime, events } = fakeRuntime(install, { health: [false, false, true] });
+    const options = { projectRoot: install, upstreamRef: 'upstream/main' };
+    const first = prepareUpdate(options, runtime);
+    await validateUpdate(install, first.id, runtime);
+    const cut = await cutoverUpdate(install, first.id, runtime);
+    expect(() => abandonUpdate(install, first.id, runtime)).toThrow('Cannot abandon');
+    expect(loadState(install, first.id).phase).toBe('cutover');
+
+    // Both health checks fail. The old service resumes and receives a new message.
+    await expect(finishUpdate(install, first.id, runtime)).rejects.toThrow('health verification');
+    expect(summarizeState(loadState(install, first.id))).toMatchObject({ phase: 'cutover', snapshotStale: true });
+    write(install, 'data/v2.db', 'new message');
+    const next = prepareUpdate(options, runtime);
+    await validateUpdate(install, next.id, runtime);
+    await cutoverUpdate(install, next.id, runtime);
+    const keep = await finishUpdate(install, next.id, runtime);
+    expect(() => abandonUpdate(install, keep.id, runtime)).toThrow('Cannot abandon');
+    expect(pruneTransactions(install, keep.id, false, runtime).retained).toContain(first.id);
+
+    const before = events.length;
+    const closed = abandonUpdate(install, first.id, runtime);
+    expect(closed.phase).toBe('abandoned');
+    expect(loadState(install, first.id).completedAt).toBeTruthy();
+    expect(summarizeState(closed).rollback).toBeUndefined();
+    await expect(rollbackUpdate(install, first.id, runtime)).rejects.toThrow('NanoClaw has run since');
+    expect(fs.existsSync(cut.stageRoot)).toBe(true);
+    expect(pruneTransactions(install, keep.id, true, runtime).removed).toEqual([first.id]);
+    expect(fs.readFileSync(path.join(cut.transactionRoot, 'snapshot/data/v2.db'), 'utf8')).toBe('old-schema');
+    expect(exec(install, 'git', ['rev-parse', cut.backupTag])).toBe(cut.originalHead);
+
+    expect(pruneTransactions(install, keep.id, false, runtime).removed).toEqual([first.id]);
+    expect(fs.existsSync(cut.transactionRoot)).toBe(false);
+    expect(exec(install, 'git', ['tag', '--list', cut.backupTag])).toBe('');
+    expect(exec(install, 'git', ['rev-parse', 'HEAD'])).toBe(keep.targetHead);
+    expect(fs.readFileSync(path.join(install, 'data/v2.db'), 'utf8')).toBe('new message');
+    expect(events.slice(before)).toEqual([]);
+    expect((await rollbackUpdate(install, keep.id, runtime)).phase).toBe('rolled-back');
+    expect(fs.readFileSync(path.join(install, 'data/v2.db'), 'utf8')).toBe('new message');
+  }, 30_000);
 
   it('prunes only older terminal transactions and keeps the selected rollback point', async () => {
     const fixture = createForkFixture();

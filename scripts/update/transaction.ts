@@ -1490,12 +1490,20 @@ export function pruneTransactions(
 
 export function abandonUpdate(projectRoot: string, id: string, runtime = createUpdateRuntime()): UpdateState {
   const state = loadState(projectRoot, id);
-  if (!['conflict', 'prepared', 'validated'].includes(state.phase)) {
-    throw new Error(`Cannot abandon an update after cutover (${state.phase})`);
+  if (state.phase === 'cutover') {
+    // Only close a cutover already marked stale. Keep its snapshot, staging
+    // tree and Git backups until the operator explicitly prunes older updates.
+    if (state.snapshotStale !== true || !state.snapshot?.length) {
+      throw new Error('Cannot abandon a cutover without a snapshot marked stale');
+    }
+  } else {
+    if (!['conflict', 'prepared', 'validated'].includes(state.phase)) {
+      throw new Error(`Cannot abandon an update after cutover (${state.phase})`);
+    }
+    removeStageArtifacts(state, runtime);
+    deleteBranch(runtime, state.projectRoot, state.backupBranch);
+    deleteTag(runtime, state.projectRoot, state.backupTag);
   }
-  removeStageArtifacts(state, runtime);
-  deleteBranch(runtime, state.projectRoot, state.backupBranch);
-  deleteTag(runtime, state.projectRoot, state.backupTag);
   state.phase = 'abandoned';
   state.completedAt = new Date().toISOString();
   saveState(state);
@@ -1522,6 +1530,7 @@ export function summarizeState(state: UpdateState): Record<string, unknown> {
     service: state.service,
     validation: state.validation,
     snapshotSpace: state.snapshotSpace,
+    snapshotStale: state.snapshotStale,
     lastError: state.lastError,
     rollback:
       state.snapshot && !state.snapshotStale && !rollbackDataChanged(state)
