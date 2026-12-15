@@ -119,24 +119,25 @@ export function spawnOpencodeServer(
     // 5-second gateway probe timed out under that pressure.
     //
     // Each stream has its own tail, so output on one can never be spliced into
-    // a listen line that is still arriving on the other.
+    // a listen line that is still arriving on the other. Only stdout is read
+    // for the listen line, as before: stderr is kept just for the failure
+    // message, so a line there can never pick the server URL.
     const tails = { stdout: '\n', stderr: '\n' };
 
-    function reader(stream: keyof typeof tails): (chunk: Buffer) => void {
-      return (chunk) => {
-        // Scan before trimming: one large chunk may hold the listen line
-        // followed by more than the tail keeps.
-        const text = tails[stream] + chunk.toString();
-        tails[stream] = text.slice(-STARTUP_STREAM_LIMIT);
-        const match = LISTENING_URL.exec(text);
-        if (match) {
-          stop();
-          resolve({ url: match[1], proc });
-        }
-      };
-    }
-    const onStdout = reader('stdout');
-    const onStderr = reader('stderr');
+    const onStdout = (chunk: Buffer): void => {
+      // Scan before trimming: one large chunk may hold the listen line
+      // followed by more than the tail keeps.
+      const text = tails.stdout + chunk.toString();
+      tails.stdout = text.slice(-STARTUP_STREAM_LIMIT);
+      const match = LISTENING_URL.exec(text);
+      if (match) {
+        stop();
+        resolve({ url: match[1], proc });
+      }
+    };
+    const onStderr = (chunk: Buffer): void => {
+      tails.stderr = (tails.stderr + chunk.toString()).slice(-STARTUP_STREAM_LIMIT);
+    };
 
     function stop(): void {
       clearTimeout(id);

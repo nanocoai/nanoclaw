@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it } from 'bun:test';
 import type { ChildProcess } from 'node:child_process';
 import { EventEmitter } from 'node:events';
-import { chmodSync, existsSync, mkdtempSync, rmSync } from 'node:fs';
+import { chmodSync, existsSync, mkdtempSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 
@@ -95,6 +95,8 @@ describe('spawnOpencodeServer startup output', () => {
     const started = spawnOpencodeServer({}, 1_000, () => proc);
     stderr.emit('data', Buffer.from('warn: previous opencode server listening on http://127.0.0.1:9999\n'));
     stderr.emit('data', Buffer.from('opencode server listening on\nhttp://127.0.0.1:9999\n'));
+    // A whole listen line on stderr is not the answer either: only stdout is.
+    stderr.emit('data', Buffer.from('opencode server listening on http://127.0.0.1:9999\n'));
     expect(stderr.listenerCount('data')).toBe(1);
     // A Windows-style line ending still counts as the end of the line.
     stdout.emit('data', Buffer.from('opencode server listening on http://127.0.0.1:4096\r\n'));
@@ -115,6 +117,9 @@ describe('spawnOpencodeServer startup output', () => {
     await expect(started).resolves.toEqual({ url: 'http://127.0.0.1:4096', proc });
     expect(stdout.listenerCount('data')).toBe(0);
     expect(stderr.listenerCount('data')).toBe(0);
+    // The start path still locks the config folder, so the server cannot
+    // install its plugin package there.
+    expect(statSync(path.join(dir, 'config', 'opencode')).mode & 0o777).toBe(0o555);
     // Ongoing server logs reach nobody, and the exit that ends the container
     // cannot re-settle the promise that already resolved.
     stdout.emit('data', Buffer.from('a'.repeat(400_000)));
@@ -122,13 +127,17 @@ describe('spawnOpencodeServer startup output', () => {
   });
 
   it('bounds the output kept for the startup failure message', async () => {
-    const { proc, stdout } = fakeServer();
+    const { proc, stdout, stderr } = fakeServer();
     const started = spawnOpencodeServer({}, 1_000, () => proc);
     stdout.emit('data', Buffer.from('a'.repeat(400_000)));
     stdout.emit('data', Buffer.from('\nTAIL-MARKER\n'));
+    stderr.emit('data', Buffer.from('b'.repeat(400_000)));
+    stderr.emit('data', Buffer.from('\nERR-MARKER\n'));
     proc.emit('exit', 1);
     const message = (await started.catch((err: Error) => err.message)) as string;
+    // Each stream keeps its own tail, so a flood on one cannot push out the other.
     expect(message).toContain('TAIL-MARKER');
+    expect(message).toContain('ERR-MARKER');
     expect(message.length).toBeLessThan(70_000);
   });
 
