@@ -152,7 +152,9 @@ export function spawnOpencodeServer(
       // A second settle is a no-op, so this only saves rebuilding a failure
       // message out of the whole log; the retained tail is already capped.
       let msg = `OpenCode server exited with code ${code}`;
-      const output = `${tails.stdout}${tails.stderr}`.trim();
+      // Joined with a newline, so the end of one stream never reads as part
+      // of the other's first line.
+      const output = [tails.stdout.trim(), tails.stderr.trim()].filter(Boolean).join('\n');
       if (output) msg += `\nServer output: ${output}`;
       stop();
       reject(new Error(msg));
