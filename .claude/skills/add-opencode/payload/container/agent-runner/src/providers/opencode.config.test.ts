@@ -453,11 +453,14 @@ describe('preventOpenCodePluginInstall', () => {
     const folder = path.join(root, 'home', '.config', 'opencode');
     fs.mkdirSync(folder, { recursive: true });
     fs.writeFileSync(path.join(folder, 'opencode.json'), '{}');
-    // Compared with the mode the folder was created with, not a fixed one: that
-    // mode depends on the umask of the machine running the test.
-    const modeBefore = modeOf(folder);
-    preventOpenCodePluginInstall({ HOME: path.join(root, 'home') }, root);
-    expect(modeOf(folder)).toBe(modeBefore);
+    // Modes set explicitly, so the check does not depend on the umask of the
+    // machine running the test. Two of them, so a chmod of an existing folder
+    // shows up whichever mode it sets.
+    for (const mode of [0o700, 0o775]) {
+      fs.chmodSync(folder, mode);
+      preventOpenCodePluginInstall({ HOME: path.join(root, 'home') }, root);
+      expect(modeOf(folder)).toBe(mode);
+    }
     expect(fs.readFileSync(path.join(folder, 'opencode.json'), 'utf8')).toBe('{}');
   });
 
