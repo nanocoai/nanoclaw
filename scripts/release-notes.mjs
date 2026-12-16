@@ -15,6 +15,7 @@ import { pathToFileURL } from 'node:url';
 // grouped under the first one listed here, so grouping is deterministic.
 export const MANAGED_KINDS = ['kind/bug', 'kind/feature', 'kind/documentation', 'kind/cleanup', 'kind/hardening'];
 
+/** @type {Record<string, string>} */
 export const KIND_HEADINGS = {
   'kind/bug': 'Fixes',
   'kind/feature': 'Features',
@@ -32,6 +33,28 @@ const TEMPLATE_PLACEHOLDER =
 
 const RELEASE_NOTE_INFO_STRINGS = new Set(['release-note', 'release-notes']);
 
+/**
+ * A merged pull request as the GitHub API returns it, and the entry built from it.
+ * @typedef {{
+ *   number: number,
+ *   title?: string,
+ *   url?: string,
+ *   body?: unknown,
+ *   author?: string,
+ *   labels?: Array<string | { name?: string } | null | undefined> | null,
+ * }} PullRequest
+ * @typedef {{
+ *   number: number,
+ *   title: string,
+ *   url: string,
+ *   author: string,
+ *   kind: string | null,
+ *   breaking: boolean,
+ *   note: string | null,
+ * }} NoteEntry
+ */
+
+/** @param {string} text */
 function collapseWhitespace(text) {
   return text.replace(/\s+/g, ' ').trim();
 }
@@ -44,6 +67,7 @@ function collapseWhitespace(text) {
  * applies when it strips fences before parsing checkboxes: flush-left, three or
  * more backticks or tildes, closed by a run of the same character at least as
  * long. An unterminated fence runs to the end of the body, as CommonMark says.
+ * @param {unknown} body
  */
 export function extractReleaseNote(body) {
   const lines = String(body ?? '')
@@ -82,6 +106,7 @@ export function extractReleaseNote(body) {
   return collecting ? finishNote(collected) : null;
 }
 
+/** @param {string[]} lines */
 function finishNote(lines) {
   let text = lines.join('\n').replace(/<!--[\s\S]*?-->/g, '');
 
@@ -98,7 +123,10 @@ function finishNote(lines) {
   return trimmed;
 }
 
-/** The kind this PR is grouped under, or null when it carries no managed kind. */
+/**
+ * The kind this PR is grouped under, or null when it carries no managed kind.
+ * @param {Array<string | { name?: string } | null | undefined> | null | undefined} labels
+ */
 export function pullRequestKind(labels) {
   const names = new Set(
     (labels ?? []).map((label) => (typeof label === 'string' ? label : label?.name)).filter(Boolean),
@@ -106,7 +134,10 @@ export function pullRequestKind(labels) {
   return MANAGED_KINDS.find((kind) => names.has(kind)) ?? null;
 }
 
-/** True when the v2 "Breaking change" box is checked outside any fenced block. */
+/**
+ * True when the v2 "Breaking change" box is checked outside any fenced block.
+ * @param {unknown} body
+ */
 export function isBreakingChange(body) {
   const text = String(body ?? '').replaceAll('\r\n', '\n');
   const lines = [];
@@ -132,6 +163,7 @@ export function isBreakingChange(body) {
 /**
  * Splits merged pull requests into per-kind groups of harvested notes plus the
  * list of PRs that still need a line. Input order is preserved inside a group.
+ * @param {PullRequest[] | null | undefined} pullRequests
  */
 export function collectReleaseNotes(pullRequests) {
   const groups = new Map();
@@ -170,11 +202,13 @@ export function collectReleaseNotes(pullRequests) {
   return { groups: ordered, missing };
 }
 
+/** @param {NoteEntry} entry */
 function attribution(entry) {
   const reference = entry.url ? `[#${entry.number}](${entry.url})` : `#${entry.number}`;
   return entry.author ? `(${reference}, @${entry.author})` : `(${reference})`;
 }
 
+/** @param {NoteEntry} entry */
 function renderNoteBullet(entry) {
   const prefix = entry.breaking ? '[BREAKING] ' : '';
   const lines = `${prefix}${entry.note}`.split('\n');
@@ -183,7 +217,11 @@ function renderNoteBullet(entry) {
   return rendered.join('\n');
 }
 
-/** Renders the whole draft. Markdown only; nothing here touches the repository. */
+/**
+ * Renders the whole draft. Markdown only; nothing here touches the repository.
+ * @param {{ groups: Array<{ kind: string | null, heading: string, entries: NoteEntry[] }>, missing: NoteEntry[] }} collected
+ * @param {{ since?: string, until?: string, total?: number }} [meta]
+ */
 export function renderDraftChangelog({ groups, missing }, meta = {}) {
   const {
     since = '',
@@ -230,7 +268,10 @@ export function renderDraftChangelog({ groups, missing }, meta = {}) {
     .trimEnd()}\n`;
 }
 
-/** Pull request numbers referenced by the commits in a `git log` subject list. */
+/**
+ * Pull request numbers referenced by the commits in a `git log` subject list.
+ * @param {unknown} log
+ */
 export function pullRequestNumbersFromLog(log) {
   const numbers = [];
   const seen = new Set();
@@ -245,6 +286,10 @@ export function pullRequestNumbersFromLog(log) {
   return numbers.sort((a, b) => a - b);
 }
 
+/**
+ * @param {string} repository
+ * @param {number[]} numbers
+ */
 export function pullRequestQuery(repository, numbers) {
   const [owner, name] = repository.split('/');
   if (!owner || !name) throw new Error(`--repo must be owner/name; got ${repository}`);
@@ -255,10 +300,16 @@ export function pullRequestQuery(repository, numbers) {
   return `query {\n  repository(owner: "${owner}", name: "${name}") {\n${selections}\n  }\n}`;
 }
 
+/** @param {string[]} args */
 function git(args) {
   return execFileSync('git', args, { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
 }
 
+/**
+ * @param {string} repository
+ * @param {number[]} numbers
+ * @param {number} [chunkSize]
+ */
 function fetchPullRequests(repository, numbers, chunkSize = 25) {
   const fetched = [];
   for (let index = 0; index < numbers.length; index += chunkSize) {
@@ -284,6 +335,7 @@ function fetchPullRequests(repository, numbers, chunkSize = 25) {
   return fetched;
 }
 
+/** @param {string[]} argv */
 function parseArgs(argv) {
   const options = { since: '', until: 'HEAD', repo: 'nanocoai/nanoclaw', json: false };
   for (let index = 0; index < argv.length; index += 1) {
@@ -295,7 +347,7 @@ function parseArgs(argv) {
     if (arg === '--since' || arg === '--until' || arg === '--repo') {
       const value = argv[index + 1];
       if (!value) throw new Error(`${arg} requires a value`);
-      options[arg.slice(2)] = value;
+      options[/** @type {'since' | 'until' | 'repo'} */ (arg.slice(2))] = value;
       index += 1;
       continue;
     }
@@ -304,6 +356,7 @@ function parseArgs(argv) {
   return options;
 }
 
+/** @param {string[]} argv */
 export function main(argv) {
   const [command, ...rest] = argv;
   if (command !== 'draft') {
@@ -332,7 +385,7 @@ if (import.meta.url === pathToFileURL(process.argv[1] ?? '').href) {
   try {
     main(process.argv.slice(2));
   } catch (error) {
-    process.stderr.write(`${error.message}\n`);
+    process.stderr.write(`${/** @type {Error} */ (error).message}\n`);
     process.exitCode = 1;
   }
 }

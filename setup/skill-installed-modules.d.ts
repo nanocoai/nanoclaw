@@ -9,7 +9,8 @@
  * only when the import resolves to nothing, so once a skill installs the real
  * code, its own types win over these. The cost: a wildcard also matches a
  * misspelled name that starts the same way (`pino-typo`), so keep this list
- * to the names the setup steps really import.
+ * to the names the setup steps really import. CI's combined-channels job
+ * runs this check with every skill installed, where the real types apply.
  */
 /* eslint-disable @typescript-eslint/no-explicit-any */
 declare module 'qrcode*';

@@ -29,11 +29,15 @@ export function queryHost(root, timeoutMs = 1000) {
     const socket = net.createConnection(join(root, 'data/ncl.sock'));
     let buffer = '';
     const timer = setTimeout(() => done(new Error('Host status timed out')), timeoutMs);
+    /**
+     * @param {unknown} error
+     * @param {HostStatus} [status]
+     */
     function done(error, status) {
       clearTimeout(timer);
       socket.destroy();
       if (error) reject(error);
-      else resolve(status);
+      else resolve(/** @type {HostStatus} */ (status));
     }
     socket.once('error', (error) => done(error));
     socket.once('end', () => done(new Error('Host closed without a status response')));
@@ -99,7 +103,7 @@ export async function waitForHost(root, { previous = '', pid, startedAfter, chan
         reason = `Channel ${channel} is not connected in the running host`;
       } else return status;
     } catch (error) {
-      reason = error.message;
+      reason = /** @type {Error} */ (error).message;
     }
     await delay(Math.min(250, Math.max(0, deadline - Date.now())));
   }
@@ -108,6 +112,7 @@ export async function waitForHost(root, { previous = '', pid, startedAfter, chan
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   const [mode, root, ...args] = process.argv.slice(2);
+  /** @param {string} flag */
   const value = (flag) => args[args.indexOf(flag) + 1];
   try {
     if (mode === 'snapshot') {
@@ -142,7 +147,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
         'Usage: host-status.mjs snapshot|wait <project-root> [--previous <instance>] [--pid <pid>] [--channel <instance>]',
       );
   } catch (error) {
-    console.error(error.message);
+    console.error(/** @type {Error} */ (error).message);
     process.exitCode = 1;
   }
 }

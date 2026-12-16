@@ -8,7 +8,7 @@
     "declarationMap": false,
     "sourceMap": false,
     "allowJs": true,
-    "checkJs": false
+    "checkJs": true
   },
   "include": [
     "setup/**/*",

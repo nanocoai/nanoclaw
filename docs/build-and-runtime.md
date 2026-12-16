@@ -61,7 +61,7 @@ Both paths end with Bun running the same source file from `/app/src/index.ts`.
 - **`checks`** installs host deps (`pnpm install --frozen-lockfile`) and container deps (`bun install --frozen-lockfile` in `container/agent-runner/`), then runs these checks. Each one runs even when an earlier one failed, so one run reports every problem:
   1. `pnpm run format:check`
   2. `pnpm exec tsc --noEmit` (host typecheck)
-  3. `pnpm run typecheck:tools` (typecheck of the TypeScript files in `setup/` and `scripts/`, from `tsconfig.tools.json`; their `.mjs` files are not checked)
+  3. `pnpm run typecheck:tools` (typecheck of the TypeScript and `.mjs` files in `setup/` and `scripts/`, from `tsconfig.tools.json`; the combined-channels job runs it again with every channel skill installed)
   4. `pnpm exec tsc -p container/agent-runner/tsconfig.json --noEmit` (container typecheck)
   5. `pnpm run lint` (ESLint over `src/`; rules set to `error` fail the run, warnings do not)
 - **`test`** runs the host tests (`pnpm exec vitest run`) in shards, on each supported Node version.
