@@ -281,6 +281,7 @@ function parseCallerContext(value: unknown): CallerContext | undefined {
       sessionId: record.sessionId,
       agentGroupId: record.agentGroupId,
       messagingGroupId: record.messagingGroupId,
+      ...(typeof record.threadId === 'string' && { threadId: record.threadId }),
     };
   }
   return undefined;
