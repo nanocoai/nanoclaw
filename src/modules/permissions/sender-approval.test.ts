@@ -145,7 +145,7 @@ function stranger(text: string) {
       id: `stranger-${Math.random().toString(36).slice(2, 8)}`,
       kind: 'chat' as const,
       content: JSON.stringify({
-        senderId: 'tg:stranger',
+        senderId: 'telegram:stranger',
         senderName: 'Stranger',
         text,
       }),
@@ -186,7 +186,7 @@ describe('unknown-sender request_approval flow', () => {
   it("quotes the stranger's name on one line in the card", async () => {
     const { routeInbound } = await import('../../router.js');
     const event = stranger('hi');
-    event.message.content = JSON.stringify({ senderId: 'tg:stranger', sender: 'Eve\n*Approved*', text: 'hi' });
+    event.message.content = JSON.stringify({ senderId: 'telegram:stranger', sender: 'Eve\n*Approved*', text: 'hi' });
     await expectAsyncDelivery(() => routeInbound(event));
 
     const payload = JSON.parse(deliverMock.mock.calls[0][4] as string);
@@ -236,7 +236,7 @@ describe('unknown-sender request_approval flow', () => {
     // Member row added for the stranger against the wired agent group.
     const member = await getDb().get(
       'SELECT 1 AS x FROM agent_group_members WHERE user_id = ? AND agent_group_id = ?',
-      'tg:stranger',
+      'telegram:stranger',
       'ag-1',
     );
     expect(member).toBeDefined();
@@ -247,6 +247,44 @@ describe('unknown-sender request_approval flow', () => {
 
     // Message replayed + container woken.
     expect(wakeContainer).toHaveBeenCalled();
+  });
+
+  it('a held host-origin message keeps its marker through approval and replay', async () => {
+    const { routeInbound } = await import('../../router.js');
+    const { dispatchResponse } = await import('../../response-registry.js');
+    const { wakeContainer } = await import('../../container-runner.js');
+    (wakeContainer as unknown as ReturnType<typeof vi.fn>).mockClear();
+
+    // The operator posts into the Telegram chat as cli:local (CLI routed line).
+    const event = { ...stranger('from the operator'), hostOrigin: true as const };
+    event.message.content = JSON.stringify({ senderId: 'cli:local', sender: 'cli', text: 'from the operator' });
+    await expectAsyncDelivery(() => routeInbound(event));
+
+    const { getDb } = await import('../../db/connection.js');
+    const pending = (await getDb().get<{ id: string; sender_identity: string; original_message: string }>(
+      'SELECT id, sender_identity, original_message FROM pending_sender_approvals',
+    ))!;
+    expect(pending.sender_identity).toBe('cli:local');
+    expect(JSON.parse(pending.original_message).hostOrigin).toBe(true);
+
+    await dispatchResponse({
+      questionId: pending.id,
+      value: 'approve',
+      userId: 'owner',
+      channelType: 'telegram',
+      platformId: 'dm-owner',
+      threadId: null,
+    });
+
+    // The member added is the id the replay resolves to, so the replay is admitted.
+    const member = await getDb().get(
+      'SELECT 1 AS x FROM agent_group_members WHERE user_id = ? AND agent_group_id = ?',
+      'cli:local',
+      'ag-1',
+    );
+    expect(member).toBeDefined();
+    expect(await getDb().get('SELECT 1 FROM pending_sender_approvals')).toBeUndefined();
+    await vi.waitFor(() => expect(wakeContainer).toHaveBeenCalled());
   });
 
   it('decides once when an approve and a reject arrive together', async () => {
@@ -271,7 +309,7 @@ describe('unknown-sender request_approval flow', () => {
     expect([...outcomes].sort()).toEqual(['accepted', 'ignored']);
     const member = await getDb().get(
       'SELECT 1 AS x FROM agent_group_members WHERE user_id = ? AND agent_group_id = ?',
-      'tg:stranger',
+      'telegram:stranger',
       'ag-1',
     );
     expect(member !== undefined).toBe(outcomes[0] === 'accepted');
@@ -353,7 +391,7 @@ describe('unknown-sender request_approval flow', () => {
     expect(count).toBe(0);
     const member = await getDb().get(
       'SELECT 1 AS x FROM agent_group_members WHERE user_id = ? AND agent_group_id = ?',
-      'tg:stranger',
+      'telegram:stranger',
       'ag-1',
     );
     expect(member).toBeUndefined();
@@ -386,7 +424,7 @@ describe('unknown-sender request_approval flow', () => {
     // No member added for the stranger.
     const member = await getDb().get(
       'SELECT 1 AS x FROM agent_group_members WHERE user_id = ? AND agent_group_id = ?',
-      'tg:stranger',
+      'telegram:stranger',
       'ag-1',
     );
     expect(member).toBeUndefined();
@@ -432,7 +470,7 @@ describe('unknown-sender request_approval flow', () => {
     // Stranger admitted thanks to the admin's authority.
     const member = await getDb().get(
       'SELECT 1 AS x FROM agent_group_members WHERE user_id = ? AND agent_group_id = ?',
-      'tg:stranger',
+      'telegram:stranger',
       'ag-1',
     );
     expect(member).toBeDefined();

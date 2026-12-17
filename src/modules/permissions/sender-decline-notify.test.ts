@@ -143,7 +143,7 @@ function strangerDm(text: string) {
       id: `stranger-${Math.random().toString(36).slice(2, 8)}`,
       kind: 'chat' as const,
       content: JSON.stringify({
-        senderId: 'tg:stranger',
+        senderId: 'telegram:stranger',
         // handleUnknownSender reads `sender` for the display name (same
         // extraction the request_approval card uses).
         sender: 'Stranger',
@@ -217,7 +217,7 @@ describe('unknown-sender decline_notify flow', () => {
     expect(fyi.type).toBeUndefined(); // not ask_question
     expect(fyi.options).toBeUndefined();
     expect(fyi.text).toContain('FYI');
-    expect(fyi.text).toContain('"Stranger" ("tg:stranger")');
+    expect(fyi.text).toContain('"Stranger" ("telegram:stranger")');
     expect(fyi.text).toContain('ncl members add');
 
     // Drop recorded. (The gate writes reason 'unknown_sender_decline_notify';
@@ -228,7 +228,7 @@ describe('unknown-sender decline_notify flow', () => {
       'dm-stranger',
     );
     expect(drop).toBeDefined();
-    expect(drop!.user_id).toBe('tg:stranger');
+    expect(drop!.user_id).toBe('telegram:stranger');
 
     // No card rows anywhere — only the decline stamp.
     const rows = await getDb().all<{ id: string }>('SELECT id FROM pending_sender_approvals');
@@ -342,7 +342,7 @@ describe('unknown-sender decline_notify flow', () => {
       'group-team',
     );
     expect(drop).toBeDefined();
-    expect(drop!.user_id).toBe('tg:stranger');
+    expect(drop!.user_id).toBe('telegram:stranger');
     const stamps = await getDb().get<{ c: number }>('SELECT COUNT(*) AS c FROM pending_sender_approvals');
     expect(stamps).toBeDefined();
     expect(stamps!.c).toBe(0);
