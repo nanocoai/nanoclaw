@@ -48,7 +48,10 @@ async function appendHostTaskNote(agentGroupId: string, seriesId: string, note: 
   }
 }
 
-export async function handleRecurrence(inDb: InboundMailbox, session: Session): Promise<void> {
+export async function handleRecurrence(
+  inDb: InboundMailbox,
+  session: Pick<Session, 'id' | 'agent_group_id'>,
+): Promise<void> {
   const recurring = inDb.getCompletedRecurring();
   // Resolved per call, not cached at module load: a group timezone change
   // (approved `groups config update --timezone`) must shift the series from
