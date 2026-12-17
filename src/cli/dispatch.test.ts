@@ -654,6 +654,34 @@ describe('CLI scope enforcement', () => {
     expect(approvalState.requestApproval).toHaveBeenCalledTimes(1);
   });
 
+  it.each([
+    ['missing', undefined],
+    ['malformed', { caller: 'agent', sessionId: 's1' }],
+    ['unknown caller', { caller: 'root' }],
+  ])('approval replay with a %s caller context is refused, not run as the host', async (_name, callerContext) => {
+    mockGetContainerConfig.mockReturnValue({ cli_scope: 'group' });
+    mockGetSession.mockReturnValue({ id: 's1', agent_group_id: 'g1', messaging_group_id: 'mg1' });
+    mockGetAgentGroup.mockReturnValue({ id: 'g1', name: 'Group One' });
+
+    await dispatch({ id: '1', command: 'approval-context-command', args: {} }, agentCtx());
+    const approval = approvalState.requestApproval.mock.calls[0][0] as { payload: Record<string, unknown> };
+    const payload = { ...approval.payload, callerContext };
+    const grantRow = { approval_id: 'appr-bad-ctx', action: 'cli_command', payload: JSON.stringify(payload) };
+    mockGetPendingApproval.mockReturnValue(grantRow);
+
+    const notify = vi.fn();
+    await approvalState.approvalHandler!({
+      session: { id: 's1', agent_group_id: 'g1', messaging_group_id: 'mg1' },
+      payload,
+      approval: grantRow,
+      userId: 'telegram:admin',
+      notify,
+    });
+
+    expect(approvalState.observedContexts).toHaveLength(0); // the command never ran
+    expect(notify.mock.calls[0][0]).toContain('not run');
+  });
+
   // --- Grant-carrying replay (the `approved: true` boolean no longer exists) ---
 
   it('replay with a dead grant (row deleted) refuses instead of re-holding', async () => {
