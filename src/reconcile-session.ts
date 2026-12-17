@@ -133,17 +133,18 @@ export function decideStuckAction(args: {
 }
 
 /**
- * A per-task session with no live tasks, no running container and nothing due
- * is spent → close it. Due messages (an approval's answer, or rows a reaped
- * container had claimed) keep it open for the next tick to wake.
+ * A per-task session with no live tasks, no running container and no pending
+ * messages is spent → close it. Pending messages (an approval's answer, or rows
+ * a reaped container had claimed, due now or waiting out a retry backoff) keep
+ * it open for the sweep to wake once they are due.
  */
 export function shouldCloseTaskSession(
   threadId: string | null,
   containerRunning: boolean,
   liveTaskCount: number,
-  dueCount: number,
+  pendingCount: number,
 ): boolean {
-  return isTaskThread(threadId) && !containerRunning && liveTaskCount === 0 && dueCount === 0;
+  return isTaskThread(threadId) && !containerRunning && liveTaskCount === 0 && pendingCount === 0;
 }
 
 /** Reconcile one session against current state. Missing/closed sessions no-op. */
@@ -211,8 +212,8 @@ async function maintainSessionMailbox(
 
   if (isTaskThread(session.thread_id)) {
     const liveTasks = mailbox.countLiveTasks();
-    const due = mailbox.countDueMessages();
-    if (shouldCloseTaskSession(session.thread_id, isContainerRunning(session.id), liveTasks, due)) {
+    const pending = mailbox.countPendingMessages();
+    if (shouldCloseTaskSession(session.thread_id, isContainerRunning(session.id), liveTasks, pending)) {
       await updateSession(session.id, { status: 'closed' });
       log.info('Closed spent task session', { sessionId: session.id, threadId: session.thread_id });
     }

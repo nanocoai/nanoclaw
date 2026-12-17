@@ -142,12 +142,14 @@ describe('stopOrphanedSessions', () => {
     expect(stop).toHaveBeenCalledWith('orphaned');
   });
 
-  it('stops a session that was closed while its container runs', async () => {
+  it('reopens, rather than stops, a session closed while its container runs', async () => {
     const stop = await adopt();
     await getDb().run("UPDATE sessions SET status = 'closed' WHERE id = ?", 'sess-1');
-    expect(await stopOrphanedSessions()).toBe(1);
-    expect(stop).toHaveBeenCalledWith('orphaned');
-    await vi.waitFor(() => expect(isContainerRunning('sess-1')).toBe(false));
+    expect(await stopOrphanedSessions()).toBe(0);
+    expect(stop).not.toHaveBeenCalled();
+    expect(isContainerRunning('sess-1')).toBe(true);
+    // Back under the sweep, which reaps the container when idle and closes the session once spent.
+    expect((await getSession('sess-1'))?.status).toBe('active');
   });
 
   it('asks nothing of the runtime when this process supervises nothing', async () => {

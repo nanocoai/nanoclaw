@@ -366,7 +366,7 @@ describe('shouldCloseTaskSession', () => {
     expect(shouldCloseTaskSession('system:tasks:task-1', true, 0, 0)).toBe(false);
   });
 
-  it('keeps it while messages are due (an approval answered after its container was reaped)', () => {
+  it('keeps it while messages are pending (an approval answered after its container was reaped, or a retry in backoff)', () => {
     expect(shouldCloseTaskSession('system:tasks:task-1', false, 0, 1)).toBe(false);
   });
 
