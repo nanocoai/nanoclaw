@@ -61,6 +61,7 @@ import { deletePendingSenderApproval, getPendingSenderApproval } from './db/pend
 import { hasAdminPrivilege } from './db/user-roles.js';
 import { getUser, upsertUser } from './db/users.js';
 import { declineAndNotify, requestSenderApproval } from './sender-approval.js';
+import { resolveSender } from './sender-identity.js';
 import { ensureUserDm } from './user-dm.js';
 
 // ── Free-text name input state ──
@@ -84,37 +85,16 @@ const awaitingNameInput = new Map<string, PendingNameInput>();
 const agentCards = new Map<string, { retired: Set<string>; sending: boolean; blocked?: string }>();
 
 async function extractAndUpsertUser(event: InboundEvent): Promise<string | null> {
-  let content: Record<string, unknown>;
-  try {
-    content = JSON.parse(event.message.content) as Record<string, unknown>;
-  } catch {
-    return null;
-  }
+  // The rule for which user a message is from lives in ./sender-identity.ts.
+  const sender = resolveSender(event);
+  if (!sender) return null;
 
-  // chat-sdk-bridge serializes author info as a nested `author.userId` and
-  // does NOT populate top-level `senderId`. Older adapters (v1, native) put
-  // `senderId` or `sender` directly at the top level. Check all three.
-  const senderIdField = typeof content.senderId === 'string' ? content.senderId : undefined;
-  const senderField = typeof content.sender === 'string' ? content.sender : undefined;
-  const author =
-    typeof content.author === 'object' && content.author !== null
-      ? (content.author as Record<string, unknown>)
-      : undefined;
-  const authorUserId = typeof author?.userId === 'string' ? (author.userId as string) : undefined;
-  const senderName =
-    (typeof content.senderName === 'string' ? content.senderName : undefined) ??
-    (typeof author?.fullName === 'string' ? (author.fullName as string) : undefined) ??
-    (typeof author?.userName === 'string' ? (author.userName as string) : undefined);
-
-  const rawHandle = senderIdField ?? senderField ?? authorUserId;
-  if (!rawHandle) return null;
-
-  const userId = rawHandle.includes(':') ? rawHandle : `${event.channelType}:${rawHandle}`;
+  const { userId } = sender;
   if (!(await getUser(userId))) {
     await upsertUser({
       id: userId,
       kind: event.channelType,
-      display_name: senderName ?? null,
+      display_name: sender.displayName,
       created_at: new Date().toISOString(),
     });
   }
