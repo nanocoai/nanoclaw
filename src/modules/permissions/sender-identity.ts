@@ -8,10 +8,12 @@
  * Two content shapes reach the resolver:
  *  - Bridge (Chat SDK) messages carry an `author` object. The handle is
  *    `senderId`, else `author.userId`; nothing else. `sender` holds the name.
- *  - Native adapters put the handle in `senderId`. Adapters do not agree on
- *    what `sender` means (DeltaChat puts a display name there), so it is
- *    read only for WhatsApp, whose adapter sends the JID in `sender`, and
- *    only when it looks like one (has an '@').
+ *  - Native adapters put the handle in `senderId`. `sender` is never read as
+ *    an id: adapters use it for a display name (DeltaChat) or, in WhatsApp
+ *    adapters older than the one that sends `senderId`, for the JID. Messages
+ *    held for approval under such an adapter are given a `senderId` by
+ *    migration 028; a live message from one resolves to no user, and the
+ *    host warns (see isOutdatedWhatsAppMessage).
  *
  * The handle is then namespaced with the event's own channel unless it already
  * carries that channel's prefix. A colon alone does not make a prefix: Teams
@@ -24,9 +26,6 @@
  */
 import type { InboundEvent } from '../../channels/adapter.js';
 import { namespacedUserId } from '../../platform-id.js';
-
-/** Channels whose native adapter sends the handle in `sender`, not `senderId`. */
-const SENDER_FIELD_IS_HANDLE = new Set(['whatsapp']);
 
 export interface ResolvedSender {
   userId: string;
@@ -54,10 +53,7 @@ export function resolveSender(event: InboundEvent): ResolvedSender | null {
   if (author) {
     handle = str(content.senderId) ?? str(author.userId);
   } else {
-    // A WhatsApp JID always has an '@'; anything else in sender is a name.
-    const jid = str(content.sender);
-    handle =
-      str(content.senderId) ?? (SENDER_FIELD_IS_HANDLE.has(event.channelType) && jid?.includes('@') ? jid : undefined);
+    handle = str(content.senderId);
   }
   if (!handle) return null;
 
@@ -71,4 +67,19 @@ function senderUserId(event: InboundEvent, handle: string): string {
   // event's own prefix, as it always has.
   if (event.hostOrigin === true && handle.includes(':')) return handle;
   return namespacedUserId(event.channelType, handle);
+}
+
+/**
+ * A message from a WhatsApp adapter that predates `senderId`: the JID is only
+ * in `sender`. Such a message resolves to no user, so the host warns that the
+ * adapter needs refreshing (`/add-whatsapp`, or `/update-nanoclaw`).
+ */
+export function isOutdatedWhatsAppMessage(event: InboundEvent): boolean {
+  if (event.channelType !== 'whatsapp') return false;
+  try {
+    const content = JSON.parse(event.message.content) as Record<string, unknown>;
+    return str(content.senderId) === undefined && (str(content.sender)?.includes('@') ?? false);
+  } catch {
+    return false;
+  }
 }
