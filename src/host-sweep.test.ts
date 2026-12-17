@@ -355,19 +355,23 @@ describe('resetStuckProcessingRows — orphan claim cleanup', () => {
 
 describe('shouldCloseTaskSession', () => {
   it('closes a spent per-task session (no live tasks, no container)', () => {
-    expect(shouldCloseTaskSession('system:tasks:task-1', false, 0)).toBe(true);
+    expect(shouldCloseTaskSession('system:tasks:task-1', false, 0, 0)).toBe(true);
   });
 
   it('keeps it while a task is still live (recurring re-armed, or pending/paused)', () => {
-    expect(shouldCloseTaskSession('system:tasks:task-1', false, 1)).toBe(false);
+    expect(shouldCloseTaskSession('system:tasks:task-1', false, 1, 0)).toBe(false);
   });
 
   it('keeps it while its container is running (mid-fire)', () => {
-    expect(shouldCloseTaskSession('system:tasks:task-1', true, 0)).toBe(false);
+    expect(shouldCloseTaskSession('system:tasks:task-1', true, 0, 0)).toBe(false);
+  });
+
+  it('keeps it while messages are due (an approval answered after its container was reaped)', () => {
+    expect(shouldCloseTaskSession('system:tasks:task-1', false, 0, 1)).toBe(false);
   });
 
   it('never touches non-task sessions', () => {
-    expect(shouldCloseTaskSession('telegram:12345', false, 0)).toBe(false);
-    expect(shouldCloseTaskSession(null, false, 0)).toBe(false);
+    expect(shouldCloseTaskSession('telegram:12345', false, 0, 0)).toBe(false);
+    expect(shouldCloseTaskSession(null, false, 0, 0)).toBe(false);
   });
 });
