@@ -73,6 +73,41 @@ async function seed(): Promise<void> {
   await member('teams:29:dan', 'ag-2', '29:alice');
   await role('teams:29:dan', 'admin', 'ag-2', '29:alice');
 
+  // Frank: two bare global-owner rows (NULL group lets them repeat).
+  await user('29:frank', 'teams', 'Frank');
+  await role('29:frank', 'owner', null);
+  await db.run(
+    `INSERT INTO user_roles (user_id, role, agent_group_id, granted_by, granted_at) VALUES ('29:frank', 'owner', NULL, NULL, '2026-11-01T00:00:00.000Z')`,
+  );
+
+  // Gail: declined before, so a decline stamp keyed on the bare id.
+  await user('29:gail', 'teams', 'Gail');
+  await db.run(
+    `INSERT INTO pending_sender_approvals (id, messaging_group_id, agent_group_id, sender_identity, sender_name, original_message, approver_user_id, created_at)
+     VALUES ('decline:mg-chan:29:gail', 'mg-chan', 'ag-1', '29:gail', 'Gail', ?, '', ?)`,
+    teamsMessage('29:gail'),
+    T,
+  );
+
+  // Hank: the bare Teams row, and a prefixed row of another kind.
+  await user('29:hank', 'teams', 'Hank');
+  await user('teams:29:hank', 'discord', 'not Hank');
+  await role('29:hank', 'admin', 'ag-1');
+  await role('teams:29:hank', 'owner', null);
+
+  // A held ncl request naming Alice.
+  await db.run(
+    `INSERT INTO pending_approvals (approval_id, request_id, action, payload, created_at)
+     VALUES ('appr-1', 'req-1', 'cli_command', ?, ?), ('appr-2', 'req-2', 'install_packages', ?, ?)`,
+    JSON.stringify({
+      frame: { id: 'f', command: 'roles-grant', args: { user_id: '29:alice', role: 'admin', also: ['29:alice', 'x'] } },
+      callerContext: { caller: 'host' },
+    }),
+    T,
+    JSON.stringify({ apt: ['29:alice'] }),
+    T,
+  );
+
   // Not Teams people: a colon id another channel wrote, and operator ids.
   await user('29:x', 'discord', 'X');
   await user('cli:local', 'teams', 'cli');
@@ -188,7 +223,7 @@ describe('migration 027 teams-user-ids', () => {
     expect(ids).not.toContain('teams:29:x');
     expect(ids).not.toContain('teams:cli:local');
     // No bare Teams id is left, and nothing points at one.
-    expect(ids.filter((id) => /^\d+:/.test(id) && id !== '29:x')).toEqual([]);
+    expect(ids.filter((id) => /^\d+:/.test(id) && id !== '29:x')).toEqual(['29:hank']);
   });
 
   it('keeps one pending request per person and chat, matching what its replay resolves to', async () => {
@@ -197,7 +232,9 @@ describe('migration 027 teams-user-ids', () => {
       sender_identity: string;
       approver_user_id: string;
       original_message: string;
-    }>('SELECT id, sender_identity, approver_user_id, original_message FROM pending_sender_approvals');
+    }>(
+      `SELECT id, sender_identity, approver_user_id, original_message FROM pending_sender_approvals WHERE sender_name = 'Erin'`,
+    );
     expect(rows.map((r) => r.id)).toEqual(['nsa-prefixed']);
     const [row] = rows;
     expect(row.sender_identity).toBe('teams:29:erin');
@@ -205,6 +242,37 @@ describe('migration 027 teams-user-ids', () => {
     // Approval adds sender_identity as a member and replays original_message:
     // both must name the same user, or the approved person stays held.
     expect(resolveSender(JSON.parse(row.original_message) as InboundEvent)?.userId).toBe(row.sender_identity);
+  });
+
+  it('leaves one row when two bare rows held the same global role', async () => {
+    expect(await roles('teams:29:frank')).toEqual([{ role: 'owner', agent_group_id: null }]);
+    const kept = await getDb().get<{ granted_at: string }>(
+      `SELECT granted_at FROM user_roles WHERE user_id = 'teams:29:frank'`,
+    );
+    expect(kept?.granted_at).toBe('2026-11-01T00:00:00.000Z'); // the earliest grant
+  });
+
+  it('rewrites a decline stamp, row id included', async () => {
+    const stamp = await getDb().get<{ id: string; sender_identity: string }>(
+      `SELECT id, sender_identity FROM pending_sender_approvals WHERE sender_name = 'Gail'`,
+    );
+    expect(stamp).toEqual({ id: 'decline:mg-chan:teams:29:gail', sender_identity: 'teams:29:gail' });
+  });
+
+  it('does not merge into a prefixed row of another kind', async () => {
+    const ids = await userIds();
+    expect(ids).toEqual(expect.arrayContaining(['29:hank', 'teams:29:hank']));
+    expect(await roles('29:hank')).toEqual([{ role: 'admin', agent_group_id: 'ag-1' }]);
+    expect(await roles('teams:29:hank')).toEqual([{ role: 'owner', agent_group_id: null }]);
+  });
+
+  it('rewrites the person in a held ncl request, and only exact values in cli_command rows', async () => {
+    const rows = await getDb().all<{ approval_id: string; payload: string }>(
+      'SELECT approval_id, payload FROM pending_approvals ORDER BY approval_id',
+    );
+    const cli = JSON.parse(rows[0].payload) as { frame: { args: Record<string, unknown> } };
+    expect(cli.frame.args).toEqual({ user_id: 'teams:29:alice', role: 'admin', also: ['teams:29:alice', 'x'] });
+    expect(JSON.parse(rows[1].payload)).toEqual({ apt: ['29:alice'] });
   });
 
   it('a lone bare pending request is renamed, not dropped', async () => {
