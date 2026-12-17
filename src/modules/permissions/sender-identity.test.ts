@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 
 import type { InboundEvent } from '../../channels/adapter.js';
-import { resolveSender } from './sender-identity.js';
+import { isOutdatedWhatsAppMessage, resolveSender } from './sender-identity.js';
 
 function ev(channelType: string, content: unknown, extra: Partial<InboundEvent> = {}): InboundEvent {
   return {
@@ -35,12 +35,13 @@ describe('resolveSender', () => {
       ev('signal', { text: 'hi', senderId: 'signal:+15551234567', sender: 'Bob' }),
       'signal:+15551234567',
     ],
+    // sender is never an id, on any channel: an old adapter's JID-only message is no one.
     [
-      'WhatsApp with the JID in sender only',
+      'WhatsApp with the JID in sender only (old adapter)',
       ev('whatsapp', { text: 'hi', sender: '4915@s.whatsapp.net' }),
-      'whatsapp:4915@s.whatsapp.net',
+      null,
     ],
-    ['WhatsApp sender that is not a JID (a name)', ev('whatsapp', { text: 'hi', sender: 'Bob' }), null],
+    ['WhatsApp sender that is a name', ev('whatsapp', { text: 'hi', sender: 'Bob' }), null],
     ['DeltaChat with no address (name in sender)', ev('deltachat', { text: 'hi', sender: 'Bob' }), null],
     ['native sender field on a non-WhatsApp channel', ev('telegram', { text: 'hi', sender: 'telegram:42' }), null],
     ['own-prefixed id', ev('telegram', { text: 'hi', senderId: 'telegram:42' }), 'telegram:42'],
@@ -106,5 +107,20 @@ describe('resolveSender', () => {
     // A row stored before the marker existed reads as unmarked.
     const legacy = JSON.stringify(ev('telegram', { text: 'hi', senderId: 'cli:local' }));
     expect(resolveSender(JSON.parse(legacy) as InboundEvent)?.userId).toBe('telegram:cli:local');
+  });
+});
+
+describe('isOutdatedWhatsAppMessage', () => {
+  it.each([
+    ['old adapter: JID in sender, no senderId', ev('whatsapp', { text: 'hi', sender: '4915@s.whatsapp.net' }), true],
+    [
+      'current adapter: senderId present',
+      ev('whatsapp', { text: 'hi', sender: '4915@s.whatsapp.net', senderId: 'whatsapp:4915@s.whatsapp.net' }),
+      false,
+    ],
+    ['a name in sender', ev('whatsapp', { text: 'hi', sender: 'Bob' }), false],
+    ['another channel', ev('deltachat', { text: 'hi', sender: 'bob@example.org' }), false],
+  ])('%s', (_label, event, expected) => {
+    expect(isOutdatedWhatsAppMessage(event)).toBe(expected);
   });
 });

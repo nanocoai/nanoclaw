@@ -61,7 +61,7 @@ import { deletePendingSenderApproval, getPendingSenderApproval } from './db/pend
 import { hasAdminPrivilege } from './db/user-roles.js';
 import { getUser, upsertUser } from './db/users.js';
 import { declineAndNotify, requestSenderApproval } from './sender-approval.js';
-import { resolveSender } from './sender-identity.js';
+import { isOutdatedWhatsAppMessage, resolveSender } from './sender-identity.js';
 import { ensureUserDm } from './user-dm.js';
 
 // ── Free-text name input state ──
@@ -84,10 +84,33 @@ const awaitingNameInput = new Map<string, PendingNameInput>();
 // Keyed by messaging group, in memory alongside the delivery receipts.
 const agentCards = new Map<string, { retired: Set<string>; sending: boolean; blocked?: string }>();
 
+let warnedOutdatedWhatsApp = false;
+
+/**
+ * An old WhatsApp adapter sends the JID only in `sender`, which the resolver
+ * does not read, so its senders are treated as unknown. Say so once per run.
+ */
+function warnIfOutdatedWhatsApp(event: InboundEvent): void {
+  if (warnedOutdatedWhatsApp || !isOutdatedWhatsAppMessage(event)) return;
+  warnedOutdatedWhatsApp = true;
+  log.warn(
+    'WhatsApp adapter is out of date: its messages carry no senderId, so every WhatsApp sender is treated as unknown. Run /update-nanoclaw or re-run /add-whatsapp.',
+    { channelType: event.channelType },
+  );
+}
+
+/** Test hook: let the next outdated WhatsApp message warn again. */
+export function resetOutdatedWhatsAppWarningForTest(): void {
+  warnedOutdatedWhatsApp = false;
+}
+
 async function extractAndUpsertUser(event: InboundEvent): Promise<string | null> {
   // The rule for which user a message is from lives in ./sender-identity.ts.
   const sender = resolveSender(event);
-  if (!sender) return null;
+  if (!sender) {
+    warnIfOutdatedWhatsApp(event);
+    return null;
+  }
 
   const { userId } = sender;
   if (!(await getUser(userId))) {

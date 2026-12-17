@@ -509,3 +509,53 @@ describe('unknown-sender request_approval flow', () => {
     expect(member).toBeDefined();
   });
 });
+
+describe('outdated WhatsApp adapter', () => {
+  it('warns once that the adapter is out of date, and admits no one', async () => {
+    const { log } = await import('../../log.js');
+    const { resetOutdatedWhatsAppWarningForTest } = await import('./index.js');
+    resetOutdatedWhatsAppWarningForTest();
+    await createMessagingGroup({
+      id: 'mg-wa',
+      channel_type: 'whatsapp',
+      platform_id: 'wa-chat',
+      name: 'WA',
+      is_group: 1,
+      unknown_sender_policy: 'request_approval',
+      created_at: now(),
+    });
+    await createMessagingGroupAgent({
+      id: 'mga-wa',
+      messaging_group_id: 'mg-wa',
+      agent_group_id: 'ag-1',
+      engage_mode: 'pattern',
+      engage_pattern: '.',
+      sender_scope: 'all',
+      ignored_message_policy: 'drop',
+      session_mode: 'shared',
+      priority: 0,
+      created_at: now(),
+    });
+    const warn = vi.spyOn(log, 'warn');
+    const { routeInbound } = await import('../../router.js');
+    const oldAdapterMessage = (id: string) => ({
+      channelType: 'whatsapp',
+      platformId: 'wa-chat',
+      threadId: null,
+      message: {
+        id,
+        kind: 'chat' as const,
+        content: JSON.stringify({ sender: '4915@s.whatsapp.net', senderName: 'Old', text: 'hi' }),
+        timestamp: now(),
+      },
+    });
+    await routeInbound(oldAdapterMessage('wa-1'));
+    await routeInbound(oldAdapterMessage('wa-2'));
+
+    const outdated = warn.mock.calls.filter(([msg]) => String(msg).includes('WhatsApp adapter is out of date'));
+    expect(outdated).toHaveLength(1);
+    const { getDb } = await import('../../db/connection.js');
+    expect(await getDb().get(`SELECT id FROM users WHERE id LIKE 'whatsapp:%'`)).toBeUndefined();
+    warn.mockRestore();
+  });
+});
