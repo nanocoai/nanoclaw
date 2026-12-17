@@ -135,11 +135,10 @@ export interface InboundMailbox {
    * of the series' older finished occurrences, so a series keeps one copy of
    * its payload instead of one per run. Durable when the promise resolves,
    * like insertTask.
-   */
-  /**
-   * Arm a recurring series' next occurrence and clear the original's
-   * recurrence, in one step. False, with nothing written, when the original no
-   * longer carries a recurrence: another caller already armed it.
+   *
+   * Resolves true when it armed; false, with nothing written, when the
+   * original no longer carries a recurrence because another caller (the sweep
+   * and a task command can read the same finished run) already armed it.
    */
   armNextTask(originalId: string, task: Task): Promise<boolean>;
   countLiveTasks(): number;
