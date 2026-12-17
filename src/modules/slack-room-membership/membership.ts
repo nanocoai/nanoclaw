@@ -204,7 +204,11 @@ function synthesizeJoinEvent(event: MembershipEvent, platformId: string): Inboun
           ? `<@${inviter}> invited the bot to this channel. Introduce yourself briefly and say what you can help with.`
           : 'The bot was added to this channel. Introduce yourself briefly and say what you can help with.',
         sender: inviter ? `<@${inviter}>` : 'system',
-        ...(inviter ? { senderId: inviter, senderName: `<@${inviter}> (invited the bot)` } : {}),
+        // Without an inviter the greeting still needs a sender id: the
+        // resolver never reads `sender` on Slack, and the replay of a message
+        // with no sender is dropped. 'system' resolves to slack:system, the
+        // user this event has always been routed as.
+        ...(inviter ? { senderId: inviter, senderName: `<@${inviter}> (invited the bot)` } : { senderId: 'system' }),
       }),
     },
   };
