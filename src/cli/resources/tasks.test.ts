@@ -593,6 +593,38 @@ describe('tasks CLI resource', () => {
     expect(Date.parse(rows[0].process_after)).toBeGreaterThan(Date.now());
   });
 
+  it('two passes over the same finished recurring run (the sweep and a task command) re-arm it once', async () => {
+    const created = await dispatch(
+      {
+        id: 'race-c',
+        command: 'tasks-create',
+        args: { name: 'race', prompt: 'x', recurrence: '0 9 * * *', 'process-after': '2026-01-15T09:00:00Z' },
+      },
+      agentCtx('ag-1', 'chat-1'),
+    );
+    expect(created.ok).toBe(true);
+    if (!created.ok) return;
+    const { series_id, session_id } = created.data as { series_id: string; session_id: string };
+    const session = await getSession(session_id);
+    if (!session) throw new Error('task session missing');
+    ackRun('ag-1', session_id, series_id);
+
+    // Each pass reads the finished run, then yields at the timezone lookup before arming.
+    const pass = () =>
+      withMailboxSession('ag-1', session_id, async (mailbox) => {
+        mailbox.applyProcessingAcks(mailbox.getTerminalProcessingAcks());
+        await handleRecurrence(mailbox, session);
+      });
+    await Promise.all([pass(), pass()]);
+
+    const db = new Database(inboundDbPath('ag-1', session_id), { readonly: true });
+    const pending = db
+      .prepare("SELECT COUNT(*) AS count FROM messages_in WHERE kind = 'task' AND series_id = ? AND status = 'pending'")
+      .get(series_id);
+    db.close();
+    expect(pending).toEqual({ count: 1 });
+  });
+
   it('list enriches each series with run history (CronJob view)', async () => {
     const created = await dispatch(
       {

@@ -237,10 +237,17 @@ export function wrapSqliteInbound(db: Database.Database, nextSequence = () => ne
     insertTask: async (task) => insertTaskRow(db, task, nextSequence()),
     armNextTask: async (originalId, task) => {
       const sequence = nextSequence();
-      db.transaction(() => {
+      return db.transaction(() => {
+        // Claim the re-arm by clearing the original's recurrence: of two
+        // callers that read the same finished run (the sweep and a task
+        // command), only the one that clears it arms the next occurrence.
+        const claimed = db
+          .prepare('UPDATE messages_in SET recurrence = NULL WHERE id = ? AND recurrence IS NOT NULL')
+          .run(originalId);
+        if (claimed.changes === 0) return false;
         insertTaskRow(db, task, sequence);
-        clearRecurrence(db, originalId);
         compactSupersededOccurrences(db, task.seriesId, sequence);
+        return true;
       })();
     },
     cancelTask: (taskId) => (taskId === undefined ? cancelAllTasks(db) : cancelTask(db, taskId)),
