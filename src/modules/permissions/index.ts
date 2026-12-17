@@ -282,6 +282,30 @@ async function handleSenderApprovalResponse(payload: ResponsePayload): Promise<R
   const approverId = clickerId;
   const approved = payload.value === 'approve';
 
+  // An approval grants membership to row.sender_identity and then replays the
+  // stored message. Both must name the same user: a row stored under an older
+  // sender rule may hold an id the message no longer resolves to, and granting
+  // it would admit an id that is not the sender. Check before claiming.
+  let event: InboundEvent | null = null;
+  if (approved) {
+    try {
+      event = JSON.parse(row.original_message) as InboundEvent;
+    } catch {
+      event = null;
+    }
+    const resolvedId = event ? (resolveSender(event)?.userId ?? null) : null;
+    if (resolvedId !== row.sender_identity) {
+      if (!(await deletePendingSenderApproval(row.id))) return 'ignored';
+      log.warn('Unknown-sender approval closed — stored message no longer resolves to the held sender', {
+        approvalId: row.id,
+        senderIdentity: row.sender_identity,
+        resolvedId,
+        agentGroupId: row.agent_group_id,
+      });
+      return 'closed';
+    }
+  }
+
   // Deleting the row claims the decision: of two responses, only one proceeds.
   // One transaction with the member insert, so a failed insert keeps the request.
   // It also clears the row BEFORE re-routing, so the gate check on the second
@@ -311,8 +335,7 @@ async function handleSenderApprovalResponse(payload: ResponsePayload): Promise<R
     });
 
     try {
-      const event = JSON.parse(row.original_message) as InboundEvent;
-      await routeInbound(event);
+      await routeInbound(event!);
     } catch (err) {
       log.error('Failed to replay message after sender approval', { approvalId: row.id, err });
     }
