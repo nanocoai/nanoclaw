@@ -10,7 +10,8 @@
  *    `senderId`, else `author.userId`; nothing else. `sender` holds the name.
  *  - Native adapters put the handle in `senderId`. Adapters do not agree on
  *    what `sender` means (DeltaChat puts a display name there), so it is
- *    read only for WhatsApp, whose adapter sends the JID in `sender`.
+ *    read only for WhatsApp, whose adapter sends the JID in `sender`, and
+ *    only when it looks like one (has an '@').
  *
  * The handle is then namespaced with the event's own channel unless it already
  * carries that channel's prefix. A colon alone does not make a prefix: Teams
@@ -53,7 +54,10 @@ export function resolveSender(event: InboundEvent): ResolvedSender | null {
   if (author) {
     handle = str(content.senderId) ?? str(author.userId);
   } else {
-    handle = str(content.senderId) ?? (SENDER_FIELD_IS_HANDLE.has(event.channelType) ? str(content.sender) : undefined);
+    // A WhatsApp JID always has an '@'; anything else in sender is a name.
+    const jid = str(content.sender);
+    handle =
+      str(content.senderId) ?? (SENDER_FIELD_IS_HANDLE.has(event.channelType) && jid?.includes('@') ? jid : undefined);
   }
   if (!handle) return null;
 

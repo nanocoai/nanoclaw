@@ -40,6 +40,7 @@ describe('resolveSender', () => {
       ev('whatsapp', { text: 'hi', sender: '4915@s.whatsapp.net' }),
       'whatsapp:4915@s.whatsapp.net',
     ],
+    ['WhatsApp sender that is not a JID (a name)', ev('whatsapp', { text: 'hi', sender: 'Bob' }), null],
     ['DeltaChat with no address (name in sender)', ev('deltachat', { text: 'hi', sender: 'Bob' }), null],
     ['native sender field on a non-WhatsApp channel', ev('telegram', { text: 'hi', sender: 'telegram:42' }), null],
     ['own-prefixed id', ev('telegram', { text: 'hi', senderId: 'telegram:42' }), 'telegram:42'],
