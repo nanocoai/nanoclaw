@@ -287,6 +287,39 @@ describe('unknown-sender request_approval flow', () => {
     await vi.waitFor(() => expect(wakeContainer).toHaveBeenCalled());
   });
 
+  it('a request stored under the old sender rule is closed on approve, granting nothing', async () => {
+    const { dispatchResponse } = await import('../../response-registry.js');
+    const { wakeContainer } = await import('../../container-runner.js');
+    (wakeContainer as unknown as ReturnType<typeof vi.fn>).mockClear();
+    const { getDb } = await import('../../db/connection.js');
+
+    // The old rule stored a foreign-prefixed handle as is; the stored message
+    // now resolves to telegram:discord:42, not the id on the row.
+    const held = stranger('let me in');
+    held.message.content = JSON.stringify({ senderId: 'discord:42', senderName: 'Old', text: 'let me in' });
+    await getDb().run(
+      `INSERT INTO pending_sender_approvals (id, messaging_group_id, agent_group_id, sender_identity, sender_name, original_message, approver_user_id, created_at)
+       VALUES ('nsa-old', 'mg-chat', 'ag-1', 'discord:42', 'Old', ?, 'telegram:owner', ?)`,
+      JSON.stringify(held),
+      now(),
+    );
+
+    const outcome = await dispatchResponse({
+      questionId: 'nsa-old',
+      value: 'approve',
+      userId: 'owner',
+      channelType: 'telegram',
+      platformId: 'dm-owner',
+      threadId: null,
+    });
+
+    expect(outcome).toBe('closed');
+    expect(await getDb().get('SELECT 1 FROM pending_sender_approvals')).toBeUndefined();
+    expect(await getDb().get('SELECT 1 FROM agent_group_members WHERE agent_group_id = ?', 'ag-1')).toBeUndefined();
+    await new Promise((r) => setTimeout(r, 20));
+    expect(wakeContainer).not.toHaveBeenCalled();
+  });
+
   it('decides once when an approve and a reject arrive together', async () => {
     const { routeInbound } = await import('../../router.js');
     const { dispatchResponse } = await import('../../response-registry.js');
