@@ -514,6 +514,31 @@ describe('poll loop — stale session recovery', () => {
   });
 });
 
+describe('poll loop — a query that starts a new session and then fails', () => {
+  it('resumes the new session on the next query, not the one before it', async () => {
+    setContinuation('mock', 'old-session');
+    insertMessage('m1', { sender: 'Alice', text: 'first' }, { platformId: 'chan-1', channelType: 'discord' });
+
+    const provider = new NewSessionThenFailsProvider();
+    const controller = new AbortController();
+    const loopPromise = runPollLoopWithTimeout(provider as unknown as MockProvider, controller.signal, 4000);
+
+    try {
+      await waitFor(() => provider.continuations.length === 1 && getUndeliveredMessages().length > 0, 2000);
+      insertMessage('m2', { sender: 'Alice', text: 'second' }, { platformId: 'chan-1', channelType: 'discord' });
+      await waitFor(() => provider.continuations.length === 2, 3000);
+    } finally {
+      // Also on a timeout: a loop left running would claim a later test's messages.
+      controller.abort();
+    }
+
+    expect(provider.continuations).toEqual(['old-session', 'new-session']);
+    expect(getContinuation('mock')).toBe('new-session');
+
+    await loopPromise.catch(() => {});
+  });
+});
+
 describe('poll loop — /clear command', () => {
   it('clears session, writes confirmation, skips query', async () => {
     // Seed a continuation so we can verify it gets cleared
@@ -594,6 +619,28 @@ class InvalidSessionProvider {
       events: (async function* () {
         yield { type: 'init' as const, continuation: 'doomed-session' };
         throw new Error('session not found');
+      })(),
+    };
+  }
+}
+
+/** Starts a new session whatever it was asked to resume, then fails with an ordinary error. */
+class NewSessionThenFailsProvider {
+  continuations: Array<string | undefined> = [];
+
+  isSessionInvalid(): boolean {
+    return false;
+  }
+
+  query(input: { prompt: string; cwd: string; continuation?: string }) {
+    this.continuations.push(input.continuation);
+    return {
+      push() {},
+      end() {},
+      abort() {},
+      events: (async function* () {
+        yield { type: 'init' as const, continuation: 'new-session' };
+        throw new Error('upstream failed');
       })(),
     };
   }

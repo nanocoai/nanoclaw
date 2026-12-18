@@ -12,6 +12,7 @@ import type { AgentProvider, AgentQuery, ProviderEvent, ProviderOptions, QueryIn
 import {
   buildOpenCodeConfig,
   buildOpenCodeServerEnv,
+  preventOpenCodePluginInstall,
   resolveOpenCodeInference,
   resolveOpenCodePromptModel,
 } from './opencode-config.js';
@@ -72,11 +73,13 @@ export function spawnOpencodeServer(
     initializeOpenCodeAuth(process.env.XDG_DATA_HOME ?? '/opencode-xdg', process.env.OPENCODE_AUTH_MODE);
     const hostname = '127.0.0.1';
     const port = 4096;
+    const serverEnv = buildOpenCodeServerEnv(config);
+    preventOpenCodePluginInstall(serverEnv, AGENT_DIR);
     const proc = spawn('opencode', ['serve', `--hostname=${hostname}`, `--port=${port}`], {
       // `opencode serve` has no directory flag. Its cwd is the project root
       // used by native document discovery and built-in filesystem tools.
       cwd: AGENT_DIR,
-      env: buildOpenCodeServerEnv(config),
+      env: serverEnv,
       detached: true,
     });
 
