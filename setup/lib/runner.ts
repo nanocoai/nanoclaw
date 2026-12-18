@@ -13,6 +13,8 @@
  */
 import { spawn, spawnSync, type ChildProcess } from 'child_process';
 import fs from 'fs';
+import type { Readable } from 'node:stream';
+import { StringDecoder } from 'node:string_decoder';
 
 import * as p from '@clack/prompts';
 import k from 'kleur';
@@ -131,17 +133,13 @@ export function spawnStep(
 
     const pushLines = lineFeed(onLine);
 
-    child.stdout.on('data', (chunk: Buffer) => {
-      const s = chunk.toString('utf-8');
-      stream.write(s);
-      raw.write(chunk);
-      pushLines(s);
+    teeUtf8(child.stdout, raw, (text) => {
+      stream.write(text);
+      pushLines(text);
     });
-    child.stderr.on('data', (chunk: Buffer) => {
-      const s = chunk.toString('utf-8');
-      stream.transcript += s;
-      raw.write(chunk);
-      pushLines(s);
+    teeUtf8(child.stderr, raw, (text) => {
+      stream.transcript += text;
+      pushLines(text);
     });
 
     child.on('close', async (code) => {
@@ -169,6 +167,20 @@ function openRawLog(rawLogPath: string): fs.WriteStream {
   const raw = fs.createWriteStream(rawLogPath, { flags: 'w' });
   raw.on('error', () => undefined);
   return raw;
+}
+
+/** Tee the original bytes to the raw log, but decode text across chunks on each pipe. */
+function teeUtf8(pipe: Readable, raw: fs.WriteStream, onText: (text: string) => void): void {
+  const decoder = new StringDecoder('utf8');
+  pipe.on('data', (chunk: Buffer) => {
+    raw.write(chunk);
+    const text = decoder.write(chunk);
+    if (text) onText(text);
+  });
+  pipe.on('end', () => {
+    const tail = decoder.end();
+    if (tail) onText(tail);
+  });
 }
 
 /** Resolves once the raw log is flushed, or has failed. */
@@ -269,18 +281,14 @@ export function spawnQuiet(
     const blocks: Block[] = [];
     const stream = new StatusStream((b) => blocks.push(b));
     const pushLines = lineFeed(opts?.onLine);
-    child.stdout.on('data', (c: Buffer) => {
-      const s = c.toString('utf-8');
-      transcript += s;
-      stream.write(s);
-      raw.write(c);
-      pushLines(s);
+    teeUtf8(child.stdout, raw, (text) => {
+      transcript += text;
+      stream.write(text);
+      pushLines(text);
     });
-    child.stderr.on('data', (c: Buffer) => {
-      const s = c.toString('utf-8');
-      transcript += s;
-      raw.write(c);
-      pushLines(s);
+    teeUtf8(child.stderr, raw, (text) => {
+      transcript += text;
+      pushLines(text);
     });
     // A command that cannot start emits 'error' and then 'close'. Without a
     // listener the 'error' would crash setup instead of failing the step.
