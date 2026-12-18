@@ -14,10 +14,12 @@ import {
   getRunningSessions,
   getActiveSessions,
   createPendingQuestion,
+  getSession,
   isTaskThread,
   TASKS_SYSTEM_THREAD_ID,
 } from './db/sessions.js';
 import { appendRunLog } from './modules/scheduling/run-log.js';
+import { parseTaskContent } from './modules/scheduling/task-content.js';
 import { getAgentGroup } from './db/agent-groups.js';
 import { getDb, hasTable } from './db/connection.js';
 import {
@@ -34,6 +36,7 @@ import { log } from './log.js';
 import { normalizeOptions } from './channels/ask-question.js';
 import { clearOutbox, readOutboxFiles, withExistingMailboxSession } from './session-manager.js';
 import { pauseTypingRefreshAfterDelivery, setTypingAdapter } from './modules/typing/index.js';
+import { isThreadNotFoundError } from './channels/adapter.js';
 import type { OutboundFile } from './channels/adapter.js';
 import type { AgentGroup, PendingApproval, Session } from './types.js';
 import type { OutboundMessage } from './mailbox/index.js';
@@ -363,6 +366,8 @@ async function drainSession(session: Session): Promise<void> {
     }
   }
 
+  // Delivery may set a row's thread for its send, so each row here is this drain's own copy.
+  pending = pending.map((row) => ({ ...row }));
   for (const msg of pending) {
     const firstDelivery = delivered.size === 0;
     const send = deliverMessage(msg, session);
@@ -620,6 +625,7 @@ async function deliverMessage(
   // (instead of marking it delivered when nothing was actually delivered,
   // which was the pre-refactor bug).
   let deliverInstance: string | undefined;
+  let originThread = false;
   if (msg.channelType && msg.platformId) {
     // Resolve the messaging group ORIGIN-SESSION-FIRST: when the message
     // targets the session's own chat address, the origin row wins even if
@@ -666,6 +672,12 @@ async function deliverMessage(
       }
     }
     deliverInstance = mg.instance;
+    // A task run's send to the chat it was asked from goes back into the thread it was asked in.
+    const threadId = msg.threadId === null ? await taskOriginThread(session, mg.id) : null;
+    if (threadId) {
+      msg.threadId = threadId;
+      originThread = true;
+    }
   }
 
   // Track pending questions for ask_user_question flow.
@@ -712,24 +724,54 @@ async function deliverMessage(
       ? readOutboxFiles(session.agent_group_id, session.id, msg.id, content.files as string[])
       : undefined;
 
-  // Agent-asked questions keep their own markup; host-built cards never come
-  // through here, so only they get a channel's card-text escape.
-  const deliveredContent =
-    content.type === 'ask_question'
-      ? JSON.stringify({ ...content, fromAgent: true })
-      : withPlatformMessageId(content, msg.content, session.agent_group_id);
-  // A row id is unique only within its session's mailbox; the session id makes it unique host-wide.
-  const deliveryId = `${session.id}:${msg.id}`;
-  const platformMsgId = await deliveryAdapter.deliver(
-    msg.channelType,
-    msg.platformId,
-    msg.threadId,
-    msg.kind,
-    deliveredContent,
-    files,
-    deliverInstance,
-    deliveryId,
-  );
+  let platformMsgId: string | undefined;
+  // One send; a post into a deleted origin thread goes once more, at the chat's top level with a note.
+  for (const topLevel of [false, true]) {
+    // Agent-asked questions keep their own markup; host-built cards never come
+    // through here, so only they get a channel's card-text escape.
+    const deliveredContent = withThreadGoneNote(
+      topLevel,
+      content,
+      content.type === 'ask_question'
+        ? JSON.stringify({ ...content, fromAgent: true })
+        : withPlatformMessageId(content, msg.content, session.agent_group_id),
+    );
+    // A row id is unique only within its session's mailbox; the session id makes it unique host-wide.
+    const deliveryId = `${session.id}:${msg.id}`;
+    try {
+      platformMsgId = await deliveryAdapter.deliver(
+        msg.channelType,
+        msg.platformId,
+        msg.threadId,
+        msg.kind,
+        deliveredContent,
+        files,
+        deliverInstance,
+        deliveryId,
+      );
+      break;
+    } catch (err) {
+      // Only a thread the host chose, and only a new post: anything else keeps its normal retry.
+      if (topLevel || !originThread || !isThreadNotFoundError(err) || content.operation !== undefined) throw err;
+      log.warn('Origin thread deleted; falling back to top-level channel', { id: msg.id, threadId: msg.threadId });
+      msg.threadId = null; // this delivery's own copy: the host set its thread above
+    }
+  }
+  // A question posted at the top level is answered there: only once it has landed, and only its own row.
+  if (
+    originThread &&
+    msg.threadId === null &&
+    content.type === 'ask_question' &&
+    content.questionId &&
+    (await hasTable(getDb(), 'pending_questions'))
+  ) {
+    await getDb().run(
+      'UPDATE pending_questions SET thread_id = NULL WHERE question_id = ? AND session_id = ? AND message_out_id = ?',
+      content.questionId,
+      session.id,
+      msg.id,
+    );
+  }
   log.info('Message delivered', {
     id: msg.id,
     channelType: msg.channelType,
@@ -741,6 +783,41 @@ async function deliverMessage(
   clearOutbox(session.agent_group_id, session.id, msg.id);
 
   return platformMsgId;
+}
+
+/**
+ * The thread a task run's send to `messagingGroupId` goes into: the one the task
+ * was asked from, read from the task row the host wrote, and only for that chat.
+ */
+async function taskOriginThread(session: Session, messagingGroupId: string): Promise<string | null> {
+  if (!session.thread_id || !isTaskThread(session.thread_id)) return null;
+  const series = session.thread_id.slice(`${TASKS_SYSTEM_THREAD_ID}:`.length);
+  const raw = await withExistingMailboxSession(session.agent_group_id, session.id, (db) => db.getTask(series)?.content);
+  if (!raw) return null;
+  const task = parseTaskContent(raw);
+  if (!task.originThreadId) return null;
+  const originChat =
+    task.originMessagingGroupId ??
+    (task.originSessionId ? ((await getSession(task.originSessionId))?.messaging_group_id ?? null) : null);
+  return originChat === messagingGroupId ? task.originThreadId : null;
+}
+
+const THREAD_GONE_NOTE = '_(Posted here because the original thread was deleted.)_';
+
+/** The send as posted: at the chat's top level after a deleted thread, with a note saying why. */
+function withThreadGoneNote(topLevel: boolean, content: Record<string, unknown>, deliveredContent: string): string {
+  if (!topLevel) return deliveredContent;
+  const noted = (text: unknown): string =>
+    typeof text === 'string' && text ? `${THREAD_GONE_NOTE}\n\n${text}` : THREAD_GONE_NOTE;
+  if (content.type === 'ask_question') {
+    const card = JSON.parse(deliveredContent) as Record<string, unknown>;
+    return JSON.stringify({ ...card, question: noted(card.question) });
+  }
+  // The field the channel posts as the message body (markdown wins). A files-only send goes as is: a note
+  // would make Slack's one upload two calls, and a retry after the second fails would upload the file again.
+  const key = content.markdown ? 'markdown' : 'text';
+  if (!content[key]) return deliveredContent;
+  return JSON.stringify({ ...content, [key]: noted(content[key]) });
 }
 
 /**

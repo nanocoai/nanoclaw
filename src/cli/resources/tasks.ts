@@ -153,9 +153,13 @@ async function createTask(args: Record<string, unknown>, ctx: CallerContext) {
     dangerouslyOverrideRecurrenceLimit: bool(args.dangerously_override_recurrence_limit),
     timezone: await resolveGroupTimezone(group),
   });
-  const { session, row } = await createScheduledTask(group, prepared, {
-    originSessionId: ctx.caller === 'agent' ? ctx.sessionId : null,
-  });
+  const { session, row } = await createScheduledTask(
+    group,
+    prepared,
+    { originSessionId: ctx.caller === 'agent' ? ctx.sessionId : null },
+    // Its replies to this chat go back into the thread it was asked in.
+    ctx.caller === 'agent' ? { threadId: ctx.threadId, messagingGroupId: ctx.messagingGroupId || null } : undefined,
+  );
   return toOutput(session, row);
 }
 
