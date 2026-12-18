@@ -17,14 +17,28 @@ import { requestWake } from '../../request-wake.js';
 import { registerResponseHandler, type ResponseOutcome, type ResponsePayload } from '../../response-registry.js';
 import { log } from '../../log.js';
 import { writeSessionMessage } from '../../session-manager.js';
+import type { PendingQuestion } from '../../types.js';
 
 /** Questions whose answer is being written: of two clicks, only the first answers. */
 const answering = new Set<string>();
 
+function matchesQuestionDestination(question: PendingQuestion, click: ResponsePayload): boolean {
+  // Some adapters (e.g. Telegram DMs) use the chat ID for a root-thread click.
+  return (
+    !!question.channel_type &&
+    !!question.platform_id &&
+    question.channel_type === click.channelType &&
+    question.platform_id === click.platformId &&
+    (question.thread_id === click.threadId || (question.thread_id === null && click.threadId === question.platform_id))
+  );
+}
+
 async function handleInteractiveResponse(payload: ResponsePayload): Promise<ResponseOutcome | false> {
   if (!(await hasTable(getDb(), 'pending_questions'))) return false;
   // Not a question (an approval card): its own handler decides, never this claim.
-  if (!(await getPendingQuestion(payload.questionId))) return false;
+  const pending = await getPendingQuestion(payload.questionId);
+  if (!pending) return false;
+  if (!matchesQuestionDestination(pending, payload)) return 'refused';
   // Claimed, then read again, and the row deleted only once the answer is
   // written: a click that read it earlier can't answer twice, and a write that
   // fails (the mailbox busy) leaves the question open to answer again.
@@ -33,6 +47,7 @@ async function handleInteractiveResponse(payload: ResponsePayload): Promise<Resp
   try {
     const pq = await getPendingQuestion(payload.questionId);
     if (!pq) return false;
+    if (!matchesQuestionDestination(pq, payload)) return 'refused';
 
     const session = await getSession(pq.session_id);
     if (!session) {
