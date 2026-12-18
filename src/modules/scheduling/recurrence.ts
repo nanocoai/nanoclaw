@@ -48,7 +48,10 @@ async function appendHostTaskNote(agentGroupId: string, seriesId: string, note: 
   }
 }
 
-export async function handleRecurrence(inDb: InboundMailbox, session: Session): Promise<void> {
+export async function handleRecurrence(
+  inDb: InboundMailbox,
+  session: Pick<Session, 'id' | 'agent_group_id'>,
+): Promise<void> {
   const recurring = inDb.getCompletedRecurring();
   // Resolved per call, not cached at module load: a group timezone change
   // (approved `groups config update --timezone`) must shift the series from
@@ -70,7 +73,7 @@ export async function handleRecurrence(inDb: InboundMailbox, session: Session): 
       if (scriptFails >= SCRIPT_FAIL_PAUSE_CAP) {
         // Re-arm PAUSED at the cron time so `ncl tasks resume` revives the
         // series in place; leave the why in the run log.
-        await inDb.armNextTask(msg.id, {
+        const armed = await inDb.armNextTask(msg.id, {
           id: newId,
           seriesId: msg.seriesId,
           processAfter: cronNext.toISOString(),
@@ -78,6 +81,7 @@ export async function handleRecurrence(inDb: InboundMailbox, session: Session): 
           content: msg.content,
           status: 'paused',
         });
+        if (!armed) continue; // another caller re-armed it meanwhile
         await appendHostTaskNote(
           session.agent_group_id,
           msg.seriesId,
@@ -94,13 +98,14 @@ export async function handleRecurrence(inDb: InboundMailbox, session: Session): 
       const backoffAt = scriptFails > 0 ? Date.now() + scriptBackoffMinutes(scriptFails) * 60_000 : 0;
       const nextRun = new Date(Math.max(cronNext.getTime(), backoffAt)).toISOString();
 
-      await inDb.armNextTask(msg.id, {
+      const armed = await inDb.armNextTask(msg.id, {
         id: newId,
         seriesId: msg.seriesId,
         processAfter: nextRun,
         recurrence: msg.recurrence,
         content: msg.content,
       });
+      if (!armed) continue; // another caller re-armed it meanwhile
 
       log.info('Inserted next recurrence', {
         originalId: msg.id,

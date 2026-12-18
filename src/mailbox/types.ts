@@ -146,8 +146,12 @@ export interface InboundMailbox {
    * of the series' older finished occurrences, so a series keeps one copy of
    * its payload instead of one per run. Durable when the promise resolves,
    * like insertTask.
+   *
+   * Resolves true when it armed; false, with nothing written, when the
+   * original no longer carries a recurrence because another caller (the sweep
+   * and a task command can read the same finished run) already armed it.
    */
-  armNextTask(originalId: string, task: Task): Promise<void>;
+  armNextTask(originalId: string, task: Task): Promise<boolean>;
   countLiveTasks(): number;
   prunePendingMessages(channelType: string, before: string, keep: number): number;
   getInboundHistory(limit: number): MailboxHistoryMessage[];

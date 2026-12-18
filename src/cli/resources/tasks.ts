@@ -12,6 +12,7 @@ import {
   TASKS_SYSTEM_THREAD_ID,
 } from '../../db/sessions.js';
 import type { TaskUpdate } from '../../mailbox/index.js';
+import { handleRecurrence } from '../../modules/scheduling/recurrence.js';
 import { parseTaskContent } from '../../modules/scheduling/task-content.js';
 import {
   createScheduledTask,
@@ -101,8 +102,23 @@ async function selectedSessions(
   return (await getActiveSessions()).map((s) => ({ id: s.id, agent_group_id: s.agent_group_id }));
 }
 
-function withInbound<T>(session: ScopedSession, fn: (mailbox: InboundMailbox) => T): Promise<T | undefined> {
-  return withExistingMailboxSession(session.agent_group_id, session.id, fn);
+/**
+ * Run `fn` against a session's inbound rows, first brought up to date with the
+ * runs its container has finished. A container records a finished run only in
+ * its outbound acks; the host copies them into `messages_in` (and re-arms a
+ * finished recurring series) on its sweep, so without this a run that ended
+ * since the last tick still reads as pending. Both steps are idempotent and are
+ * exactly what the sweep does, so the sweep finds nothing left to do.
+ */
+function withInbound<T>(
+  session: ScopedSession,
+  fn: (mailbox: InboundMailbox) => T | Promise<T>,
+): Promise<T | undefined> {
+  return withExistingMailboxSession(session.agent_group_id, session.id, async (mailbox) => {
+    mailbox.applyProcessingAcks(mailbox.getTerminalProcessingAcks());
+    await handleRecurrence(mailbox, session);
+    return fn(mailbox);
+  });
 }
 
 function toOutput(session: ScopedSession, row: TaskRow) {

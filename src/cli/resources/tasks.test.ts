@@ -528,6 +528,103 @@ describe('tasks CLI resource', () => {
     expect(ids).toContain(tb.series_id);
   });
 
+  function ackRun(group: string, session: string, messageId: string, status = 'completed'): void {
+    const outbound = new Database(outboundDbPath(group, session));
+    outbound
+      .prepare('INSERT INTO processing_ack (message_id, status, status_changed) VALUES (?, ?, ?)')
+      .run(messageId, status, now());
+    outbound.close();
+  }
+
+  it('list/get see a one-off run the container finished before the next sweep', async () => {
+    const created = await dispatch(
+      {
+        id: 'ack-c',
+        command: 'tasks-create',
+        args: { name: 'one-off', prompt: 'x', 'process-after': '2026-01-15T09:00:00Z' },
+      },
+      agentCtx('ag-1', 'chat-1'),
+    );
+    expect(created.ok).toBe(true);
+    if (!created.ok) return;
+    const { series_id, session_id } = created.data as { series_id: string; session_id: string };
+
+    // The container acks the run in outbound.db; no sweep has copied it across.
+    ackRun('ag-1', session_id, series_id);
+
+    const list = await dispatch({ id: 'ack-l', command: 'tasks-list', args: {} }, agentCtx('ag-1', 'chat-1'));
+    expect(list.ok).toBe(true);
+    if (!list.ok) return;
+    expect((list.data as Array<{ series_id: string }>).map((t) => t.series_id)).not.toContain(series_id);
+
+    const got = await dispatch(
+      { id: 'ack-g', command: 'tasks-get', args: { id: series_id } },
+      agentCtx('ag-1', 'chat-1'),
+    );
+    expect(got.ok).toBe(true);
+    if (!got.ok) return;
+    expect(got.data).toMatchObject({ status: 'completed', completed_runs: 1 });
+  });
+
+  it('list shows the next occurrence of a recurring series whose run just finished, not a gap', async () => {
+    const created = await dispatch(
+      {
+        id: 'ackr-c',
+        command: 'tasks-create',
+        args: { name: 'daily', prompt: 'x', recurrence: '0 9 * * *', 'process-after': '2026-01-15T09:00:00Z' },
+      },
+      agentCtx('ag-1', 'chat-1'),
+    );
+    expect(created.ok).toBe(true);
+    if (!created.ok) return;
+    const { series_id, session_id } = created.data as { series_id: string; session_id: string };
+
+    ackRun('ag-1', session_id, series_id);
+
+    const list = await dispatch({ id: 'ackr-l', command: 'tasks-list', args: {} }, agentCtx('ag-1', 'chat-1'));
+    expect(list.ok).toBe(true);
+    if (!list.ok) return;
+    const rows = (
+      list.data as Array<{ series_id: string; row_id: string; status: string; process_after: string }>
+    ).filter((t) => t.series_id === series_id);
+    expect(rows).toHaveLength(1);
+    expect(rows[0].row_id).not.toBe(series_id);
+    expect(rows[0].status).toBe('pending');
+    expect(Date.parse(rows[0].process_after)).toBeGreaterThan(Date.now());
+  });
+
+  it('two passes over the same finished recurring run (the sweep and a task command) re-arm it once', async () => {
+    const created = await dispatch(
+      {
+        id: 'race-c',
+        command: 'tasks-create',
+        args: { name: 'race', prompt: 'x', recurrence: '0 9 * * *', 'process-after': '2026-01-15T09:00:00Z' },
+      },
+      agentCtx('ag-1', 'chat-1'),
+    );
+    expect(created.ok).toBe(true);
+    if (!created.ok) return;
+    const { series_id, session_id } = created.data as { series_id: string; session_id: string };
+    const session = await getSession(session_id);
+    if (!session) throw new Error('task session missing');
+    ackRun('ag-1', session_id, series_id);
+
+    // Each pass reads the finished run, then yields at the timezone lookup before arming.
+    const pass = () =>
+      withMailboxSession('ag-1', session_id, async (mailbox) => {
+        mailbox.applyProcessingAcks(mailbox.getTerminalProcessingAcks());
+        await handleRecurrence(mailbox, session);
+      });
+    await Promise.all([pass(), pass()]);
+
+    const db = new Database(inboundDbPath('ag-1', session_id), { readonly: true });
+    const pending = db
+      .prepare("SELECT COUNT(*) AS count FROM messages_in WHERE kind = 'task' AND series_id = ? AND status = 'pending'")
+      .get(series_id);
+    db.close();
+    expect(pending).toEqual({ count: 1 });
+  });
+
   it('list enriches each series with run history (CronJob view)', async () => {
     const created = await dispatch(
       {
