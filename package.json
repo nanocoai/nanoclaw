@@ -50,7 +50,7 @@
     "@eslint/js": "^9.39.5",
     "@types/better-sqlite3": "^7.6.12",
     "@types/node": "^22.20.5",
-    "eslint": "^9.35.0",
+    "eslint": "^10.15.0",
     "eslint-plugin-no-catch-all": "^1.1.0",
     "globals": "^17.14.0",
     "husky": "^9.1.7",
