@@ -38,7 +38,7 @@ import {
   runMigrations,
 } from './db/index.js';
 import { getSession } from './db/sessions.js';
-import { deliverSessionMessages, setDeliveryAdapter } from './delivery.js';
+import { deliverSessionMessages, registerPostDeliveryHook, setDeliveryAdapter } from './delivery.js';
 import { inboundDbPath, outboundDbPath } from './mailbox/sqlite/paths.js';
 import { createDestination } from './modules/agent-to-agent/db/agent-destinations.js';
 import { createScheduledTask, prepareScheduledTask } from './modules/scheduling/create.js';
@@ -142,10 +142,15 @@ function recordingAdapter(fail?: (threadId: string | null) => unknown): Call[] {
   return calls;
 }
 
+// What a post-delivery hook (a channel's file upload, say) is told about each send.
+const hooked: Array<{ id: string; threadId: string | null }> = [];
+registerPostDeliveryHook((msg) => void hooked.push({ id: msg.id, threadId: msg.threadId }));
+
 const threadGone = (threadId: string | null) =>
   threadId === 'T-origin' ? markThreadNotFound(Object.assign(new Error('thread_not_found'), { code: 'x' })) : undefined;
 
 beforeEach(async () => {
+  hooked.length = 0;
   if (fs.existsSync(TEST_DIR)) fs.rmSync(TEST_DIR, { recursive: true });
   fs.mkdirSync(TEST_DIR, { recursive: true });
   const db = await initTestDb();
@@ -214,6 +219,7 @@ describe('a task run sends back into the thread it was asked from', () => {
     const calls = recordingAdapter();
     await deliverSessionMessages(session);
     expect(calls).toEqual([expect.objectContaining({ threadId: 'T-origin', content: { text: 'done' } })]);
+    expect(hooked).toEqual([{ id: 'out-1', threadId: 'T-origin' }]);
   });
 
   it("finds the origin chat through the origin session when the task didn't record it", async () => {
@@ -270,6 +276,7 @@ describe('a deleted origin thread', () => {
       },
     ]);
     expect((await delivered(session)).has('out-1')).toBe(true);
+    expect(hooked).toEqual([{ id: 'out-1', threadId: null }]);
   });
 
   it('re-posts a files-only send at the top level as is, with no note to split the upload', async () => {

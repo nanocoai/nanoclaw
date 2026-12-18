@@ -281,7 +281,8 @@ function parseCallerContext(value: unknown): CallerContext | undefined {
       sessionId: record.sessionId,
       agentGroupId: record.agentGroupId,
       messagingGroupId: record.messagingGroupId,
-      ...(typeof record.threadId === 'string' && { threadId: record.threadId }),
+      // An explicit null (the host found no thread) stays null: only an absent one is unknown.
+      ...(typeof record.threadId === 'string' || record.threadId === null ? { threadId: record.threadId } : {}),
     };
   }
   return undefined;

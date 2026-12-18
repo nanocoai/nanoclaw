@@ -366,6 +366,8 @@ async function drainSession(session: Session): Promise<void> {
     }
   }
 
+  // Delivery may set a row's thread for its send, so each row here is this drain's own copy.
+  pending = pending.map((row) => ({ ...row }));
   for (const msg of pending) {
     const firstDelivery = delivered.size === 0;
     const send = deliverMessage(msg, session);
@@ -673,7 +675,7 @@ async function deliverMessage(
     // A task run's send to the chat it was asked from goes back into the thread it was asked in.
     const threadId = msg.threadId === null ? await taskOriginThread(session, mg.id) : null;
     if (threadId) {
-      msg = { ...msg, threadId };
+      msg.threadId = threadId;
       originThread = true;
     }
   }
