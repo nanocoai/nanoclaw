@@ -660,7 +660,7 @@ if (
       process.exit(2);
     };
     const parsed = parseDriverArgv(process.argv.slice(2));
-    if ('error' in parsed) usage(parsed.error);
+    if ('error' in parsed) return usage(parsed.error);
     const { skillDir, inputs } = parsed;
     const unknown = unknownInputKeys(skillDir, inputs);
     if (unknown.length) usage(`--input names no prompt in ${skillDir}/SKILL.md: ${unknown.join(', ')}`);

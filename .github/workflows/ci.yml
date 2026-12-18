@@ -49,6 +49,10 @@ jobs:
         if: ${{ !cancelled() && steps.host-deps.outcome == 'success' }}
         run: pnpm exec tsc --noEmit
 
+      - name: Typecheck setup and scripts
+        if: ${{ !cancelled() && steps.host-deps.outcome == 'success' }}
+        run: pnpm run typecheck:tools
+
       - name: Typecheck container
         if: ${{ !cancelled() && steps.host-deps.outcome == 'success' && steps.runner-deps.outcome == 'success' }}
         run: pnpm exec tsc -p container/agent-runner/tsconfig.json --noEmit

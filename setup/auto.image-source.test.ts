@@ -54,7 +54,7 @@ vi.mock('@clack/prompts', () => ({
   intro: vi.fn(),
   cancel: vi.fn(),
   isCancel: (value: unknown) => typeof value === 'symbol',
-  spinner: () => ({ start: vi.fn(), stop: vi.fn() }),
+  spinner: () => ({ start: vi.fn(), stop: vi.fn(), error: vi.fn() }),
   log: { error: vi.fn(), warn: vi.fn(), info: vi.fn(), message: vi.fn() },
 }));
 
