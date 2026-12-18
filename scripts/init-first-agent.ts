@@ -61,7 +61,7 @@ import { addMember } from '../src/modules/permissions/db/agent-group-members.js'
 import { getUserRoles, grantRole } from '../src/modules/permissions/db/user-roles.js';
 import { upsertUser } from '../src/modules/permissions/db/users.js';
 import { ensureContainerConfig, updateContainerConfigScalars } from '../src/db/container-configs.js';
-import { namespacedPlatformId } from '../src/platform-id.js';
+import { namespacedPlatformId, namespacedUserId } from '../src/platform-id.js';
 import type { AgentGroup, MessagingGroup } from '../src/types.js';
 
 type Role = 'owner' | 'admin' | 'member';
@@ -187,10 +187,6 @@ function parseArgs(argv: string[]): Args {
     engagePattern: out.engagePattern?.trim() || undefined,
     instance: out.instance,
   };
-}
-
-function namespacedUserId(channel: string, raw: string): string {
-  return raw.includes(':') ? raw : `${channel}:${raw}`;
 }
 
 function generateId(prefix: string): string {

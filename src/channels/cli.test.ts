@@ -75,6 +75,12 @@ describe('cli channel: routed message carries to.instance', () => {
     expect(event).toMatchObject({ channelType: 'telegram', platformId: 'telegram:42', instance: 'telegram-mega' });
   });
 
+  it('marks a routed message as host-origin, so its sender id is taken as given', async () => {
+    const event = await routed(to);
+    expect(event.hostOrigin).toBe(true);
+    expect(JSON.parse(event.message.content).senderId).toBe('cli:local');
+  });
+
   it('leaves instance undefined when the address has none (default instance)', async () => {
     const event = await routed(to);
     expect(event.instance).toBeUndefined();
