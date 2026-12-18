@@ -33,7 +33,7 @@ import { fanOutboundMessage } from './modules/cross-session-context/index.js';
 import { log } from './log.js';
 import { normalizeOptions } from './channels/ask-question.js';
 import { clearOutbox, readOutboxFiles, withExistingMailboxSession } from './session-manager.js';
-import { pauseTypingRefreshAfterDelivery, setTypingAdapter } from './modules/typing/index.js';
+import { pauseTypingRefreshAfterDelivery, setTypingAdapter, stopTypingRefresh } from './modules/typing/index.js';
 import type { OutboundFile } from './channels/adapter.js';
 import type { AgentGroup, PendingApproval, Session } from './types.js';
 import type { OutboundMessage } from './mailbox/index.js';
@@ -719,6 +719,9 @@ async function deliverMessage(
       : withPlatformMessageId(content, msg.content, session.agent_group_id);
   // A row id is unique only within its session's mailbox; the session id makes it unique host-wide.
   const deliveryId = `${session.id}:${msg.id}`;
+  // Anything but a mid-turn update ends the turn: stop typing before sending,
+  // not after, so a refresh tick in flight can't land after the reply.
+  if (content.interim !== true) await stopTypingRefresh(session.id);
   const platformMsgId = await deliveryAdapter.deliver(
     msg.channelType,
     msg.platformId,

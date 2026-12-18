@@ -36,6 +36,7 @@ import { CardTooLongError, cardQuestionTooLong, normalizeOptions, type Normalize
 import type { ChannelAdapter, ChannelDefaults, ChannelSetup, HistoryLine, InboundMessage } from './adapter.js';
 import { INSTANCE_KEY_RE } from './channel-registry.js';
 import { resolveQuestionRender, dispatchQuestionAction } from './question-render-registry.js';
+import { TurnStream } from './turn-stream.js';
 
 /** Adapter with optional gateway support (e.g., Discord). */
 interface GatewayAdapter extends Adapter {
@@ -451,6 +452,13 @@ export interface ChatSdkBridgeConfig {
    */
   transformOutboundText?: (text: string) => string;
   /**
+   * Deliver each agent turn through the adapter's `stream()`: mid-turn
+   * messages (`interim` content, from send_message) post as progress and the
+   * turn's final reply ends the stream. For adapters whose stream renders a
+   * turn natively, e.g. Linear agent sessions (Thoughts, then one Response).
+   */
+  streamTurns?: boolean;
+  /**
    * Optional escape for host-built ask_question card text (open and resolved
    * cards). Approval cards mix host wording with untrusted values (agent
    * arguments, sender names); channels whose card text is raw platform markup
@@ -752,6 +760,9 @@ export function createChatSdkBridge(config: ChatSdkBridgeConfig): ChannelAdapter
     );
   }
   const transformText = (t: string): string => (config.transformOutboundText ? config.transformOutboundText(t) : t);
+  /** Open turn streams by thread id (streamTurns only). */
+  const turnStreams = new Map<string, TurnStream>();
+  const streamTurn = config.streamTurns && adapter.stream ? adapter.stream.bind(adapter) : undefined;
   const cardText = (t: string): string => (config.escapeCardText ? config.escapeCardText(t) : t);
   // Card titles are plain text, but these adapters put them into Markdown as
   // is. `&` too, or a Markdown parser decodes `&#x202E;` into a hidden character.
@@ -1337,6 +1348,25 @@ export function createChatSdkBridge(config: ChatSdkBridgeConfig): ChannelAdapter
       // Normal message
       const rawText = (content.markdown as string) || (content.text as string);
       const text = rawText ? transformText(rawText) : rawText;
+      if (text && streamTurn && !message.files?.length) {
+        let turn = turnStreams.get(tid);
+        if (content.interim === true) {
+          if (!turn) {
+            const opened = new TurnStream(streamTurn, tid);
+            turnStreams.set(tid, opened);
+            opened.done
+              .catch((err) => log.warn('Turn stream failed', { adapter: adapter.name, err }))
+              .finally(() => turnStreams.get(tid) === opened && turnStreams.delete(tid));
+            turn = opened;
+          }
+          await turn.update(text);
+          return undefined;
+        }
+        if (turn) {
+          turnStreams.delete(tid);
+          return (await turn.end(text))?.id;
+        }
+      }
       if (text) {
         // Attach files if present (FileUpload format: { data, filename })
         const fileUploads = message.files?.map((f: { data: Buffer; filename: string }) => ({

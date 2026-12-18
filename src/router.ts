@@ -690,7 +690,7 @@ async function deliverToAgent(
       // requestWake never throws — it returns false on transient spawn
       // failure (host-sweep retries). Stop the typing indicator we just
       // started so it doesn't leak; the inbound row stays pending.
-      if (!woke) stopTypingRefresh(freshSession.id);
+      if (!woke) void stopTypingRefresh(freshSession.id);
     }
 
     // Cross-session context: fan the triggering message into the
