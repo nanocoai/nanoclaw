@@ -1722,6 +1722,23 @@ export async function refreshStaleGroupImages(): Promise<void> {
   for (const row of rows) await refreshStaleGroupImage(row.agent_group_id, row.image_tag);
 }
 
+/**
+ * `docker build` hands its RUN steps none of the host's environment, so on a
+ * host that reaches the internet only through an outbound proxy (setup writes
+ * HTTPS_PROXY/HTTP_PROXY/NO_PROXY into the service env) the package installs
+ * below had no network. Forward those settings as build args by name only: the
+ * docker CLI reads the values from its own environment, so they stay out of
+ * argv, and Docker's predefined proxy args are kept out of the image and its
+ * history. A loopback proxy is skipped, the build container cannot reach it.
+ */
+export function proxyBuildArgs(env: NodeJS.ProcessEnv = process.env): string[] {
+  const loopback = (url: string): boolean => /^[a-z]+:\/\/(localhost|127\.|\[::1\])/i.test(url);
+  return ['HTTPS_PROXY', 'HTTP_PROXY', 'NO_PROXY']
+    .flatMap((key) => [key, key.toLowerCase()])
+    .filter((key) => env[key] && (key.toUpperCase() === 'NO_PROXY' || !loopback(env[key]!)))
+    .flatMap((key) => ['--build-arg', key]);
+}
+
 async function buildAgentGroupImageNow(agentGroupId: string, { pin = true } = {}): Promise<void> {
   const agentGroup = await getAgentGroup(agentGroupId);
   if (!agentGroup) throw new Error('Agent group not found');
@@ -1782,10 +1799,14 @@ async function buildAgentGroupImageNow(agentGroupId: string, { pin = true } = {}
   try {
     // Awaited async exec so the single-threaded host stays responsive during
     // the build (can take minutes) instead of blocking on execSync.
-    await execFileAsync(CONTAINER_RUNTIME_BIN, ['build', '-t', imageTag, '-f', tmpDockerfile, '.'], {
-      cwd: DATA_DIR,
-      timeout: 900_000,
-    });
+    await execFileAsync(
+      CONTAINER_RUNTIME_BIN,
+      ['build', '-t', imageTag, '-f', tmpDockerfile, ...proxyBuildArgs(), '.'],
+      {
+        cwd: DATA_DIR,
+        timeout: 900_000,
+      },
+    );
   } finally {
     fs.unlinkSync(tmpDockerfile);
   }
