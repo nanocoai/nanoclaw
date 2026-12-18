@@ -1,0 +1,11 @@
+# The pure provider registry selected from apps/gateway/crates/apps of the
+# OneCLI release in upstream.json by prepare.py. No auth, injection or network code.
+[package]
+name = "apps"
+version = "0.0.0"
+edition = "2021"
+license = "Apache-2.0"
+publish = false
+
+[dependencies]
+serde_json = "=1.0.149"

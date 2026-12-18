@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -26,13 +26,14 @@ const metadata = (spec: OneCliCredential = google) => ({
   name: spec.name,
   type: spec.type,
   hostPattern: spec.hostPattern,
-  scope: 'project',
+  scope: 'workspace',
   valueSource: 'inline',
   pathPattern: null,
   injectionConfig: spec.injectionConfig ?? null,
   metadata: spec.authMode ? { authMode: spec.authMode } : {},
 });
 
+beforeEach(() => vi.stubEnv('ONECLI_VAULT_ID', 'vault-fixture'));
 afterEach(() => vi.unstubAllEnvs());
 
 describe('OneCLI vault management', () => {
@@ -123,9 +124,9 @@ describe('OneCLI vault management', () => {
     expect(JSON.parse(transport.mock.calls[1][1].body as string)).toEqual({ injectionConfig: google.injectionConfig });
   });
 
-  it('uses the configured gateway, key and project despite conflicting CLI settings', async () => {
+  it('uses the configured gateway, key and vault despite conflicting CLI settings', async () => {
     vi.stubEnv('ONECLI_API_HOST', 'https://wrong-cli-vault.example');
-    vi.stubEnv('ONECLI_PROJECT_ID', 'project-fixture');
+    vi.stubEnv('ONECLI_VAULT_ID', 'vault-configured');
     const requests: Array<[string, RequestInit]> = [];
     const transport = vi.fn(async (url: string, init: RequestInit) => {
       requests.push([url, init]);
@@ -145,7 +146,7 @@ describe('OneCLI vault management', () => {
       expect.objectContaining({
         headers: expect.objectContaining({
           Authorization: 'Bearer management-fixture',
-          'X-Project-Id': 'project-fixture',
+          'X-Workspace-Id': 'vault-configured',
         }),
         redirect: 'error',
         body: JSON.stringify({ value: 'replacement-fixture', injectionConfig: google.injectionConfig }),
@@ -154,22 +155,31 @@ describe('OneCLI vault management', () => {
     expect(JSON.stringify(requests)).not.toContain('wrong-cli-vault');
   });
 
-  it('creates a correctly mapped Google key and returns no response preview', async () => {
-    const requests: RequestInit[] = [];
-    const transport = vi.fn(async (_url: string, init: RequestInit) => {
-      requests.push(init);
+  it('creates a correctly mapped Google key as a vault service and returns no response preview', async () => {
+    const requests: Array<[string, RequestInit]> = [];
+    const transport = vi.fn(async (url: string, init: RequestInit) => {
+      requests.push([url, init]);
       return new Response(JSON.stringify(init.method === 'GET' ? [] : { id: 'new-id', preview: 'must-not-leak' }));
     });
     const vault = createOneCliCredentialConnection(google, 'http://vault.example', '', transport as typeof fetch);
     expect(await vault.save('google-fixture', null)).toBe('new-id');
-    expect(JSON.parse(requests[1].body as string)).toEqual({
+    expect(requests[1][0]).toBe('http://vault.example/v2/vaults/vault-fixture/services');
+    expect(JSON.parse(requests[1][1].body as string)).toEqual({
+      kind: 'api_key',
       name: google.name,
-      type: 'generic',
-      valueSource: 'inline',
       hostPattern: google.hostPattern,
       value: 'google-fixture',
       injectionConfig: { headerName: 'x-goog-api-key', valueFormat: '{value}' },
     });
+  });
+
+  it('needs the vault before it reads or writes anything', () => {
+    vi.stubEnv('ONECLI_VAULT_ID', '');
+    const transport = vi.fn();
+    expect(() => createOneCliCredentialConnection(google, 'http://vault.example', '', transport, os.tmpdir())).toThrow(
+      'Configure ONECLI_VAULT_ID',
+    );
+    expect(transport).not.toHaveBeenCalled();
   });
 
   it('repairs the recognized old Google bearer mapping without replacing the granted ID', async () => {
@@ -390,7 +400,7 @@ describe('gateway seam adapter', () => {
     expect(await connection.find()).toBeNull();
     await expect(connection.keep()).rejects.toThrow(`No stored ${google.name} credential`);
     await connection.save('google-fixture');
-    expect(writes).toEqual([expect.objectContaining({ name: google.name, type: 'generic', value: 'google-fixture' })]);
+    expect(writes).toEqual([expect.objectContaining({ name: google.name, kind: 'api_key', value: 'google-fixture' })]);
   });
 
   it('requires a lookup before a write so a concurrent change is always detected', async () => {
@@ -437,7 +447,7 @@ describe('gateway seam adapter', () => {
     await connection.find();
     await connection.save({ profile: 'chatgpt', accessToken: 'a', refreshToken: 'r', accountId: 'acct' });
     const stored = JSON.parse((writes[0] as { value: string }).value);
-    expect(writes[0]).toMatchObject({ type: 'openai', hostPattern: 'chatgpt.com' });
+    expect(writes[0]).toMatchObject({ kind: 'llm_key', provider: 'openai', name: CHATGPT_SECRET.name });
     expect(stored).toMatchObject({
       tokens: { access_token: 'a', refresh_token: 'r', account_id: 'acct' },
       OPENAI_API_KEY: null,

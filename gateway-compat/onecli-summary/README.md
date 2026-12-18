@@ -5,10 +5,11 @@ that same implementation inside its proxy boundary. NanoClaw does not maintain
 an app rule catalog or a second Gmail/MIME parser.
 
 `upstream.json` pins the Apache-2.0 OneCLI source by commit and file checksum.
-`prepare.py` downloads the unchanged summary modules and selects the unchanged
-pure provider-registry declarations and lookup functions from `apps.rs`; OAuth,
-credential injection and network code are excluded. The empty extension registry
-matches OneCLI's local OSS edition. `main.rs` supplies only stdin/stdout transport.
+`prepare.py` downloads OneCLI's `summary` crate unchanged into `crates/summary/`
+and selects the unchanged pure provider-registry declarations and lookup
+functions of its `apps` crate (with the pure path matcher they call from its
+`inject` crate) into `crates/apps/`; OAuth, credential injection and network
+code are excluded. `main.rs` supplies only stdin/stdout transport.
 
 The helper receives method, host, path, content type and a 16 KiB body prefix,
 matching OneCLI's approval peek limit. It emits OneCLI's structured summary;

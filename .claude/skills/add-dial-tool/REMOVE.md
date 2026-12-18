@@ -32,7 +32,7 @@ subshell, so a failure stops it without closing your shell:
 
 ```bash
 (
-L=$(onecli secrets list --max 0) && [ -n "$(printf '%s' "$L" | tr -d '[:space:]')" ] && ids=$(printf '%s' "$L" | jq -r '(if type == "array" then . elif (type == "object") and ((.data | type) == "array") then .data else error("not a secret list") end)[] | select(.hostPattern == "api.getdial.ai" and (.name | test("(?i)dial"))) | .id') || { echo "could not read the OneCLI secrets; nothing deleted" >&2; exit 1; }; for id in $(printf '%s' "$ids"); do onecli secrets delete --id "$id" || exit 1; done
+OC=.claude/skills/add-onecli/scripts/onecli.ts; L=$(pnpm exec tsx "$OC" vaults services list) && [ -n "$(printf '%s' "$L" | tr -d '[:space:]')" ] && ids=$(printf '%s' "$L" | jq -r '(if type == "array" then . elif (type == "object") and ((.data | type) == "array") then .data else error("not a secret list") end)[] | select(.kind != "app" and ((.hosts // []) | index("api.getdial.ai")) and (.name | test("(?i)dial"))) | .id') || { echo "could not read the OneCLI secrets; nothing deleted" >&2; exit 1; }; for id in $(printf '%s' "$ids"); do pnpm exec tsx "$OC" vaults services delete "$id" --yes >/dev/null || exit 1; done
 )
 ```
 

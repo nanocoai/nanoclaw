@@ -1,4 +1,4 @@
-import { execFileSync, spawnSync } from 'node:child_process';
+import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import os from 'node:os';
@@ -7,9 +7,7 @@ import path from 'node:path';
 import * as p from '@clack/prompts';
 
 import {
-  createdSecretId,
   hasProviderCredential,
-  isSavedProviderCredential,
   recordProviderCredentials,
 } from '../payload/src/gateway-providers/onecli-provider-credentials.js';
 import {
@@ -17,7 +15,7 @@ import {
   anthropicCredentialPrompt,
   pastedCredential,
 } from '../../../../setup/lib/anthropic-credential.js';
-import { createSecret } from './secret-input.js';
+import { apiError, onecliConnection, serviceRows, type ServiceRow } from './onecli-api.js';
 
 type Method = 'subscription' | 'oauth' | 'api' | 'skip';
 
@@ -29,62 +27,50 @@ function childEnv(): NodeJS.ProcessEnv {
   };
 }
 
-type SecretRow = { id?: string; type?: string; name?: string };
-
-function listSecrets(): SecretRow[] {
-  const raw = execFileSync('onecli', ['secrets', 'list', '--max', '0'], {
-    encoding: 'utf8',
-    env: childEnv(),
-    stdio: ['ignore', 'pipe', 'ignore'],
-  });
-  const parsed = JSON.parse(raw) as SecretRow[] | { data?: SecretRow[] };
-  return (Array.isArray(parsed) ? parsed : parsed.data) ?? [];
+function listSecrets(): Promise<ServiceRow[]> {
+  return serviceRows(onecliConnection());
 }
 
 const dataDir = () => path.join(process.cwd(), 'data');
 
 // Connected means Claude groups will be granted a recorded credential.
 async function hasAnthropicSecret(): Promise<boolean> {
-  let secrets: SecretRow[];
+  let secrets: ServiceRow[];
   try {
-    secrets = listSecrets();
+    secrets = await listSecrets();
   } catch {
     return false;
   }
   return hasProviderCredential(dataDir(), 'claude', secrets);
 }
 
-// New groups get only the recorded model credential, so record what was saved:
-// the created id, or the one Claude secret that appeared since `before`.
-async function recordClaudeSecret(id: string | null, before = new Set<string>()): Promise<void> {
-  const ids = id
-    ? [id]
-    : listSecrets().flatMap((s) => (s.id && !before.has(s.id) && isSavedProviderCredential('claude', s) ? [s.id] : []));
-  if (ids.length > 1) {
+// New groups get only the recorded model credential, so record what was saved.
+// A name another key already holds is left to OneCLI to pick.
+async function saveSecret(value: string, baseUrl?: string): Promise<void> {
+  const { client, vaultId } = onecliConnection();
+  const create = (name?: string) =>
+    baseUrl
+      ? client.services.create(vaultId, {
+          kind: 'api_key',
+          name: name ?? `Anthropic (${new URL(baseUrl).hostname})`,
+          hostPattern: new URL(baseUrl).hostname,
+          injectionConfig: { headerName: 'Authorization', valueFormat: 'Bearer {value}' },
+          value,
+        })
+      : client.services.create(vaultId, { kind: 'llm_key', provider: 'anthropic', ...(name ? { name } : {}), value });
+  let id: string;
+  try {
+    id = (await create('Anthropic').catch((err) => (apiError(err)?.status === 409 ? create() : Promise.reject(err))))
+      .id;
+  } catch (err) {
+    // The API's answer may repeat the value: never pass it on.
     throw new Error(
-      `more than one Anthropic secret appeared during sign-in (${ids.join(', ')}), perhaps from another setup on this gateway: run setup again`,
+      apiError(err)?.status === 422
+        ? 'Anthropic refused this key. Check it and try again.'
+        : 'Could not save the Claude credential in OneCLI. Check that OneCLI is running, then retry.',
     );
   }
-  if (ids.length) await recordProviderCredentials(dataDir(), 'claude', ids);
-}
-
-async function saveSecret(value: string, baseUrl?: string, before?: Set<string>): Promise<void> {
-  const args = ['--name', 'Anthropic'];
-  if (baseUrl) {
-    args.push(
-      '--type',
-      'generic',
-      '--host-pattern',
-      new URL(baseUrl).hostname,
-      '--header-name',
-      'Authorization',
-      '--value-format',
-      'Bearer {value}',
-    );
-  } else {
-    args.push('--type', 'anthropic', '--host-pattern', 'api.anthropic.com');
-  }
-  await recordClaudeSecret(createdSecretId(createSecret(args, value, childEnv())), before);
+  await recordProviderCredentials(dataDir(), 'claude', [id]);
 }
 
 // The script only captures the token, into a private file: saving it here
@@ -194,9 +180,7 @@ export async function run(): Promise<void> {
     return;
   }
   if (method === 'subscription') {
-    // Without a parsed id, record only the Claude secret this save added.
-    const before = new Set(listSecrets().flatMap((s) => (s.id ? [s.id] : [])));
-    await saveSecret(capturedSubscriptionToken(), undefined, before);
+    await saveSecret(capturedSubscriptionToken());
     p.log.success('Claude account connected.');
     return;
   }

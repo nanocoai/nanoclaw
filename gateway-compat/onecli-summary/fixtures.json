@@ -10,6 +10,7 @@
     },
     "summary": {
       "action": "Send email",
+      "kind": "email",
       "details": [
         {
           "label": "To",
@@ -37,6 +38,7 @@
     },
     "summary": {
       "action": "Create calendar event",
+      "kind": "event",
       "details": [
         {
           "label": "Title",
@@ -63,15 +65,31 @@
       "body": "eyJib2R5IjogImhlbGxvIiwgInRva2VuIjogImRvLW5vdC1zaG93In0="
     },
     "summary": {
-      "action": "POST request",
+      "action": "Comment",
       "details": [
         {
           "label": "Endpoint",
           "value": "/repos/example/repo/issues/1/comments"
         },
         {
+          "label": "Repository",
+          "value": "example/repo"
+        },
+        {
+          "label": "Repo",
+          "value": "example"
+        },
+        {
+          "label": "Issue",
+          "value": "1"
+        },
+        {
           "label": "Body",
-          "value": "{\"body\":\"hello\",\"token\":\"***\"}"
+          "value": "hello"
+        },
+        {
+          "label": "Token",
+          "value": "***"
         }
       ]
     }
@@ -86,15 +104,19 @@
       "body": "eyJuYW1lIjogInNhbXBsZSIsICJwYXNzd29yZCI6ICJkby1ub3Qtc2hvdyJ9"
     },
     "summary": {
-      "action": "POST request",
+      "action": "Create item sample",
       "details": [
         {
           "label": "Endpoint",
           "value": "/items"
         },
         {
-          "label": "Body",
-          "value": "{\"name\":\"sample\",\"password\":\"***\"}"
+          "label": "Name",
+          "value": "sample"
+        },
+        {
+          "label": "Password",
+          "value": "***"
         }
       ]
     }

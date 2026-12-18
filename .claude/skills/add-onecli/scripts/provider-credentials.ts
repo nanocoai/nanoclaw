@@ -82,7 +82,7 @@ export function findOneCliCredential(payload: unknown, descriptor: OneCliCredent
     // inline values. Explicit external or unknown sources remain ineligible.
     secret.valueSource !== undefined && secret.valueSource !== 'inline' ? 'valueSource' : undefined,
     secret.opRef !== undefined && secret.opRef !== null ? 'opRef' : undefined,
-    secret.scope !== 'project' ? 'scope' : undefined,
+    secret.scope !== 'workspace' ? 'scope' : undefined,
     (secret.pathPattern || undefined) !== descriptor.pathPattern ? 'pathPattern' : undefined,
     !knownKeyMapping ? 'injectionConfig' : undefined,
     descriptor.authMode && (!isRecord(secret.metadata) || secret.metadata.authMode !== descriptor.authMode)
@@ -106,7 +106,7 @@ export function createOneCliCredentialConnection(
   root = process.cwd(),
 ): OneCliCredentialConnection {
   // The setup wizard may have written these after src/config was imported.
-  const saved = readEnvFile(['ONECLI_URL', 'ONECLI_API_KEY', 'ONECLI_PROJECT_ID'], root);
+  const saved = readEnvFile(['ONECLI_URL', 'ONECLI_API_KEY', 'ONECLI_VAULT_ID'], root);
   url ??= process.env.ONECLI_URL || saved.ONECLI_URL;
   apiKey ??= process.env.ONECLI_API_KEY || saved.ONECLI_API_KEY;
   if (!url) throw new Error(`Configure ONECLI_URL before connecting the ${descriptor.name} credential.`);
@@ -114,14 +114,20 @@ export function createOneCliCredentialConnection(
   if (!['http:', 'https:'].includes(base.protocol) || base.username || base.password || base.search || base.hash) {
     throw new Error('ONECLI_URL must be an HTTP(S) gateway URL without embedded credentials, query, or fragment.');
   }
-  const projectId = process.env.ONECLI_PROJECT_ID || saved.ONECLI_PROJECT_ID;
-  const request = async (suffix: string, method: string, body?: unknown): Promise<unknown> => {
+  const vaultId = process.env.ONECLI_VAULT_ID || saved.ONECLI_VAULT_ID;
+  if (!vaultId) throw new Error(`Configure ONECLI_VAULT_ID before connecting the ${descriptor.name} credential.`);
+  const request = async (
+    suffix: string,
+    method: string,
+    body?: unknown,
+    collection = '/v1/secrets',
+  ): Promise<unknown> => {
     try {
-      const response = await fetchImpl(`${base.href.replace(/\/+$/, '')}/v1/secrets${suffix}`, {
+      const response = await fetchImpl(`${base.href.replace(/\/+$/, '')}${collection}${suffix}`, {
         method,
         headers: {
           ...(apiKey ? { Authorization: `Bearer ${apiKey}` } : {}),
-          ...(projectId ? { 'X-Project-Id': projectId } : {}),
+          'X-Workspace-Id': vaultId,
           ...(body ? { 'Content-Type': 'application/json' } : {}),
         },
         ...(body ? { body: JSON.stringify(body) } : {}),
@@ -201,15 +207,23 @@ export function createOneCliCredentialConnection(
         expected = descriptor;
         return existingId;
       }
-      const result = await request('', 'POST', {
-        name: descriptor.name,
-        type: descriptor.type,
-        valueSource: 'inline',
-        hostPattern: descriptor.hostPattern,
-        ...(descriptor.pathPattern ? { pathPattern: descriptor.pathPattern } : {}),
-        value,
-        ...(descriptor.injectionConfig ? { injectionConfig: descriptor.injectionConfig } : {}),
-      });
+      // Added as a vault service, which agent sessions may use at once. A
+      // custom key added through /v1/secrets has no permission, so no session gets it.
+      const result = await request(
+        '',
+        'POST',
+        descriptor.type === 'openai'
+          ? { kind: 'llm_key', provider: 'openai', name: descriptor.name, value }
+          : {
+              kind: 'api_key',
+              name: descriptor.name,
+              hostPattern: descriptor.hostPattern,
+              ...(descriptor.pathPattern ? { pathPattern: descriptor.pathPattern } : {}),
+              value,
+              ...(descriptor.injectionConfig ? { injectionConfig: descriptor.injectionConfig } : {}),
+            },
+        `/v2/vaults/${encodeURIComponent(vaultId)}/services`,
+      );
       // Return the ID alone: the create response may also contain a key preview.
       if (!isRecord(result) || typeof result.id !== 'string' || !result.id) {
         throw new Error('OneCLI did not confirm the saved credential ID. Check its entries before retrying.');
