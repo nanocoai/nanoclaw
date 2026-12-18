@@ -20,12 +20,14 @@ import {
   attachmentFilename,
   chunkText,
   createPhotonAdapter,
+  localDmAddress,
   normalizeContent,
   optionToCommand,
   photonReactionEmoji,
   photonReactionTargetId,
   phoneTargetFromSpaceId,
   readMediaWithRetry,
+  resolveLocalSpaceIdentity,
   resolveSpaceIdentity,
   type NormalizedInbound,
   type PhotonAttachment,
@@ -170,6 +172,12 @@ describe('normalizeContent', () => {
     const out: NormalizedInbound = { text: '', attachments: [], failures: [], isReaction: false };
     await normalizeContent({ type: 'attachment' }, async () => null, out);
     expect(out.failures).toEqual(['attachment']);
+  });
+
+  it('unwraps an inline thread reply', async () => {
+    const out: NormalizedInbound = { text: '', attachments: [], failures: [], isReaction: false };
+    await normalizeContent({ type: 'reply', content: { type: 'text', text: 'in thread' } }, saver, out);
+    expect(out.text).toBe('in thread');
   });
 
   it('renders a reaction as a marker line', async () => {
@@ -1082,3 +1090,217 @@ describe.skipIf(!realSpectrum)('spectrum-ts SDK integration (real pinned package
     expect(mod.typing('start')).toBeDefined();
   });
 });
+
+// ---------------------------------------------------------------------------
+// Local backend (@spectrum-ts/imessage-local)
+// ---------------------------------------------------------------------------
+
+describe('localDmAddress', () => {
+  it('strips any service prefix from a DM chat guid', () => {
+    expect(localDmAddress('iMessage;-;+15551112222')).toBe('+15551112222');
+    expect(localDmAddress('any;-;+15551112222')).toBe('+15551112222');
+    expect(localDmAddress('SMS;-;+15551112222')).toBe('+15551112222');
+    expect(localDmAddress('RCS;-;+15551112222')).toBe('+15551112222');
+    expect(localDmAddress('iMessage;-;someone@example.com')).toBe('someone@example.com');
+  });
+
+  it('passes a bare address through', () => {
+    expect(localDmAddress('+15551112222')).toBe('+15551112222');
+    expect(localDmAddress('someone@example.com')).toBe('someone@example.com');
+  });
+
+  it('returns null for group guids and empty input', () => {
+    expect(localDmAddress('iMessage;+;chat123456')).toBeNull();
+    expect(localDmAddress('any;+;chat123456')).toBeNull();
+    expect(localDmAddress('')).toBeNull();
+    expect(localDmAddress(undefined)).toBeNull();
+  });
+});
+
+describe('resolveLocalSpaceIdentity', () => {
+  const send = async () => ({});
+
+  it('keys a DM on the bare address, whatever the service prefix', () => {
+    const space: SpectrumSpace = { id: 'SMS;-;+15551112222', type: 'dm', phone: '', send };
+    expect(resolveLocalSpaceIdentity(space, {})).toEqual({ platformId: '+15551112222', isGroup: false });
+  });
+
+  it('keys a group on its chat guid', () => {
+    const space: SpectrumSpace = { id: 'iMessage;+;chat123', type: 'group', phone: '', send };
+    expect(resolveLocalSpaceIdentity(space, {})).toEqual({ platformId: 'iMessage;+;chat123', isGroup: true });
+  });
+
+  it('falls back to the sender address for a DM without a usable id', () => {
+    expect(resolveLocalSpaceIdentity(undefined, { sender: { id: '+15551112222' } })).toEqual({
+      platformId: '+15551112222',
+      isGroup: false,
+    });
+    expect(resolveLocalSpaceIdentity(undefined, {})).toBeNull();
+  });
+});
+
+describe('local adapter (mocked SDK)', () => {
+  const LOCAL = { backend: 'local', markdown: true, telemetry: false, maxInlineAttachmentBytes: 1000 } as const;
+
+  /** The fake SDK, with the local provider's space ids and Spectrum() options recorded. */
+  function makeLocalSdk() {
+    const fake = makeFakeSdk();
+    const spectrumOpts: unknown[] = [];
+    const created: string[] = [];
+    const app: SpectrumApp = { messages: fake.queue, stop: fake.stop };
+    fake.sdk.spectrum.Spectrum = async (opts) => {
+      spectrumOpts.push(opts);
+      return app;
+    };
+    fake.sdk.imessage = Object.assign(
+      (_app: SpectrumApp) => ({
+        space: {
+          // Like @spectrum-ts/imessage-local: a DM space is `any;-;<address>`.
+          create: async (target: string) => {
+            created.push(target);
+            return fake.makeSpace(`any;-;${target}`, 'dm', '');
+          },
+          get: async (id: string) => fake.makeSpace(id, id.includes(';+;') ? 'group' : 'dm', ''),
+        },
+      }),
+      { config: () => ({ platform: 'local_imessage' }) },
+    );
+    return { ...fake, spectrumOpts, created };
+  }
+
+  it('starts Spectrum with providers and no Photon project', async () => {
+    const { sdk, spectrumOpts } = makeLocalSdk();
+    const adapter = createPhotonAdapter(LOCAL, { loadSpectrum: async () => sdk });
+    await adapter.setup(makeHostConfig().config);
+    expect(spectrumOpts).toEqual([
+      { providers: [{ platform: 'local_imessage' }], options: { flattenGroups: true }, telemetry: false },
+    ]);
+    await adapter.teardown();
+  });
+
+  it('routes an inbound DM under the bare address and sends no read receipt', async () => {
+    const { sdk, queue, sends } = makeLocalSdk();
+    const host = makeHostConfig();
+    const adapter = createPhotonAdapter(LOCAL, { loadSpectrum: async () => sdk });
+    await adapter.setup(host.config);
+
+    const space: SpectrumSpace = { id: 'iMessage;-;+15551112222', type: 'dm', phone: '', send: async () => ({}) };
+    queue.push([space, { id: 'm1', sender: { id: '+15551112222' }, content: { type: 'text', text: 'hi' } }]);
+
+    await waitFor(() => host.inbound.length === 1);
+    const { platformId, msg } = host.inbound[0];
+    expect(platformId).toBe('+15551112222');
+    expect(msg.isMention).toBe(true);
+    expect((msg.content as { senderId: string }).senderId).toBe('imessage:+15551112222');
+    expect(sends.filter((s) => s.builder.kind === 'read')).toEqual([]);
+    await adapter.teardown();
+  });
+
+  it('cold-sends plain text to a bare address via space.create', async () => {
+    const { sdk, sends, created } = makeLocalSdk();
+    const adapter = createPhotonAdapter(LOCAL, { loadSpectrum: async () => sdk });
+    await adapter.setup(makeHostConfig().config);
+
+    await adapter.deliver('+15551112222', null, { kind: 'chat', content: { text: '**hello**' } });
+    expect(created).toEqual(['+15551112222']);
+    expect(sends).toEqual([{ spaceId: 'any;-;+15551112222', builder: { kind: 'text', payload: '**hello**' } }]);
+    await adapter.teardown();
+  });
+
+  it('resolves a group by its chat guid via space.get', async () => {
+    const { sdk, sends, created } = makeLocalSdk();
+    const adapter = createPhotonAdapter(LOCAL, { loadSpectrum: async () => sdk });
+    await adapter.setup(makeHostConfig().config);
+
+    await adapter.deliver('iMessage;+;chat123', null, { kind: 'chat', content: { text: 'hi all' } });
+    expect(created).toEqual([]);
+    expect(sends[0].spaceId).toBe('iMessage;+;chat123');
+    await adapter.teardown();
+  });
+
+  it('renders ask_question without markdown', async () => {
+    const { sdk, sends } = makeLocalSdk();
+    const adapter = createPhotonAdapter(LOCAL, { loadSpectrum: async () => sdk });
+    await adapter.setup(makeHostConfig().config);
+
+    await adapter.deliver('+15551112222', null, {
+      kind: 'chat',
+      content: { type: 'ask_question', questionId: 'q1', title: 'Approve?', question: 'Install x', options: ['Yes'] },
+    });
+    expect(sends[0].builder.kind).toBe('text');
+    expect(String(sends[0].builder.payload).startsWith('Approve?\n\nInstall x')).toBe(true);
+    await adapter.teardown();
+  });
+
+  it('drops reactions with a warning instead of failing delivery', async () => {
+    const { sdk, sends, reacted } = makeLocalSdk();
+    const warn = vi.spyOn(log, 'warn').mockImplementation(() => {});
+    const adapter = createPhotonAdapter(LOCAL, { loadSpectrum: async () => sdk });
+    await adapter.setup(makeHostConfig().config);
+
+    await expect(
+      adapter.deliver('+15551112222', null, {
+        kind: 'chat',
+        content: { operation: 'reaction', messageId: 'm1', emoji: 'thumbs_up' },
+      }),
+    ).resolves.toBeUndefined();
+    expect(reacted).toEqual([]);
+    expect(sends).toEqual([]);
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining('tapbacks are not supported'), expect.anything());
+    warn.mockRestore();
+    await adapter.teardown();
+  });
+
+  it('sends no typing indicator', async () => {
+    const { sdk, sends } = makeLocalSdk();
+    const adapter = createPhotonAdapter(LOCAL, { loadSpectrum: async () => sdk });
+    await adapter.setup(makeHostConfig().config);
+
+    await adapter.setTyping!('+15551112222', null);
+    expect(sends).toEqual([]);
+    await adapter.teardown();
+  });
+
+  it('names the local packages when the SDK is missing', async () => {
+    const adapter = createPhotonAdapter(LOCAL, {
+      loadSpectrum: async () => {
+        throw new Error('Cannot find module');
+      },
+    });
+    await expect(adapter.setup(makeHostConfig().config)).rejects.toThrow('@spectrum-ts/imessage-local');
+  });
+});
+
+let realLocalCore: Record<string, unknown> | null = null;
+let realLocalProvider: Record<string, unknown> | null = null;
+try {
+  const coreSpec: string = '@spectrum-ts/core';
+  const providerSpec: string = '@spectrum-ts/imessage-local';
+  realLocalCore = (await import(coreSpec)) as Record<string, unknown>;
+  realLocalProvider = (await import(providerSpec)) as Record<string, unknown>;
+} catch {
+  // Packages not installed — integration block skips below.
+}
+
+describe.skipIf(!realLocalCore || !realLocalProvider)(
+  '@spectrum-ts/imessage-local integration (real pinned package)',
+  () => {
+    it('is the major version the adapter targets (v12)', async () => {
+      const { createRequire } = await import('module');
+      const req = createRequire(import.meta.url);
+      const pkgPath = path.join(path.dirname(req.resolve('@spectrum-ts/core')), '..', 'package.json');
+      // Keep in sync with the /add-imessage (Local) pin. Spectrum() takes
+      // `providers` in v12, unlike the hosted spectrum-ts 11's `platforms`.
+      expect(String(JSON.parse(fs.readFileSync(pkgPath, 'utf-8')).version).split('.')[0]).toBe('12');
+    });
+
+    it('exposes every export the adapter consumes', () => {
+      for (const fn of ['Spectrum', 'text', 'attachment'] as const) {
+        expect(typeof realLocalCore![fn], `@spectrum-ts/core export ${fn}`).toBe('function');
+      }
+      const provider = realLocalProvider!.localIMessage as { config?: () => unknown };
+      expect(typeof provider).toBe('function');
+      expect(typeof provider.config).toBe('function');
+    });
+  },
+);

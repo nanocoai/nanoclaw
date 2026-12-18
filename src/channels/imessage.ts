@@ -1,31 +1,37 @@
 /**
  * iMessage channel adapter — one channel, two pluggable backends
  * (skill-installed via /add-imessage). The factory picks a backend from
- * config; only one is ever active per install.
+ * config; only one is ever active per install. Both run through the same
+ * native Spectrum adapter below; they differ only in the provider package and
+ * in what that provider supports.
  *
- *   - local   — the Chat SDK bridge over `chat-adapter-imessage`, reading
- *               THIS Mac's signed-in iMessage account (chat.db; macOS + Full
- *               Disk Access). Selected when IMESSAGE_ENABLED is truthy.
- *   - hosted  — this native adapter, connecting to iMessage through Photon's
- *               managed Spectrum platform using the TypeScript `spectrum-ts`
- *               SDK directly on the host. Selected when PHOTON_PROJECT_ID /
+ *   - local   — `@spectrum-ts/imessage-local`, reading THIS Mac's signed-in
+ *               iMessage account (chat.db via `@photon-ai/imessage-kit`;
+ *               macOS + Full Disk Access). Selected when IMESSAGE_ENABLED is
+ *               truthy. No credentials, no network.
+ *   - hosted  — `spectrum-ts`, connecting to iMessage through Photon's
+ *               managed Spectrum platform. Selected when PHOTON_PROJECT_ID /
  *               PHOTON_PROJECT_SECRET are set.
  *
  * Set IMESSAGE_BACKEND=local|hosted to force one when both are configured.
  *
- * Hosted backend (the bulk of this file): unlike Hermes (whose gateway is
- * Python and therefore needs a Node sidecar to run the SDK), NanoClaw's host
- * is already Node, so the SDK runs in-process — no sidecar, no loopback HTTP,
- * no extra supervised subprocess. Like Discord/Slack it is a
- * persistent-connection channel — no webhook, no public URL, no signing
- * secret. `spectrum-ts` holds a long-lived gRPC stream to Photon for both
- * directions:
+ * Unlike Hermes (whose gateway is Python and therefore needs a Node sidecar
+ * to run the SDK), NanoClaw's host is already Node, so the SDK runs
+ * in-process — no sidecar, no loopback HTTP, no extra supervised subprocess.
+ * Like Discord/Slack it is a persistent-connection channel — no webhook, no
+ * public URL, no signing secret:
  *   - Inbound:  the SDK's `app.messages` async iterator yields
- *               `[space, message]` pairs. We normalize each to an
+ *               `[space, message]` pairs (hosted: a gRPC stream to Photon;
+ *               local: a chat.db watcher). We normalize each to an
  *               InboundMessage and hand it to the router. The consumer loop
  *               re-subscribes with capped backoff if the stream ends/errors.
- *   - Outbound: `deliver()` resolves the target space (a DM by phone, or a
- *               group by its opaque space id) and calls `space.send(...)`.
+ *   - Outbound: `deliver()` resolves the target space (a DM by its address,
+ *               or a group by its space id) and calls `space.send(...)`.
+ *
+ * The local provider is narrower than the hosted one: no markdown, read
+ * receipts, typing indicators or outbound tapbacks. The adapter checks the
+ * backend before using those, so local replies go out as plain text and
+ * reactions are dropped with a warning instead of failing delivery.
  *
  * Hosted credentials come from `.env` (host-side; never enters a container):
  *   PHOTON_PROJECT_ID       — the Spectrum project id (SDK `projectId`)
@@ -34,13 +40,11 @@
  * (`/add-imessage`), which runs Photon's device-login flow and creates the
  * project, secret, user, and iMessage line for you.
  *
- * Neither backend's package (`chat-adapter-imessage`, `spectrum-ts`) is
- * imported at module load: `spectrum-ts` loads via a runtime dynamic import in
- * setup(), and `chat-adapter-imessage` via a dynamic import in the local
- * factory branch — so the channel barrel evaluates (and this module registers)
- * even when neither is installed. The factory returns an adapter only when a
- * backend is configured, and setup() throws a clear "run /add-imessage" error
- * if the hosted SDK is missing.
+ * Neither backend's packages are imported at module load: the SDK loads via a
+ * runtime dynamic import in setup(), so the channel barrel evaluates (and this
+ * module registers) even when neither is installed. The factory returns an
+ * adapter only when a backend is configured, and setup() throws a clear
+ * "run /add-imessage" error if the selected backend's SDK is missing.
  */
 import fs from 'fs';
 import os from 'os';
@@ -51,12 +55,7 @@ import { readEnvFile } from '../env.js';
 import { log } from '../log.js';
 import { normalizeOptions, type NormalizedOption } from './ask-question.js';
 import { registerChannelAdapter } from './channel-registry.js';
-import { createChatSdkBridge } from './chat-sdk-bridge.js';
 import type { ChannelAdapter, ChannelDefaults, ChannelSetup, InboundMessage, OutboundMessage } from './adapter.js';
-// Type-only import from the baseline `chat` dep — no runtime cost, and the
-// local backend's `chat-adapter-imessage` is loaded dynamically (see the
-// factory) so this module still evaluates without that package installed.
-import type { Adapter } from 'chat';
 
 // ---------------------------------------------------------------------------
 // Minimal structural typings for the slice of `spectrum-ts` we consume.
@@ -77,6 +76,8 @@ export interface SpectrumContent {
   size?: number | null;
   duration?: number;
   items?: Array<{ id?: string | null; content?: SpectrumContent }>;
+  /** Inner content of a `reply` (an inline thread reply). */
+  content?: SpectrumContent;
   emoji?: string;
   target?: { id?: string | null; direction?: string; content?: SpectrumContent } | null;
   read?: () => Promise<Uint8Array>;
@@ -123,10 +124,13 @@ export interface SpectrumApp {
 /** The `spectrum-ts` module surface we use. */
 export interface SpectrumModule {
   Spectrum: (opts: {
-    projectId: string;
-    projectSecret: string;
-    /** v10 renamed `providers` to `platforms`. */
-    platforms: unknown[];
+    /** Hosted only; the local provider runs without a Photon project. */
+    projectId?: string;
+    projectSecret?: string;
+    /** spectrum-ts 10–11 (hosted) take `platforms`… */
+    platforms?: unknown[];
+    /** …and @spectrum-ts/core 12 (local) takes `providers`. */
+    providers?: unknown[];
     options?: Record<string, unknown>;
     telemetry?: boolean;
   }) => Promise<SpectrumApp>;
@@ -138,7 +142,7 @@ export interface SpectrumModule {
   voice: (filePath: string, opts?: { name?: string; mimeType?: string }) => unknown;
 }
 
-/** The `spectrum-ts/providers/imessage` provider surface we use. */
+/** The iMessage provider surface we use (`spectrum-ts/providers/imessage` or `@spectrum-ts/imessage-local`). */
 export interface ImessageProvider {
   config: () => unknown;
   (app: SpectrumApp): {
@@ -169,20 +173,31 @@ const defaultLoader: SpectrumLoader = async () => {
   return { spectrum, imessage: providerMod.imessage };
 };
 
+const localLoader: SpectrumLoader = async () => {
+  // Same non-literal specifiers as above; /add-imessage (Local) installs both.
+  const coreSpec: string = '@spectrum-ts/core';
+  const providerSpec: string = '@spectrum-ts/imessage-local';
+  const spectrum = (await import(coreSpec)) as unknown as SpectrumModule;
+  const providerMod = (await import(providerSpec)) as unknown as { localIMessage: ImessageProvider };
+  return { spectrum, imessage: providerMod.localIMessage };
+};
+
 // ---------------------------------------------------------------------------
 // Config + constants
 // ---------------------------------------------------------------------------
 
-export interface PhotonConfig {
-  projectId: string;
-  projectSecret: string;
-  /** Send agent replies as markdown (iMessage renders it natively). Default true. */
+interface PhotonCommonConfig {
+  /** Send agent replies as markdown (iMessage renders it natively). Default true. Ignored by local. */
   markdown: boolean;
   /** Spectrum SDK telemetry. Default false. */
   telemetry: boolean;
   /** Cap on inbound attachment bytes we read + inline for inbox staging. Default 20 MB. */
   maxInlineAttachmentBytes: number;
 }
+
+/** Hosted (Photon) when `backend` is omitted; local needs no credentials. */
+export type PhotonConfig = PhotonCommonConfig &
+  ({ backend?: 'hosted'; projectId: string; projectSecret: string } | { backend: 'local' });
 
 const DEFAULT_MAX_INLINE_ATTACHMENT_BYTES = 20 * 1024 * 1024;
 const RECONNECT_BACKOFF_START_MS = 1000;
@@ -212,6 +227,14 @@ const REACTION_EMOJI_ALIASES: Record<string, string> = {
 const E164_RE = /^\+\d{6,15}$/;
 const DM_CHAT_GUID_RE = /^any;-;(\+\d{6,15})$/;
 
+// Local chat.db DM guids carry the chat's service (`iMessage;-;+1555…`,
+// `SMS;-;…`, `any;-;…` on macOS 26) and may address an email as well as a
+// phone. The address alone identifies the DM: the provider's `space.create`
+// rebuilds the guid and imessage-kit picks the service on send. So local DMs
+// are keyed on the bare address, the same id ensureUserDm derives from a
+// user's handle.
+const LOCAL_DM_CHAT_GUID_RE = /^(?:any|iMessage|SMS|RCS);-;(.+)$/;
+
 const MIME_EXT: Record<string, string> = {
   'image/jpeg': '.jpg',
   'image/jpg': '.jpg',
@@ -239,6 +262,32 @@ export function phoneTargetFromSpaceId(spaceId: string | null | undefined): stri
   if (E164_RE.test(spaceId)) return spaceId;
   const m = spaceId.match(DM_CHAT_GUID_RE);
   return m ? m[1] : null;
+}
+
+/**
+ * The bare address (phone or email) a local DM guid or platform id addresses,
+ * or null for a group guid.
+ */
+export function localDmAddress(id: string | null | undefined): string | null {
+  if (typeof id !== 'string' || !id) return null;
+  const m = id.match(LOCAL_DM_CHAT_GUID_RE);
+  if (m) return m[1];
+  return id.includes(';') ? null : id;
+}
+
+/**
+ * Local counterpart of resolveSpaceIdentity: DMs use the bare address, groups
+ * the chat guid (which the provider's `space.get` accepts as-is).
+ */
+export function resolveLocalSpaceIdentity(
+  space: SpectrumSpace | undefined,
+  message: SpectrumMessage,
+): { platformId: string; isGroup: boolean } | null {
+  const id = space?.id ?? message.space?.id ?? null;
+  const isGroup = (space?.type ?? message.space?.type) === 'group';
+  if (isGroup) return id ? { platformId: id, isGroup: true } : null;
+  const platformId = localDmAddress(id) ?? message.sender?.id ?? null;
+  return platformId ? { platformId, isGroup: false } : null;
 }
 
 /**
@@ -382,6 +431,11 @@ export async function normalizeContent(
     }
     return;
   }
+  if (content.type === 'reply') {
+    // Inline thread replies wrap the real content; unwrap it.
+    await normalizeContent(content.content, readMedia, out);
+    return;
+  }
   if (content.type === 'reaction') {
     const emoji = content.emoji || '';
     if (emoji) {
@@ -408,7 +462,11 @@ export function createPhotonAdapter(
   config: PhotonConfig,
   deps: { loadSpectrum?: SpectrumLoader } = {},
 ): ChannelAdapter {
-  const loadSpectrum = deps.loadSpectrum ?? defaultLoader;
+  const local = config.backend === 'local';
+  const loadSpectrum = deps.loadSpectrum ?? (local ? localLoader : defaultLoader);
+  // The local provider sends text, attachments and contacts only (no markdown,
+  // read receipts, typing or tapbacks); it throws UnsupportedError for the rest.
+  const useMarkdown = config.markdown && !local;
 
   let app: SpectrumApp | null = null;
   let sdk: PhotonSdk | null = null;
@@ -449,11 +507,11 @@ export function createPhotonAdapter(
     if (cached) return cached;
     if (!im) throw new Error('Photon adapter not connected');
 
-    const phone = phoneTargetFromSpaceId(platformId);
+    const dmTarget = local ? localDmAddress(platformId) : phoneTargetFromSpaceId(platformId);
     let space: SpectrumSpace | undefined;
-    if (phone) {
+    if (dmTarget) {
       try {
-        space = await im.space.create(phone);
+        space = await im.space.create(dmTarget);
       } catch (err) {
         log.debug('Photon: phone → DM space.create failed', { platformId, err });
       }
@@ -554,7 +612,7 @@ export function createPhotonAdapter(
     // provider has classified; when absent we treat it as inbound.
     if (message.direction && message.direction !== 'inbound') return;
 
-    const identity = resolveSpaceIdentity(space, message);
+    const identity = local ? resolveLocalSpaceIdentity(space, message) : resolveSpaceIdentity(space, message);
     if (!identity) {
       log.debug('Photon: could not resolve space identity, dropping message');
       return;
@@ -564,7 +622,7 @@ export function createPhotonAdapter(
 
     // Remote iMessage marks the whole chat read. Keep this best-effort so a
     // transient receipt failure never prevents the message from reaching the agent.
-    if (sdk) {
+    if (sdk && !local) {
       try {
         await space.send(sdk.spectrum.read(message));
       } catch (err) {
@@ -653,7 +711,7 @@ export function createPhotonAdapter(
     const chunks = chunkText(text);
     let firstId: string | undefined;
     for (let i = 0; i < chunks.length; i++) {
-      const builder = config.markdown ? sdk.spectrum.markdown(chunks[i]) : sdk.spectrum.text(chunks[i]);
+      const builder = useMarkdown ? sdk.spectrum.markdown(chunks[i]) : sdk.spectrum.text(chunks[i]);
       const result = await space.send(builder);
       if (i === 0) firstId = result?.id ?? undefined;
     }
@@ -671,27 +729,35 @@ export function createPhotonAdapter(
       try {
         sdk = await loadSpectrum();
       } catch (err) {
+        const install = local
+          ? '`pnpm install @spectrum-ts/core@12.16.0 @spectrum-ts/imessage-local@12.16.0`'
+          : '`pnpm install spectrum-ts@11.0.0`';
         throw new Error(
-          'Photon: the `spectrum-ts` SDK is not installed. Run /add-imessage ' +
-            '(or `pnpm install spectrum-ts@11.0.0`) to enable the channel.',
+          `iMessage (${local ? 'local' : 'hosted'}): the Spectrum SDK is not installed. Run /add-imessage ` +
+            `(or ${install}) to enable the channel.`,
           { cause: err },
         );
       }
 
-      app = await sdk.spectrum.Spectrum({
-        projectId: config.projectId,
-        projectSecret: config.projectSecret,
-        platforms: [sdk.imessage.config()],
-        options: { flattenGroups: true },
-        telemetry: config.telemetry,
-      });
+      const options = { flattenGroups: true };
+      app =
+        config.backend === 'local'
+          ? await sdk.spectrum.Spectrum({ providers: [sdk.imessage.config()], options, telemetry: config.telemetry })
+          : await sdk.spectrum.Spectrum({
+              projectId: config.projectId,
+              projectSecret: config.projectSecret,
+              platforms: [sdk.imessage.config()],
+              options,
+              telemetry: config.telemetry,
+            });
       im = sdk.imessage(app);
       connected = true;
 
       // Fire-and-forget: the consumer loop owns its own reconnect lifecycle.
       void consumeInbound();
 
-      log.info('Photon channel connected', { projectId: config.projectId });
+      if (config.backend === 'local') log.info('iMessage (local) channel connected');
+      else log.info('Photon channel connected', { projectId: config.projectId });
     },
 
     async teardown(): Promise<void> {
@@ -707,7 +773,7 @@ export function createPhotonAdapter(
           log.debug('Photon: app.stop() failed', { err });
         }
       }
-      log.info('Photon channel disconnected');
+      log.info(local ? 'iMessage (local) channel disconnected' : 'Photon channel disconnected');
     },
 
     isConnected(): boolean {
@@ -733,7 +799,7 @@ export function createPhotonAdapter(
         }
         const options: NormalizedOption[] = normalizeOptions(content.options as never);
         const lines = options.map((o) => `  ${optionToCommand(o.label)} — ${o.label}`).join('\n');
-        const body = `**${title}**\n\n${question}\n\nReply with:\n${lines}`;
+        const body = `${useMarkdown ? `**${title}**` : title}\n\n${question}\n\nReply with:\n${lines}`;
         const msgId = await deliverText(platformId, body);
         pendingQuestions.set(platformId, { questionId, options });
         if (pendingQuestions.size > PENDING_QUESTIONS_MAX) {
@@ -747,6 +813,15 @@ export function createPhotonAdapter(
       if (content.operation === 'reaction' && content.messageId && content.emoji) {
         const messageId = photonReactionTargetId(content.messageId as string);
         const emoji = photonReactionEmoji(content.emoji as string);
+        if (local) {
+          // Permanent, not transient: throwing would only burn delivery retries.
+          log.warn('iMessage (local): tapbacks are not supported by the local provider — dropping reaction', {
+            platformId,
+            messageId,
+            emoji,
+          });
+          return undefined;
+        }
         try {
           const space = await resolveSpace(platformId);
           const target = await space.getMessage?.(messageId);
@@ -776,7 +851,8 @@ export function createPhotonAdapter(
     },
 
     async setTyping(platformId: string): Promise<void> {
-      if (!sdk || !connected) return;
+      // The local provider has no typing indicator (it ignores the content).
+      if (!sdk || !connected || local) return;
       try {
         const space = await resolveSpace(platformId);
         await space.send(sdk.spectrum.typing('start'));
@@ -865,35 +941,6 @@ function pickBackend(env: Record<string, string | undefined>): Backend | null {
   return null;
 }
 
-/**
- * Build the local backend: the Chat SDK bridge over `chat-adapter-imessage`,
- * reading this Mac's signed-in iMessage account. The package is pulled via a
- * non-literal dynamic specifier so tsc never resolves it and the barrel
- * evaluates without it installed; /add-imessage (Local) installs it on demand.
- */
-async function createLocalAdapter(): Promise<ChannelAdapter> {
-  const spec: string = 'chat-adapter-imessage';
-  let mod: { createiMessageAdapter: (opts: { local?: boolean }) => Adapter };
-  try {
-    mod = (await import(spec)) as unknown as typeof mod;
-  } catch (err) {
-    throw new Error(
-      'iMessage (local): the `chat-adapter-imessage` package is not installed. Run /add-imessage ' +
-        '(or `pnpm install chat-adapter-imessage@0.1.1`) to enable the local backend.',
-      { cause: err },
-    );
-  }
-  const raw = mod.createiMessageAdapter({ local: true });
-  // The community adapter omits channelIdFromThreadId; polyfill an identity fn.
-  const adapter = Object.assign(raw, { channelIdFromThreadId: (threadId: string) => threadId });
-  return createChatSdkBridge({
-    adapter,
-    concurrency: 'concurrent',
-    supportsThreads: false,
-    defaults: IMESSAGE_DEFAULTS,
-  });
-}
-
 registerChannelAdapter('imessage', {
   factory: () => {
     const env = readEnvFile([
@@ -915,12 +962,21 @@ registerChannelAdapter('imessage', {
       return null;
     }
 
+    const maxInline =
+      Number(process.env.PHOTON_MAX_INLINE_ATTACHMENT_BYTES || env.PHOTON_MAX_INLINE_ATTACHMENT_BYTES) ||
+      DEFAULT_MAX_INLINE_ATTACHMENT_BYTES;
+
     if (backend === 'local') {
       if (os.platform() !== 'darwin') {
         log.warn("iMessage: the local backend reads this Mac's chat.db and requires macOS — skipping channel");
         return null;
       }
-      return createLocalAdapter();
+      return createPhotonAdapter({
+        backend: 'local',
+        markdown: false,
+        telemetry: false,
+        maxInlineAttachmentBytes: maxInline,
+      });
     }
 
     // hosted (Photon)
@@ -931,9 +987,6 @@ registerChannelAdapter('imessage', {
       return null;
     }
     const markdownRaw = process.env.PHOTON_MARKDOWN ?? env.PHOTON_MARKDOWN;
-    const maxInline =
-      Number(process.env.PHOTON_MAX_INLINE_ATTACHMENT_BYTES || env.PHOTON_MAX_INLINE_ATTACHMENT_BYTES) ||
-      DEFAULT_MAX_INLINE_ATTACHMENT_BYTES;
     return createPhotonAdapter({
       projectId,
       projectSecret,
