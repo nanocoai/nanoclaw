@@ -42,7 +42,7 @@ import {
 } from './db/coordination.js';
 import { getHostInstanceId } from './host-instance.js';
 import { getDb, hasTable } from './db/connection.js';
-import { getSession } from './db/sessions.js';
+import { getSession, updateSession } from './db/sessions.js';
 import { getSessionDriver, isSessionEventsDriver } from './drivers/index.js';
 import type { SupervisedHandle, SupervisedSnapshot } from './drivers/session-events.js';
 import { GROUP_FOLDER_LABEL, labelValueLegal, specInvalid } from './drivers/types.js';
@@ -87,6 +87,7 @@ import {
   markContainerStopped,
   sessionContextPath,
   sessionDir,
+  withExistingMailboxSession,
   writeSessionContext,
   writeSessionRouting,
 } from './session-manager.js';
@@ -382,10 +383,12 @@ async function retryPendingAdoption(sessionId: string): Promise<boolean> {
  * Wake up a container for a session. If already running or mid-spawn, no-op
  * (the in-flight wake promise is reused).
  *
- * Contract: never throws. Returns `true` on successful spawn, `false` on
- * transient spawn failure (e.g. the selected gateway is unreachable). Callers don't
- * need to wrap — the inbound row stays pending and host-sweep retries on its
- * next tick.
+ * Contract: never throws. Returns `true` when the container is running or the
+ * spawn path found nothing to start (the session was deleted, or is closed
+ * with nothing due), `false` on transient spawn failure (e.g. the selected
+ * gateway is unreachable) or when a wake that waited on an adoption retry
+ * finds its session gone or spent. Callers don't need to wrap — the inbound
+ * row stays pending and host-sweep retries on its next tick.
  */
 export function wakeContainer(session: Session): Promise<boolean> {
   // The sweep is re-fencing this session's survivor (checked first: it may be
@@ -398,7 +401,10 @@ export function wakeContainer(session: Session): Promise<boolean> {
       .then(async (settled) => {
         if (!settled) return false;
         const current = await getSession(session.id);
-        return current?.status === 'active' ? wakeContainer(current) : false;
+        if (!current) return false;
+        // A closed session is woken only for due messages; spawnContainer reopens it.
+        if (current.status !== 'active' && !(await hasDueMessages(current))) return false;
+        return wakeContainer(current);
       })
       .catch((err: unknown) => {
         log.warn('wakeContainer failed — host-sweep will retry', { sessionId: session.id, err });
@@ -439,15 +445,53 @@ function logPolicyRefusal(sessionId: string, err: unknown): void {
   });
 }
 
-async function spawnContainer(session: Session): Promise<void> {
-  if (pendingAdoptions.has(session.id)) {
+async function countDue(session: Session): Promise<number> {
+  return (
+    (await withExistingMailboxSession(session.agent_group_id, session.id, (mailbox) => mailbox.countDueMessages())) ?? 0
+  );
+}
+
+async function hasDueMessages(session: Session): Promise<boolean> {
+  return (await countDue(session)) > 0;
+}
+
+/**
+ * A wake can reach a session the sweep has closed since the waker read it:
+ * the answer to an approval or question a task raised before its container was
+ * reaped, or a restart's respawn after the container it killed. Nothing
+ * supervises a closed session's container (the sweep reconciles only active
+ * ones), so it is never spawned as closed. With due messages to process the
+ * session is reopened, back under the sweep, which closes it again once spent;
+ * with none there is nothing to start.
+ */
+async function reopenIfDue(session: Session): Promise<Session | undefined> {
+  const due = await countDue(session);
+  if (due === 0) {
+    log.info('Not waking closed session: nothing due', { sessionId: session.id });
+    return undefined;
+  }
+  await updateSession(session.id, { status: 'active' });
+  log.info('Reopened closed session for due messages', { sessionId: session.id, due });
+  return { ...session, status: 'active' };
+}
+
+async function spawnContainer(snapshot: Session): Promise<void> {
+  if (pendingAdoptions.has(snapshot.id)) {
     // A running container is waiting to be re-fenced after a failed adoption
     // claim. Reclaim it rather than spawning a duplicate; its poll loop picks
     // up any pending mail the moment it is ours again.
-    if (await retryPendingAdoption(session.id)) return;
-    // The retry stops a closed session's survivor; never respawn it from a stale snapshot.
-    if ((await getSession(session.id))?.status !== 'active') return;
+    if (await retryPendingAdoption(snapshot.id)) return;
+    // The retry stopped a closed session's survivor: decide below on the row
+    // as it is now, never from a stale snapshot.
   }
+  // Decide on the row as it is now, not the caller's snapshot.
+  const current = await getSession(snapshot.id);
+  if (!current) {
+    log.info('Not waking deleted session', { sessionId: snapshot.id });
+    return;
+  }
+  const session = current.status === 'active' ? current : await reopenIfDue(current);
+  if (!session) return;
   const agentGroup = await getAgentGroup(session.agent_group_id);
   if (!agentGroup) {
     log.error('Agent group not found', { agentGroupId: session.agent_group_id });
@@ -1016,10 +1060,15 @@ export async function adoptRunningSessions(): Promise<{ adopted: number; stopped
 
 /**
  * Stop the sessions this process supervises whose session row or agent group
- * no longer exists. The per-session reconcile only visits live rows, so a
+ * no longer exists. The per-session reconcile only visits active rows, so a
  * delete (setup cleanup, `ncl groups delete`) would otherwise leave the
  * container up until the next host restart, where adoption stops it the same
  * way. Containers no process supervises are adoption's job, not this sweep's.
+ *
+ * A container still running for a session the sweep closed (a wake that read
+ * the row just before the close) is not stopped: it may be mid-turn on the
+ * message that woke it. Its session is reopened instead, so the sweep
+ * supervises it again, reaps it when idle and closes the session once spent.
  *
  * Not racy against a legitimate spawn: a runtime is registered only after its
  * session row was read (`spawnContainer`) or checked (adoption), and the rows
@@ -1031,7 +1080,16 @@ export async function stopOrphanedSessions(): Promise<number> {
   for (const [sessionId, runtime] of [...activeContainers]) {
     if (wakePromises.has(sessionId) || runtime.stopReason) continue;
     const session = await getSession(sessionId);
-    if (session && (await getAgentGroup(session.agent_group_id))) continue;
+    if (session && (await getAgentGroup(session.agent_group_id))) {
+      if (session.status !== 'active') {
+        await updateSession(sessionId, { status: 'active' });
+        log.warn('Reopened closed session whose container is still running', {
+          sessionId,
+          containerName: runtime.containerName,
+        });
+      }
+      continue;
+    }
     log.warn('Stopping container whose session or agent group was deleted', {
       sessionId,
       containerName: runtime.containerName,

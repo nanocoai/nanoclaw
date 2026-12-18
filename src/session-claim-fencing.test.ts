@@ -383,6 +383,32 @@ describe('fail-closed adoption', () => {
     }
   });
 
+  it('a wake waiting on the sweep retry goes on to reopen a closed session that has a due answer', async () => {
+    const controls = await deferAdoption();
+    const stale = (await getSession('sess-1'))!;
+    await updateSession('sess-1', { status: 'closed' });
+    // An approval answer waits in the inbox.
+    const sessionManager = await import('./session-manager.js');
+    const due = vi.spyOn(sessionManager, 'withExistingMailboxSession').mockResolvedValue(1 as never);
+    // A spawn would read the group first; end it there so nothing is written.
+    const groups = await import('./db/agent-groups.js');
+    const groupLookups = vi.spyOn(groups, 'getAgentGroup').mockResolvedValue(undefined);
+
+    try {
+      const sweep = retryPendingAdoptions();
+      const woke = wakeContainer(stale);
+      await sweep;
+
+      expect(await woke).toBe(true);
+      expect(controls.stopped).toEqual(['orphan-at-startup']);
+      expect((await getSession('sess-1'))?.status).toBe('active');
+      expect(groupLookups).toHaveBeenCalled();
+    } finally {
+      groupLookups.mockRestore();
+      due.mockRestore();
+    }
+  });
+
   it('a deferred container whose stop failed is stopped by a later retry, never adopted', async () => {
     const controls = await deferAdoption();
     const stop = controls.handle.stop.bind(controls.handle);
