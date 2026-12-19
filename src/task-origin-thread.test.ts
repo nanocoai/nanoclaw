@@ -28,6 +28,7 @@ vi.mock('./config.js', async () => {
 const TEST_DIR = '/tmp/nanoclaw-test-origin-thread';
 
 import { ThreadNotFoundError, markThreadNotFound } from './channels/adapter.js';
+import { parseArgv } from './cli/parse-argv.js';
 import {
   closeDb,
   createAgentGroup,
@@ -86,17 +87,15 @@ async function delivered(session: Session): Promise<Set<string>> {
   return withMailboxSession(session.agent_group_id, session.id, (mailbox) => mailbox.getDeliveredIds());
 }
 
-/** Runs `ncl tasks create` as the agent of `session` would, through the real cli_request delivery action. */
-async function createTaskFrom(session: Session, inReplyTo: string | null) {
+/** Runs `ncl tasks create [flags]` as the agent of `session` would, through the real cli_request delivery action. */
+async function createTaskFrom(session: Session, inReplyTo: string | null, ...flags: string[]) {
+  const { command, args } = parseArgv([
+    ...['tasks', 'create', '--prompt', 'check the build', '--process-after', '2099-01-01T00:00:00Z'],
+    ...flags,
+  ]);
   outbound(session, 'cli-1', {
     kind: 'system',
-    content: JSON.stringify({
-      action: 'cli_request',
-      requestId: 'cli-1',
-      command: 'tasks-create',
-      args: { prompt: 'check the build', 'process-after': '2099-01-01T00:00:00Z' },
-      inReplyTo,
-    }),
+    content: JSON.stringify({ action: 'cli_request', requestId: 'cli-1', command, args, inReplyTo }),
   });
   recordingAdapter();
   await deliverSessionMessages(session);
@@ -107,9 +106,10 @@ async function createTaskFrom(session: Session, inReplyTo: string | null) {
     JSON.parse(response!.content) as { frame: { ok: boolean; data: { series_id: string; session_id: string } } }
   ).frame;
   expect(frame.ok).toBe(true);
-  return withMailboxSession(session.agent_group_id, frame.data.session_id, (mailbox) =>
+  const task = await withMailboxSession(session.agent_group_id, frame.data.session_id, (mailbox) =>
     parseTaskContent(mailbox.getTask(frame.data.series_id)!.content),
   );
+  return { ...task, session: (await getSession(frame.data.session_id))! };
 }
 
 async function taskSession(origin: {
@@ -209,6 +209,50 @@ describe('ncl tasks create records the thread it was asked from', () => {
   it('a made-up message id gives no thread', async () => {
     const { session } = await resolveSession('ag-1', 'mg-1', null, 'shared');
     expect((await createTaskFrom(session, 'no-such-row')).originThreadId).toBeNull();
+  });
+});
+
+describe('ncl tasks create --top-level answers at the top level of the chat it was asked from', () => {
+  /** Where a run's send to the chat it was asked from lands. */
+  async function sendFrom(task: { session: Session }): Promise<string | null> {
+    outbound(task.session, 'out-1', { platform_id: 'slack:C1', channel_type: 'slack', content: '{"text":"done"}' });
+    const calls = recordingAdapter();
+    await deliverSessionMessages(task.session);
+    expect(calls).toHaveLength(1);
+    return calls[0].threadId;
+  }
+
+  it.each<{ flags: string[] }>([{ flags: [] }, { flags: ['--top-level', 'false'] }])(
+    'without it ($flags), a task from a thread answers in that thread',
+    async ({ flags }) => {
+      const { session } = await resolveSession('ag-1', 'mg-1', 'T-origin', 'per-thread');
+      const task = await createTaskFrom(session, null, ...flags);
+      expect(task).toMatchObject({ originThreadId: 'T-origin', originMessagingGroupId: 'mg-1' });
+      expect(await sendFrom(task)).toBe('T-origin');
+    },
+  );
+
+  it('from a per-thread session', async () => {
+    const { session } = await resolveSession('ag-1', 'mg-1', 'T-origin', 'per-thread');
+    const task = await createTaskFrom(session, null, '--top-level');
+    expect(task).toMatchObject({ originThreadId: null, originMessagingGroupId: 'mg-1' });
+    expect(await sendFrom(task)).toBeNull();
+  });
+
+  it('from a shared session answering a message in a thread', async () => {
+    const { session } = await resolveSession('ag-1', 'mg-1', null, 'shared');
+    inbound(session, 'in-1', 'slack:C1', 'T-origin');
+    const task = await createTaskFrom(session, 'in-1', '--top-level', 'true');
+    expect(task).toMatchObject({ originThreadId: null, originMessagingGroupId: 'mg-1' });
+    expect(await sendFrom(task)).toBeNull();
+  });
+
+  it('changes nothing in a chat without threads', async () => {
+    const { session } = await resolveSession('ag-1', 'mg-1', null, 'shared');
+    inbound(session, 'in-1', 'slack:C1', null);
+    const task = await createTaskFrom(session, 'in-1', '--top-level');
+    expect(task).toMatchObject({ originThreadId: null, originMessagingGroupId: 'mg-1' });
+    expect(await sendFrom(task)).toBeNull();
   });
 });
 

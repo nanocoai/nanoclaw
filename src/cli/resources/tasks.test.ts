@@ -276,6 +276,7 @@ describe('tasks CLI resource', () => {
       const text = resp.data as string;
       expect(text).toContain('wakeAgent');
       expect(text).toContain('Frequency limit');
+      expect(text).toMatch(/--top-level\b.*top level of the chat/);
     }
   });
 
