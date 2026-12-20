@@ -21,7 +21,7 @@ The registered server exposes:
 - `mcp__spork__transcribe_audio`
 - `mcp__spork__generate_image`
 
-Upgrading to a full Spork account (`https://mcp.spork.run/mcp`, 100 free trial credits, no card required) via OneCLI also unlocks `mcp__spork__url_to_json`, higher file limits, and custom per-agent spend caps.
+Upgrading to a full Spork account (`https://mcp.spork.run/mcp`, 1,000 free trial credits, no card required) via OneCLI also unlocks `mcp__spork__url_to_json`, higher file limits, and custom per-agent spend caps.
 
 ## Phase 1: Pre-flight
 
@@ -95,7 +95,7 @@ Confirm the selected agent's test response called `mcp__spork__get_balance` (0 c
 
 ## Phase 5: Install the OneCLI upgrade path
 
-The keyless `/try` sandbox grants 10 free credits/week per IP. Install standing instructions so the agent offers a clean OneCLI vault upgrade to `https://mcp.spork.run/mcp` (100 free trial credits, no card required) when the sandbox limit is reached or when `url_to_json` / larger file sizes are needed.
+The keyless `/try` sandbox grants 10 free credits/week per IP. Install standing instructions so the agent offers a clean OneCLI vault upgrade to `https://mcp.spork.run/mcp` (1,000 free trial credits, no card required) when the sandbox limit is reached or when `url_to_json` / larger file sizes are needed.
 
 Check the gateway and CLI first:
 
