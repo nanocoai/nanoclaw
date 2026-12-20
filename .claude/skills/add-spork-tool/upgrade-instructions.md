@@ -3,7 +3,7 @@
 
 If a Spork tool returns `429`, `sandbox_limit_exceeded`, or `sandbox_tool_unavailable`, the shared keyless `/try` allowance (10 free credits/week) is exhausted or the requested tool requires a full account. Tell the user, then offer the upgrade in this order:
 
-1. Create a free Spork account and mint a scoped API key at https://spork.run/app/keys (free accounts include 100 trial credits across all 8 tools, no card required, with per-key tool allowlists and spend caps).
+1. Create a free Spork account and mint a scoped API key at https://spork.run/app/keys (free accounts include 1,000 trial credits across all 8 tools, no card required, with per-key tool allowlists and spend caps).
 2. Open this link and paste the key into the prefilled form, then save:
    {{ONECLI_DASHBOARD_URL}}/connections/secrets?create=generic&host=mcp.spork.run&name=Spork&header=Authorization&format=Bearer%20%7Bvalue%7D
    (That is the OneCLI dashboard on the NanoClaw host; the key goes straight into the credential vault. Never ask for the key in chat and never handle it yourself.)
