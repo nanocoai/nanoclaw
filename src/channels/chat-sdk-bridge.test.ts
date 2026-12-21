@@ -154,6 +154,53 @@ describe('streamTurns', () => {
     expect(calls).toHaveLength(1);
   });
 
+  it('ends a turn with no reply with its last update as the reply', async () => {
+    const { calls, streamed, adapter } = streamingAdapter();
+    const bridge = createChatSdkBridge({ adapter, supportsThreads: true, streamTurns: true });
+    await bridge.deliver('p', 't', { kind: 'chat', content: { text: 'checking', interim: true } });
+    await bridge.deliver('p', 't', { kind: 'chat', content: { text: 'it is live', interim: true } });
+    expect(await bridge.endTurn!('p', 't')).toBe('streamed');
+    expect(streamed).toEqual([['checking', 'task_update:Working', 'it is live', 'task_update:Working', 'it is live']]);
+    expect(await bridge.endTurn!('p', 't')).toBeUndefined();
+    expect(streamed).toHaveLength(1);
+    expect(calls).toEqual([]);
+  });
+
+  it('ends an open turn before a file goes out', async () => {
+    const { calls, streamed, adapter } = streamingAdapter();
+    const bridge = createChatSdkBridge({ adapter, supportsThreads: true, streamTurns: true });
+    await bridge.deliver('p', 't', { kind: 'chat', content: { text: 'here it is', interim: true } });
+    await bridge.deliver('p', 't', {
+      kind: 'chat',
+      content: { files: ['shot.png'] },
+      files: [{ data: Buffer.from('png'), filename: 'shot.png' }],
+    });
+    expect(streamed).toEqual([['here it is', 'task_update:Working', 'here it is']]);
+    expect(calls).toHaveLength(1);
+    expect(await bridge.endTurn!('p', 't')).toBeUndefined();
+  });
+
+  it('ends an open turn before a card goes out', async () => {
+    const { calls, streamed, adapter } = streamingAdapter();
+    const bridge = createChatSdkBridge({ adapter, supportsThreads: true, streamTurns: true });
+    await bridge.deliver('p', 't', { kind: 'chat', content: { text: 'summary below', interim: true } });
+    await bridge.deliver('p', 't', { kind: 'chat', content: { type: 'card', card: { title: 'Summary' } } });
+    expect(streamed).toEqual([['summary below', 'task_update:Working', 'summary below']]);
+    expect(calls).toHaveLength(1);
+  });
+
+  it('keeps a turn open across a reaction', async () => {
+    const { streamed, adapter } = streamingAdapter();
+    const addReaction = vi.fn(async () => {});
+    Object.assign(adapter, { addReaction });
+    const bridge = createChatSdkBridge({ adapter, supportsThreads: true, streamTurns: true });
+    await bridge.deliver('p', 't', { kind: 'chat', content: { text: 'checking', interim: true } });
+    await bridge.deliver('p', 't', { kind: 'chat', content: { operation: 'reaction', messageId: 'm', emoji: 'eyes' } });
+    expect(await bridge.deliver('p', 't', { kind: 'chat', content: { text: 'answer' } })).toBe('streamed');
+    expect(addReaction).toHaveBeenCalledTimes(1);
+    expect(streamed).toEqual([['checking', 'task_update:Working', 'answer']]);
+  });
+
   it('leaves interim messages alone without streamTurns', async () => {
     const { calls, streamed, adapter } = streamingAdapter();
     const bridge = createChatSdkBridge({ adapter, supportsThreads: true });

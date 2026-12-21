@@ -35,6 +35,22 @@ describe('TurnStream', () => {
     expect(posted).toEqual(['thought:first', 'action:Working', 'thought:second', 'action:Working', 'response:done']);
   });
 
+  it('finishes a turn with no reply by repeating its last update as the response', async () => {
+    const { posted, stream } = fakeStream();
+    const turn = new TurnStream(stream, 't');
+    await turn.update('first');
+    await turn.update('the news');
+    const sent = await turn.finish();
+    expect(sent?.id).toBe('r1');
+    expect(posted).toEqual([
+      'thought:first',
+      'action:Working',
+      'thought:the news',
+      'action:Working',
+      'response:the news',
+    ]);
+  });
+
   it('rejects an update when the stream fails', async () => {
     const { stream } = fakeStream(new Error('boom'));
     const turn = new TurnStream(stream, 't');

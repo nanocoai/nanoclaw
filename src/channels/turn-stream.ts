@@ -4,7 +4,9 @@
  * Mid-turn updates are pushed as they arrive and the final reply ends the
  * stream, so a platform with native turn rendering shows the updates as
  * progress and only the final text as the reply (Linear agent sessions:
- * Thought activities, then one Response that completes the session).
+ * Thought activities, then one Response that completes the session). A turn
+ * that ends without a final reply repeats its last update as the reply, so
+ * what the agent said last is never only progress.
  */
 import type { Adapter, RawMessage, StreamChunk } from 'chat';
 
@@ -20,6 +22,7 @@ export class TurnStream {
   private queue: Queued[] = [];
   private wake?: () => void;
   private ended = false;
+  private lastUpdate = '';
 
   constructor(stream: NonNullable<Adapter['stream']>, threadId: string) {
     this.done = stream(threadId, this.chunks());
@@ -55,6 +58,7 @@ export class TurnStream {
    * stream failed.
    */
   async update(text: string): Promise<void> {
+    this.lastUpdate = text;
     await Promise.race([
       this.enqueue([
         { type: 'markdown_text', text: `${text}\n\n` },
@@ -62,6 +66,11 @@ export class TurnStream {
       ]),
       this.failed,
     ]);
+  }
+
+  /** End a turn that has no final reply: its last update becomes the reply. */
+  finish(): Promise<RawMessage<unknown> | null> {
+    return this.end(this.lastUpdate);
   }
 
   /** Post the final reply and end the turn. */

@@ -153,7 +153,33 @@ function unparkDelivery(sessionId: string, messageId: string): void {
  */
 const backgroundDrains = new Set<Promise<void>>();
 
+/** Where a turn may still be open: threads each session sent a mid-turn message to since its last turn end. */
+interface TurnRoute {
+  channelType: string;
+  platformId: string;
+  threadId: string | null;
+  instance?: string;
+}
+const openTurns = new Map<string, Map<string, TurnRoute>>();
+
+/**
+ * The session's container is gone, so no end-of-turn row will come: end
+ * every turn it left open. Never throws.
+ */
+export async function endSessionTurns(sessionId: string): Promise<void> {
+  const routes = openTurns.get(sessionId);
+  openTurns.delete(sessionId);
+  for (const route of routes?.values() ?? []) {
+    try {
+      await deliveryAdapter?.endTurn?.(route.channelType, route.platformId, route.threadId, route.instance);
+    } catch (err) {
+      log.warn('Failed to end an open turn', { sessionId, channelType: route.channelType, err });
+    }
+  }
+}
+
 export function _resetDeliveryStateForTesting(): void {
+  openTurns.clear();
   inflightDeliveries.clear();
   overdueDeliveries.clear();
   backgroundDrains.clear();
@@ -172,6 +198,13 @@ export interface ChannelDeliveryAdapter {
     instance?: string,
     /** Session and outbound row id, unique host-wide and the same on every retry: lets a split reply resume. */
     deliveryId?: string,
+  ): Promise<string | undefined>;
+  /** The agent's turn on a thread is over (see ChannelAdapter.endTurn). */
+  endTurn?(
+    channelType: string,
+    platformId: string,
+    threadId: string | null,
+    instance?: string,
   ): Promise<string | undefined>;
   setTyping?(
     channelType: string,
@@ -728,6 +761,13 @@ async function deliverMessage(
   // Anything but a mid-turn update ends the turn: stop typing before sending,
   // not after, so a refresh tick in flight can't land after the reply.
   if (content.interim !== true) await stopTypingRefresh(session.id);
+  // The runner's end-of-turn signal (content `{ operation: 'end_turn' }`):
+  // a channel holding the turn open across mid-turn messages closes it.
+  const routeKey = `${deliverInstance ?? msg.channelType}\0${msg.platformId}\0${msg.threadId ?? ''}`;
+  if (content.operation === 'end_turn') {
+    openTurns.get(session.id)?.delete(routeKey);
+    return deliveryAdapter.endTurn?.(msg.channelType, msg.platformId, msg.threadId, deliverInstance);
+  }
   // One send; a post into a deleted origin thread goes once more, at the chat's top level with a note.
   for (const topLevel of [false, true]) {
     // Agent-asked questions keep their own markup; host-built cards never come
@@ -784,6 +824,16 @@ async function deliverMessage(
   });
 
   clearOutbox(session.agent_group_id, session.id, msg.id);
+  if (content.interim === true) {
+    const routes = openTurns.get(session.id) ?? new Map<string, TurnRoute>();
+    routes.set(routeKey, {
+      channelType: msg.channelType,
+      platformId: msg.platformId,
+      threadId: msg.threadId,
+      instance: deliverInstance,
+    });
+    openTurns.set(session.id, routes);
+  }
 
   return platformMsgId;
 }
