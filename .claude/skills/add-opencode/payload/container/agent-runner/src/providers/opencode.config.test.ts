@@ -1,4 +1,4 @@
-import { describe, it, expect, afterEach, beforeEach, mock } from 'bun:test';
+import { describe, it, expect, afterEach, beforeEach, mock, jest } from 'bun:test';
 import * as realChildProcess from 'child_process';
 import { EventEmitter } from 'events';
 import fs from 'fs';
@@ -11,6 +11,8 @@ type SpawnCall = { command: string; options: { cwd: string; env: NodeJS.ProcessE
 const spawnCalls: SpawnCall[] = [];
 let configFolderModeAtSpawn: number | undefined;
 let configFolderToInspect: string | undefined;
+// How long the faked server takes to print its listening line.
+let listenDelayMs = 0;
 
 // `spawnOpencodeServer` runs OpenCode in /workspace/agent, which only exists in
 // the container, so the spawn is faked. The suite runs with `bun test --isolate`,
@@ -23,9 +25,10 @@ mock.module('child_process', () => ({
       configFolderModeAtSpawn = fs.statSync(configFolderToInspect).mode & 0o777;
     }
     const fakeProcess = Object.assign(new EventEmitter(), { stdout: new EventEmitter(), stderr: new EventEmitter() });
-    queueMicrotask(() =>
-      fakeProcess.stdout.emit('data', Buffer.from('opencode server listening on http://127.0.0.1:4096\n')),
-    );
+    const announce = () =>
+      fakeProcess.stdout.emit('data', Buffer.from('opencode server listening on http://127.0.0.1:4096\n'));
+    if (listenDelayMs > 0) setTimeout(announce, listenDelayMs);
+    else queueMicrotask(announce);
     return fakeProcess;
   },
 }));
@@ -503,8 +506,10 @@ describe('spawnOpencodeServer', () => {
     spawnCalls.length = 0;
     configFolderModeAtSpawn = undefined;
     configFolderToInspect = undefined;
+    listenDelayMs = 0;
   });
   afterEach(() => {
+    jest.useRealTimers();
     makeWritableAgain(root);
     fs.rmSync(root, { recursive: true, force: true });
   });
@@ -526,5 +531,21 @@ describe('spawnOpencodeServer', () => {
     expect(configFolderModeAtSpawn).toBe(readOnlyFolderMode());
     expect(spawnCalls[0].options.env.HOME).toBe(home);
     expect(spawnCalls[0].options.env.OPENCODE_CONFIG_CONTENT).toBe(JSON.stringify({ model: 'test/model' }));
+  });
+
+  it('waits for a slow cold start, as when several containers spawn at once on a small host', async () => {
+    const { spawnOpencodeServer } = await import('./opencode.js');
+    process.env.HOME = path.join(root, 'home');
+    process.env.XDG_DATA_HOME = path.join(root, 'data');
+    delete process.env.XDG_CONFIG_HOME;
+    // Seen on a 2-vCPU host with 7-8 containers spawning in the same second:
+    // the first log line took 15-17s.
+    listenDelayMs = 20_000;
+    jest.useFakeTimers();
+
+    const started = spawnOpencodeServer({ model: 'test/model' });
+    jest.advanceTimersByTime(20_000);
+
+    await expect(started).resolves.toMatchObject({ url: 'http://127.0.0.1:4096' });
   });
 });

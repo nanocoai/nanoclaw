@@ -65,9 +65,18 @@ function killProcessTree(proc: ChildProcess): void {
   }
 }
 
+/**
+ * How long `opencode serve` gets to print its listening line. When several
+ * containers spawn in the same second on a small host (a scheduled-task burst
+ * on 2 vCPUs), the first log line took 15-17s. 45s leaves room for that and
+ * stays under the host's claim-stuck kill (NANOCLAW_CLAIM_STUCK_MS, 60s by
+ * default), which fires first because no heartbeat is written during start.
+ */
+const OPENCODE_SERVER_START_TIMEOUT_MS = 45_000;
+
 export function spawnOpencodeServer(
   config: Record<string, unknown>,
-  timeoutMs = 10_000,
+  timeoutMs = OPENCODE_SERVER_START_TIMEOUT_MS,
 ): Promise<{ url: string; proc: ChildProcess }> {
   return new Promise((resolve, reject) => {
     initializeOpenCodeAuth(process.env.XDG_DATA_HOME ?? '/opencode-xdg', process.env.OPENCODE_AUTH_MODE);
@@ -428,11 +437,9 @@ export async function autoAnswerQuestion(
 }
 
 /**
- * Matches the startup-blocking budget `spawnOpencodeServer` already uses for
- * its own default `timeoutMs`. This is a startup-path call like that one, so
- * it gets the same allowance. Shared with `handleQuestionAsked` below — the
- * same fail-open budget applies whether a hung reply is discovered at
- * runtime startup or mid-turn.
+ * A startup-path call, so it gets a short fail-open allowance (10s). Shared
+ * with `handleQuestionAsked` below — the same fail-open budget applies
+ * whether a hung reply is discovered at runtime startup or mid-turn.
  */
 const DRAIN_PENDING_QUESTIONS_TIMEOUT_MS = 10_000;
 
