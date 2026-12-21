@@ -110,19 +110,22 @@ class MessageStream {
   private waiting: (() => void) | null = null;
   private done = false;
 
-  push(text: string): void {
+  /** Returns the uuid the CLI echoes in the `result` that answers this input. */
+  push(text: string): string {
     // A closed stream never reaches the SDK. Throwing keeps the caller from
     // acking a message nobody will answer (the follow-up poller leaves it
     // claimed, and the host sweep releases it to the next query).
     if (this.done) throw new Error('Query input is closed');
+    const uuid = randomUUID();
     this.queue.push({
       type: 'user',
       message: { role: 'user', content: text },
       parent_tool_use_id: null,
       session_id: '',
-      uuid: randomUUID(),
+      uuid,
     });
     this.waiting?.();
+    return uuid;
   }
 
   end(): void {
@@ -299,7 +302,10 @@ export class ClaudeProvider implements AgentProvider {
   query(input: QueryInput): AgentQuery {
     if (!this.memorySessionHook) throw new Error('Claude memory session hook was not registered');
     const stream = new MessageStream();
-    stream.push(input.prompt);
+    // Inputs not yet answered. The CLI folds an input pushed mid-turn into
+    // the running turn between tool rounds; the result then lists the
+    // inputs it consumed (the first 64) in `user_message_uuids`.
+    const unanswered = [stream.push(input.prompt)];
 
     const instructions = input.systemContext?.instructions;
 
@@ -484,8 +490,25 @@ export class ClaudeProvider implements AgentProvider {
           // (e.g. a non-retryable 403 billing_error) carry their message in
           // `errors[]` instead. Keep that actionable notice separate from
           // model output so the poll-loop can deliver it without scratchpad.
-          const m = message as { result?: string; is_error?: boolean; errors?: string[] };
+          const m = message as {
+            result?: string;
+            is_error?: boolean;
+            errors?: string[];
+            user_message_uuids?: string[];
+            user_message_uuid?: string;
+          };
           const isError = m.is_error === true;
+          const consumed = m.user_message_uuids ?? (m.user_message_uuid ? [m.user_message_uuid] : []);
+          // Older CLIs and zeroed results echo no uuids: they answer the oldest input.
+          if (consumed.length === 0) unanswered.shift();
+          let answeredInputs = 0;
+          for (const uuid of consumed) {
+            const at = unanswered.indexOf(uuid);
+            if (at === -1) continue;
+            unanswered.splice(at, 1);
+            answeredInputs++;
+          }
+          const folded = answeredInputs > 1 ? { answeredInputs } : {};
           const resumeRejected =
             resumeDropsTurn !== undefined &&
             (message as { subtype?: string }).subtype === 'error_during_execution' &&
@@ -496,7 +519,7 @@ export class ClaudeProvider implements AgentProvider {
             log('Safeguard refusal recovery: rewind refused by Claude Code; the next query starts a fresh session');
             if (resume) setPendingRefusal({ sessionId: resume, refusedUserMessageUuid: null, category: null }, true);
             stream.end();
-            yield { type: 'result', text: null, isError: true, error: RESUME_REJECTED_NOTICE };
+            yield { type: 'result', text: null, isError: true, error: RESUME_REJECTED_NOTICE, ...folded };
             continue;
           }
           // A rewind that failed before the session started, in a shape not
@@ -543,6 +566,7 @@ export class ClaudeProvider implements AgentProvider {
               text: m.result ?? null,
               isError: true,
               error: historyRefused ? HISTORY_REFUSED_NOTICE : SAFEGUARD_REFUSAL_NOTICE,
+              ...folded,
             };
             continue;
           }
@@ -568,6 +592,7 @@ export class ClaudeProvider implements AgentProvider {
             text: resultAsError ? null : (m.result ?? null),
             isError,
             error: m.errors?.length ? m.errors.join('\n') : resultAsError || undefined,
+            ...folded,
           };
         } else if (message.type === 'system' && (message as { subtype?: string }).subtype === 'api_retry') {
           yield { type: 'error', message: 'API retry', retryable: true };
@@ -617,7 +642,9 @@ export class ClaudeProvider implements AgentProvider {
     }
 
     return {
-      push: (msg) => stream.push(msg),
+      push: (msg) => {
+        unanswered.push(stream.push(msg));
+      },
       end: () => stream.end(),
       get closed() {
         return stream.closed;
