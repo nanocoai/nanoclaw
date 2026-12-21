@@ -335,7 +335,9 @@ describe('CodexProvider active turns', () => {
     expect(await collect).toBeUndefined();
     expect(fake.startCalls).toHaveLength(1);
     expect(fake.steerCalls).toEqual([{ threadId: 'thread-1', turnId: 'turn-1', inputText: 'follow-up during retry' }]);
-    expect(events.filter((event) => event.type === 'result')).toEqual([{ type: 'result', text: 'recovered answer' }]);
+    expect(events.filter((event) => event.type === 'result')).toEqual([
+      { type: 'result', text: 'recovered answer', answeredInputs: 2 },
+    ]);
     expect(fake.killed).toBe(true);
   });
 
@@ -694,7 +696,9 @@ describe('CodexProvider active turns', () => {
     expect(fake.startCalls).toHaveLength(1);
     expect(fake.steerCalls).toEqual([{ threadId: 'thread-1', turnId: 'turn-1', inputText: 'follow-up' }]);
     expect(events.filter((event) => event.type === 'error')).toHaveLength(0);
-    expect(events.filter((event) => event.type === 'result')).toEqual([{ type: 'result', text: 'parent answer' }]);
+    expect(events.filter((event) => event.type === 'result')).toEqual([
+      { type: 'result', text: 'parent answer', answeredInputs: 2 },
+    ]);
   });
 
   it("never reports a sub-agent's text as the result of a parent turn that ends without a message", async () => {
@@ -801,7 +805,9 @@ describe('CodexProvider active turns', () => {
     expect(events.filter((event) => event.type === 'progress')).toEqual([
       { type: 'progress', message: 'Codex retrying: Reconnecting... 1/5: stream disconnected' },
     ]);
-    expect(events.filter((event) => event.type === 'result')).toEqual([{ type: 'result', text: 'final answer' }]);
+    expect(events.filter((event) => event.type === 'result')).toEqual([
+      { type: 'result', text: 'final answer', answeredInputs: 2 },
+    ]);
   });
 
   it('keeps completed messages but drops text a broken stream left unfinished', async () => {
