@@ -5,7 +5,7 @@ import { closeSessionDb, getInboundDb, initTestSessionDb } from './mailbox/sqlit
 import { runPollLoop } from './poll-loop.js';
 import type { AgentProvider, ProviderEvent } from './providers/types.js';
 
-// The no-answer nudge (#4564) through the real poll loop, where follow-ups
+// The no-answer nudge through the real poll loop, where follow-ups
 // arrive from the inbound DB and queue behind the turn in flight.
 
 const CONTRACT = { textDelivery: 'mid-turn-complete', commands: { formatting: 'xml' } } as const;

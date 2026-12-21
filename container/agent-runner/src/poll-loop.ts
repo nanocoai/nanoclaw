@@ -637,11 +637,10 @@ export async function processQuery(
         markCompleted(initialBatchIds);
         const resultText = event.text ?? '';
         const failed = event.isError === true;
-        // An empty result with nothing sent leaves the chat silent (#4564).
-        // Give one nudge that asks only for the answer. Task runs keep their
-        // log-only result; a turn woken only by a failure notice may need none.
-        // With a follow-up queued, the next turn sees this message too, and a
-        // retry behind it could not say which message it answers.
+        // An empty result with nothing sent leaves the chat silent, so give one
+        // nudge that asks only for the answer. Task runs keep their log-only
+        // result; a turn woken only by a failure notice may need none. With a
+        // follow-up queued, a retry could not say which message it answers.
         const needsAnswerNudge = (): boolean =>
           answering &&
           !routing.taskRun &&

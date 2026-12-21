@@ -1139,7 +1139,7 @@ describe('buildInformedWrapNudge', () => {
   });
 });
 
-// ── An empty result with nothing sent gets one no-answer nudge (#4564) ──
+// ── An empty result with nothing sent gets one no-answer nudge ──
 
 function noAnswerNudges(pushes: string[]): string[] {
   return pushes.filter((p) => p.includes('ended without a reply'));
