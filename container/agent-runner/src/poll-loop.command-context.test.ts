@@ -96,3 +96,43 @@ describe('a command batched with accumulated context only', () => {
     });
   }
 });
+
+describe('a command batched with context and a waking message', () => {
+  it('/clear: runs the command, then one turn takes the context and the message', async () => {
+    const provider = new RecordingProvider();
+    insertMessage('ctx', 'ambient ask:ctx', 'thread-q', 0);
+    insertMessage('cmd', '/clear', 'thread-q', 1);
+    insertMessage('q', 'ask:q', 'thread-q', 1);
+    const controller = new AbortController();
+    const loop = runPollLoop({
+      provider,
+      providerContract: { textDelivery: 'mid-turn-complete', commands: { formatting: 'xml' } },
+      providerName: 'mock',
+      cwd: '/tmp',
+      signal: controller.signal,
+    });
+    const done = () =>
+      getOutboundDb().prepare(`SELECT message_id FROM processing_ack WHERE status = 'completed'`).all() as Array<{
+        message_id: string;
+      }>;
+    try {
+      await waitFor(() => replies().length === 2 && done().length === 3);
+    } finally {
+      controller.abort();
+      await loop.catch(() => {});
+    }
+    expect(
+      replies()
+        .map(([text]) => text)
+        .sort(),
+    ).toEqual(['Session cleared.', 're: ctx + q']);
+    expect(provider.prompts).toHaveLength(1);
+    // The command is consumed by the runner: it never reaches the provider.
+    expect(provider.prompts[0]).not.toContain('/clear');
+    expect(
+      done()
+        .map((row) => row.message_id)
+        .sort(),
+    ).toEqual(['cmd', 'ctx', 'q']);
+  });
+});
