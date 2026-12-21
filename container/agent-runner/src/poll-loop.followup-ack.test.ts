@@ -1,6 +1,7 @@
 /** When processQuery acks a follow-up pushed into an open query. */
 import { afterEach, beforeEach, expect, it } from 'bun:test';
 
+import { writeMessageOut } from './db/messages-out.js';
 import { closeSessionDb, getInboundDb, getOutboundDb, initTestSessionDb } from './mailbox/sqlite/connection.js';
 import { processQuery } from './poll-loop.js';
 import type { ProviderEvent } from './providers/types.js';
@@ -22,6 +23,18 @@ function insertChat(id: string, text: string): void {
        VALUES (?, 'chat', datetime('now'), 'pending', 1, ?)`,
     )
     .run(id, JSON.stringify({ sender: 'A', text }));
+}
+
+/** m1's turn replies, so its empty result ends the turn and leaves the query idle. */
+function replyToM1(): void {
+  writeMessageOut({
+    id: 'reply-m1',
+    kind: 'chat',
+    platform_id: 'chan-1',
+    channel_type: 'discord',
+    thread_id: null,
+    content: JSON.stringify({ text: 'done' }),
+  });
 }
 
 function ackStatus(id: string): string | undefined {
@@ -67,6 +80,7 @@ it('keeps an idle-time follow-up processing until its turn produces a result', a
   const run = processQuery(query, ROUTING, ['m1'], 'claude', undefined, 'prompt', undefined);
 
   emit({ type: 'init', continuation: 'sess-1' });
+  replyToM1();
   emit({ type: 'result', text: '' });
   // Query parked between turns; a new message arrives.
   insertChat('m2', 'are you there?');
@@ -104,6 +118,7 @@ it('acks a pushed follow-up completed when the stream ends before its result', a
   const run = processQuery(query, ROUTING, ['m1'], 'claude', undefined, 'prompt', undefined);
 
   emit({ type: 'init', continuation: 'sess-1' });
+  replyToM1();
   emit({ type: 'result', text: '' });
   insertChat('m2', 'late');
   await waitFor(() => pushes.length === 1);
@@ -119,6 +134,7 @@ it('acks an idle-time follow-up completed when its turn throws', async () => {
   let step = 0;
   async function* events(): AsyncGenerator<ProviderEvent> {
     yield { type: 'init', continuation: 'sess-1' };
+    replyToM1();
     yield { type: 'result', text: '' };
     step = 1;
     await new Promise<void>((_, reject) => (fail = reject));
