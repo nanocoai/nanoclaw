@@ -1189,6 +1189,27 @@ describe('no-answer nudge', () => {
     },
   );
 
+  it.each(PROVIDER_MODES)('an empty result on a closed query gets no nudge (%s)', async (provider, midTurn) => {
+    seedDest();
+    async function* events(): AsyncGenerator<ProviderEvent> {
+      yield { type: 'init', continuation: 's1' };
+      yield { type: 'result', text: '' };
+    }
+    const { query, pushes } = makeStubQuery(events());
+    const closedQuery: AgentQuery = {
+      ...query,
+      closed: true,
+      push: () => {
+        throw new Error('Query input is closed');
+      },
+    };
+
+    await processQuery(closedQuery, CHAT_ROUTING, ['m1'], provider, undefined, 'prompt', undefined, midTurn);
+
+    expect(pushes).toEqual([]);
+    expect(deliveredTexts()).toEqual([]);
+  });
+
   it.each(PROVIDER_MODES)('a tool send then an empty result gets no nudge (%s)', async (provider, midTurn) => {
     seedDest();
     async function* events(): AsyncGenerator<ProviderEvent> {

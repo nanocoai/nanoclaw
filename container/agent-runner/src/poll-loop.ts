@@ -643,6 +643,7 @@ export async function processQuery(
         // follow-up queued, a retry could not say which message it answers.
         const needsAnswerNudge = (): boolean =>
           answering &&
+          !query.closed &&
           !routing.taskRun &&
           !routing.failureNoticeWake &&
           !unwrappedNudged &&
@@ -1137,7 +1138,7 @@ function repliedInWindow(afterSeq: number, routing: RoutingContext): boolean {
 /** Nudge for a chat turn that ended with no answer and sent nothing. */
 export function buildNoAnswerNudge(destinationNames: string): string {
   return (
-    '<system>Your turn ended without a reply: nothing was sent and your final response was empty. ' +
+    '<system>Your turn ended without a reply: your final response was empty and no reply was sent. ' +
     'Do not redo the work. Send your answer now in <message to="name">...</message>, ' +
     'or write <internal>no reply needed</internal> if this message needs no answer. ' +
     `Your destinations: ${escapePromptXml(destinationNames)}.</system>`
