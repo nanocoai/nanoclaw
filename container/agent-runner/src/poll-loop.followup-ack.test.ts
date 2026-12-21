@@ -113,6 +113,25 @@ it('acks a follow-up pushed during a running turn at push time', async () => {
   expect(ackStatus('m2')).toBe('completed');
 });
 
+it('acks a follow-up that arrives during a no-answer nudge retry at push time', async () => {
+  const { query, emit, pushes } = controlledQuery();
+  const run = processQuery(query, ROUTING, ['m1'], 'claude', undefined, 'prompt', undefined);
+
+  emit({ type: 'init', continuation: 'sess-1' });
+  // m1's turn ends with no answer, so the nudge retry is the running turn.
+  emit({ type: 'result', text: '' });
+  await waitFor(() => pushes.length === 1);
+  expect(pushes[0]).toContain('ended without a reply');
+
+  insertChat('m2', 'one more thing');
+  await waitFor(() => pushes.length === 2);
+  expect(pushes[1]).toContain('one more thing');
+  await waitFor(() => ackStatus('m2') === 'completed');
+
+  emit('end');
+  await run;
+});
+
 it('acks a pushed follow-up completed when the stream ends before its result', async () => {
   const { query, emit, pushes } = controlledQuery();
   const run = processQuery(query, ROUTING, ['m1'], 'claude', undefined, 'prompt', undefined);
