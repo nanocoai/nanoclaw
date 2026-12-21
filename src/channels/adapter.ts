@@ -357,3 +357,27 @@ export interface ChannelRegistration {
     env?: Record<string, string>;
   };
 }
+
+const THREAD_NOT_FOUND = Symbol.for('nanoclaw.thread-not-found');
+
+/** A post into a thread the platform no longer has (deleted). Delivery may re-post it at the chat's top level. */
+export class ThreadNotFoundError extends Error {
+  readonly [THREAD_NOT_FOUND] = true;
+}
+
+/**
+ * Mark a caught send error as "the thread is gone". The error itself is kept and
+ * branded, so callers that read its own fields (a platform error code) still can.
+ */
+export function markThreadNotFound(err: unknown): unknown {
+  if (!err || typeof err !== 'object' || !Object.isExtensible(err)) {
+    return new ThreadNotFoundError('thread not found', { cause: err });
+  }
+  Object.defineProperty(err, THREAD_NOT_FOUND, { value: true });
+  return err;
+}
+
+/** Brand check, so it holds across copies of this module. */
+export function isThreadNotFoundError(err: unknown): boolean {
+  return typeof err === 'object' && err !== null && (err as Record<symbol, unknown>)[THREAD_NOT_FOUND] === true;
+}

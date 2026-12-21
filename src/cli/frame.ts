@@ -42,4 +42,6 @@ export type CallerContext =
       sessionId: string;
       agentGroupId: string;
       messagingGroupId: string;
+      /** Thread of the message being answered, verified by the host; null or absent outside a thread. */
+      threadId?: string | null;
     };

@@ -358,10 +358,47 @@ describe('command-gate denial', () => {
       release();
       await Promise.all([clear, followup]);
       // Both /clear verdicts are denials (no admin), so they add no wake.
+      expect(vi.mocked(wakeContainer)).not.toHaveBeenCalledTimes(3);
       expect(vi.mocked(wakeContainer)).toHaveBeenCalledTimes(2);
     } finally {
       gateHold.until = null;
       release();
     }
+  });
+
+  it('silently drops a non-admin slash command accumulated without addressing the agent', async () => {
+    await seed();
+    await getDb().run("UPDATE messaging_groups SET is_group = 1 WHERE id = 'mg-1'");
+    await getDb().run(
+      "UPDATE messaging_group_agents SET engage_mode = 'mention', engage_pattern = NULL, ignored_message_policy = 'accumulate' WHERE id = 'mga-1'",
+    );
+    const calls = recordingAdapter(async () => 'platform-msg-1');
+
+    await routeInbound({
+      channelType: 'testchat',
+      platformId: 'testchat:C1',
+      threadId: null,
+      message: {
+        id: 'm-unmentioned-clear',
+        kind: 'chat-sdk',
+        content: JSON.stringify({ sender: 'Alex', senderId: 'U1', text: '/clear' }),
+        timestamp: new Date().toISOString(),
+        isMention: false,
+        isGroup: true,
+      },
+    });
+
+    // Nobody addressed the agent: no public "Permission denied" reply, no session, no wake.
+    expect(calls).toEqual([]);
+    expect(outboundRowCounts()).toEqual([]);
+    const sessions = await getDb().all('SELECT id FROM sessions');
+    expect(sessions).toHaveLength(0);
+    const { wakeContainer } = await import('./container-runner.js');
+    expect(vi.mocked(wakeContainer)).not.toHaveBeenCalled();
+
+    // Explicitly mentioning the agent with /clear still gets the permission-denied reply.
+    await sendClear(true);
+    expect(calls).toHaveLength(1);
+    expect(calls[0][4]).toBe(JSON.stringify({ text: 'Permission denied: /clear requires admin access.' }));
   });
 });
