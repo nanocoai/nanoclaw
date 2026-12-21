@@ -636,11 +636,13 @@ describe('release workflow target check', () => {
     return { checkout, target };
   }
 
+  // Runs as CI does, without the developer's git config: with fetch.prune=true the guard's
+  // fetch would delete the fixture's origin/main.
   const run = (step: string, checkout: string, targetSha: string) =>
     spawnSync('bash', ['-c', guard(step)], {
       cwd: checkout,
       encoding: 'utf8',
-      env: { ...process.env, TARGET_SHA: targetSha },
+      env: { ...process.env, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1', TARGET_SHA: targetSha },
     });
 
   it.each(steps)('%s: refuses a target that is not the checked-out commit', { timeout: 30_000 }, (step) => {

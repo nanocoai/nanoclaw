@@ -211,6 +211,15 @@ export function wrapSqliteInbound(db: Database.Database, nextSequence = () => ne
         }
       );
     },
+    getInboundRoute: (messageId) => {
+      const row = db
+        .prepare(
+          "SELECT channel_type, platform_id, thread_id FROM messages_in WHERE id = ? AND kind IN ('chat', 'chat-sdk')",
+        )
+        .get(messageId) as
+        { channel_type: string | null; platform_id: string | null; thread_id: string | null } | undefined;
+      return row && { channelType: row.channel_type, platformId: row.platform_id, threadId: row.thread_id };
+    },
     applyProcessingAcks: (acks) => applyProcessingAcks(db, acks),
     getDeliveredIds: () => getDeliveredIds(db),
     markDelivered: (messageOutId, platformMessageId) => markDelivered(db, messageOutId, platformMessageId),
