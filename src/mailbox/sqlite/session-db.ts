@@ -118,6 +118,15 @@ export function countDueMessages(db: Database.Database): number {
   ).count;
 }
 
+/** Pending messages that will wake the agent, due now or later (a retry in backoff). */
+export function countPendingMessages(db: Database.Database): number {
+  return (
+    db.prepare("SELECT COUNT(*) as count FROM messages_in WHERE status = 'pending' AND trigger = 1").get() as {
+      count: number;
+    }
+  ).count;
+}
+
 export function markMessageFailed(db: Database.Database, messageId: string): void {
   db.prepare("UPDATE messages_in SET status = 'failed' WHERE id = ?").run(messageId);
 }

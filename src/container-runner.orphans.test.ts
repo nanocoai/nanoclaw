@@ -33,6 +33,8 @@ import { dispatch } from './cli/dispatch.js';
 import './cli/resources/groups.js';
 import { ensureContainerConfig } from './db/container-configs.js';
 import { initTestDb, closeDb, runMigrations, createAgentGroup, createSession, getDb } from './db/index.js';
+import { getSession } from './db/sessions.js';
+import { initSessionFolder, writeSessionMessage } from './session-manager.js';
 import type { Session } from './types.js';
 
 function now(): string {
@@ -140,6 +142,16 @@ describe('stopOrphanedSessions', () => {
     expect(stop).toHaveBeenCalledWith('orphaned');
   });
 
+  it('reopens, rather than stops, a session closed while its container runs', async () => {
+    const stop = await adopt();
+    await getDb().run("UPDATE sessions SET status = 'closed' WHERE id = ?", 'sess-1');
+    expect(await stopOrphanedSessions()).toBe(0);
+    expect(stop).not.toHaveBeenCalled();
+    expect(isContainerRunning('sess-1')).toBe(true);
+    // Back under the sweep, which reaps the container when idle and closes the session once spent.
+    expect((await getSession('sess-1'))?.status).toBe('active');
+  });
+
   it('asks nothing of the runtime when this process supervises nothing', async () => {
     expect(await stopOrphanedSessions()).toBe(0);
     expect(listSessions).not.toHaveBeenCalled();
@@ -166,5 +178,53 @@ describe('a delete that lands mid-spawn', () => {
     expect(await spawning).toBe(true);
     expect(await stopOrphanedSessions()).toBe(1);
     expect(stop).toHaveBeenCalledWith('orphaned');
+  });
+});
+
+describe('a wake that reaches a closed session', () => {
+  async function closeSession(): Promise<void> {
+    await getDb().run("UPDATE sessions SET status = 'closed' WHERE id = ?", 'sess-1');
+  }
+
+  it('spawns nothing when nothing is due, even from an active snapshot', async () => {
+    await ensureContainerConfig('ag-1');
+    initSessionFolder('ag-1', 'sess-1');
+    await closeSession();
+
+    // The waker read the row before the sweep closed it.
+    expect(await wakeContainer(session('sess-1'))).toBe(true);
+    expect(prepare).not.toHaveBeenCalled();
+    expect(isContainerRunning('sess-1')).toBe(false);
+    expect((await getSession('sess-1'))?.status).toBe('closed');
+  });
+
+  it('reopens the session and spawns when a message is due (an approval answered after the close)', async () => {
+    await ensureContainerConfig('ag-1');
+    initSessionFolder('ag-1', 'sess-1');
+    await closeSession();
+    await writeSessionMessage('ag-1', 'sess-1', {
+      id: 'appr-note-1',
+      kind: 'chat',
+      timestamp: now(),
+      platformId: 'ag-1',
+      channelType: 'agent',
+      threadId: null,
+      content: JSON.stringify({ text: 'Your request was approved.', sender: 'system', senderId: 'system' }),
+    });
+    const { handle } = fakeHandle('sess-1');
+    prepare.mockResolvedValue(handle);
+
+    expect(await wakeContainer({ ...session('sess-1'), status: 'closed' })).toBe(true);
+    expect(prepare).toHaveBeenCalledTimes(1);
+    expect(isContainerRunning('sess-1')).toBe(true);
+    expect((await getSession('sess-1'))?.status).toBe('active');
+    // Reopened, so the sweep supervises it again: the orphan stop leaves it alone.
+    expect(await stopOrphanedSessions()).toBe(0);
+  });
+
+  it('spawns nothing for a deleted session', async () => {
+    await getDb().run('DELETE FROM sessions WHERE id = ?', 'sess-1');
+    expect(await wakeContainer(session('sess-1'))).toBe(true);
+    expect(prepare).not.toHaveBeenCalled();
   });
 });
