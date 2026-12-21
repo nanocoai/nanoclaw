@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, spyOn } from 'bun:test';
 
 import { CodexProvider, codexImageSavedNote, type CodexRuntimeDeps } from './codex.js';
+import { CodexSteerRejectedError } from './codex-app-server.js';
 import type { AppServer, JsonRpcNotification, TurnParams } from './codex-app-server.js';
 import type { ProviderEvent } from './types.js';
 import { closeSessionDb, getInboundDb, getOutboundDb, initTestSessionDb } from '../mailbox/sqlite/connection.js';
@@ -130,7 +131,7 @@ describe('CodexProvider active turns', () => {
     fake.completeTurn('first answer');
     await sleep(20);
     expect(events.filter((event) => event.type === 'result')).toHaveLength(0);
-    rejectSteer(new Error('steer rejected late'));
+    rejectSteer(new CodexSteerRejectedError('steer rejected late'));
     await waitFor(() => fake.startCalls.length === 2);
     query.end();
     fake.completeTurn('second answer');
@@ -142,6 +143,50 @@ describe('CodexProvider active turns', () => {
       { type: 'result', text: 'first answer' },
       { type: 'result', text: 'second answer' },
     ]);
+  });
+
+  it('fails a steer whose request times out mid-turn, and runs later follow-ups as their own turns behind it', async () => {
+    let rejectSteer: (err: Error) => void = () => {};
+    const fake = createFakeCodexRuntime({
+      steerReply: () => new Promise<void>((_, reject) => (rejectSteer = reject)),
+    });
+    const provider = createCodexProvider({}, fake.runtime);
+    const query = provider.query({ prompt: 'first prompt', cwd: '/workspace/agent' });
+    const events: ProviderEvent[] = [];
+
+    const collect = collectEvents(query.events, events);
+
+    await waitFor(() => fake.startCalls.length === 1);
+    query.push('timed-out follow-up');
+    await waitFor(() => fake.steerCalls.length === 1);
+    rejectSteer(new Error('Timeout waiting for turn/steer response (60000ms)'));
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    query.push('later follow-up');
+    fake.completeTurn('first answer');
+    await waitFor(() => fake.startCalls.length === 2);
+    // The next turn steers again.
+    query.push('third follow-up');
+    await waitFor(() => fake.steerCalls.length === 2);
+    rejectSteer(new CodexSteerRejectedError('steer rejected'));
+    fake.completeTurn('second answer');
+    await waitFor(() => fake.startCalls.length === 3);
+    query.end();
+    fake.completeTurn('third answer');
+
+    await collect;
+
+    expect(fake.startCalls.map((call) => call.inputText)).toEqual([
+      'first prompt',
+      'later follow-up',
+      'third follow-up',
+    ]);
+    // Queue order: the first result, the timed-out follow-up's failure, then each later follow-up.
+    const results = events.filter((event) => event.type === 'result');
+    expect(results).toHaveLength(4);
+    expect(results[0]).toEqual({ type: 'result', text: 'first answer' });
+    expect(results[1]).toMatchObject({ type: 'result', text: null, isError: true });
+    expect(results[2]).toEqual({ type: 'result', text: 'second answer' });
+    expect(results[3]).toEqual({ type: 'result', text: 'third answer' });
   });
 
   it('queues a follow-up that arrives while a steer awaits its reply, behind that steer if it is rejected', async () => {
@@ -159,7 +204,7 @@ describe('CodexProvider active turns', () => {
     query.push('rejected follow-up');
     await waitFor(() => fake.steerCalls.length === 1);
     query.push('later follow-up'); // the steer has no reply yet: queued
-    rejectSteer(new Error('steer rejected'));
+    rejectSteer(new CodexSteerRejectedError('steer rejected'));
     fake.completeTurn('first answer');
     await waitFor(() => fake.startCalls.length === 2);
     fake.completeTurn('second answer');
@@ -200,7 +245,7 @@ describe('CodexProvider active turns', () => {
     fake.completeTurn('first answer');
     await waitFor(() => events.filter((event) => event.type === 'result').length === 2);
     // The server may have taken it, so a late rejection never runs it.
-    rejectSteer(new Error('steer rejected late'));
+    rejectSteer(new CodexSteerRejectedError('steer rejected late'));
     await sleep(20);
     query.end();
 
@@ -1119,7 +1164,7 @@ describe('CodexProvider in the poll loop', () => {
         insertMessage(label);
         await waitFor(claimed(label), 5000);
       }
-      rejecters[0](new Error('steer rejected late'));
+      rejecters[0](new CodexSteerRejectedError('steer rejected late'));
       for (let i = 0; i < 3; i++) await answerTurn();
       await waitFor(() => replies().length === 5, 5000);
     } finally {
@@ -1176,7 +1221,7 @@ function createFakeCodexRuntime(
     steerCodexTurn: async (_server, threadId, turnId, inputText) => {
       steerCalls.push({ threadId, turnId, inputText });
       if (opts.steerReply) return opts.steerReply();
-      if (opts.rejectSteer) throw new Error('steer rejected');
+      if (opts.rejectSteer) throw new CodexSteerRejectedError('steer rejected');
     },
     interruptCodexTurn: async (_server, threadId, turnId) => {
       interruptCalls.push({ threadId, turnId });

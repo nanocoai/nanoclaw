@@ -219,7 +219,6 @@ export async function runPollLoop(config: PollLoopConfig): Promise<void> {
       log(`All ${batch.length} message(s) were commands, skipping query`);
       continue;
     }
-    const routing = extractRouting(normalMessages);
 
     // Pre-task scripts: for any task rows with a `script`, run it before the
     // provider call. Scripts returning wakeAgent=false (or erroring) gate
@@ -243,6 +242,9 @@ export async function runPollLoop(config: PollLoopConfig): Promise<void> {
       log(`All ${normalMessages.length} non-command message(s) gated by script, skipping query`);
       continue;
     }
+    // Routed from the messages the turn answers: a command or a task its
+    // script skipped never sets the thread.
+    const routing = extractRouting(keep);
 
     // Format messages: passthrough commands get raw text (only if the
     // provider natively handles slash commands), others get XML.

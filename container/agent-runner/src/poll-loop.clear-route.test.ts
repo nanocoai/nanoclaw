@@ -1,12 +1,9 @@
 /**
- * After /clear, every answer must land in the thread of the message it
- * answers. Two things used to break that for the rest of the query:
- *  - /clear shared a batch with the next message, and the batch's reply
- *    route came from the /clear row, so that message was answered in the
- *    /clear thread;
- *  - the provider folded a message pushed mid-turn into the running turn
- *    and answered both with one result, so the turn queue stayed one entry
- *    behind until the query ended.
+ * Every answer lands in the thread of the message it answers:
+ *  - a command sharing a batch with a message replies in its own thread, and
+ *    the message is answered in its own;
+ *  - when the provider folds a message pushed mid-turn into the running turn
+ *    and answers both with one result, the turn queue advances past both.
  */
 import { describe, it, expect, beforeEach, afterEach, spyOn } from 'bun:test';
 import { initTestSessionDb, closeSessionDb, getInboundDb } from './mailbox/sqlite/connection.js';
@@ -331,5 +328,28 @@ describe('a failed turn with a folded message', () => {
       [GENERIC_FAILURE_NOTICE, 'thread-b'],
       ['re: c', 'thread-c'],
     ]);
+  });
+});
+
+describe('a task skipped by its script', () => {
+  it('leaves the reply thread to the message the turn answers', async () => {
+    seq += 2;
+    getInboundDb()
+      .prepare(
+        `INSERT INTO messages_in (id, seq, kind, timestamp, status, platform_id, channel_type, thread_id, trigger, content)
+         VALUES ('t-skip', ?, 'task', datetime('now'), 'pending', 'D123', 'slack', 'thread-task', 1, ?)`,
+      )
+      .run(seq, JSON.stringify({ prompt: 'ask:task', script: `echo '{"wakeAgent": false}'` }));
+    insertMessage('q', 'ask:q', 'thread-q');
+    const provider = new FoldingProvider();
+    const stop = startLoop(provider);
+    try {
+      await waitFor(replied('re: q'));
+    } finally {
+      await stop();
+    }
+
+    expect(replies()).toEqual([['re: q', 'thread-q']]);
+    expect(provider.inputs.flatMap(labels)).toEqual(['q']);
   });
 });

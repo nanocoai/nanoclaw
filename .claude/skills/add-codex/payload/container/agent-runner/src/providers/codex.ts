@@ -13,6 +13,7 @@ import type {
 import {
   type AppServer,
   type CodexConfigPlan,
+  CodexSteerRejectedError,
   type CodexMemorySessionHook,
   type JsonRpcNotification,
   STALE_THREAD_RE,
@@ -158,6 +159,9 @@ export class CodexProvider implements AgentProvider {
     // stays in step. `accepted` is set once the server replies to the steer.
     let steers: Steer[] = [];
     let steerInFlight = false;
+    // Set when a steer failed without a server rejection: nothing more is
+    // steered into this turn, so its failure stays next in the turn queue.
+    let steerBlocked = false;
     let onAbort: () => void = () => {};
     const abortedP = new Promise<void>((resolve) => (onAbort = resolve));
 
@@ -170,7 +174,7 @@ export class CodexProvider implements AgentProvider {
       // Inputs stay in push order: steer only with nothing queued and no
       // steer awaiting its reply. A rejected steer runs as its own turn ahead
       // of everything queued meanwhile, all of which arrived after it.
-      if (activeServer && activeThreadId && activeTurnId && pending.length === 0 && !steerInFlight) {
+      if (activeServer && activeThreadId && activeTurnId && pending.length === 0 && !steerInFlight && !steerBlocked) {
         steerInFlight = true;
         const steer: Steer = { reply: Promise.resolve() };
         // A reply after the result stopped waiting changes nothing: that
@@ -181,8 +185,15 @@ export class CodexProvider implements AgentProvider {
             () => {
               steer.accepted ??= true;
             },
-            () => {
+            (err: unknown) => {
               if (steer.accepted !== undefined) return;
+              // Only a server rejection is known not to have reached the turn.
+              // A timeout or a failed write stays unconfirmed and fails at the
+              // turn's result: running it again could repeat what it asked for.
+              if (!(err instanceof CodexSteerRejectedError)) {
+                steerBlocked = true;
+                return;
+              }
               steer.accepted = false;
               pending.unshift(message);
               wake();
@@ -254,6 +265,7 @@ export class CodexProvider implements AgentProvider {
 
           const text = pending.shift()!;
           const turnSteers: Steer[] = (steers = []);
+          steerBlocked = false;
           const turnEvents = runOneTurn(
             server,
             threadId,
