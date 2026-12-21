@@ -153,9 +153,15 @@ async function createTask(args: Record<string, unknown>, ctx: CallerContext) {
     dangerouslyOverrideRecurrenceLimit: bool(args.dangerously_override_recurrence_limit),
     timezone: await resolveGroupTimezone(group),
   });
-  const { session, row } = await createScheduledTask(group, prepared, {
-    originSessionId: ctx.caller === 'agent' ? ctx.sessionId : null,
-  });
+  const { session, row } = await createScheduledTask(
+    group,
+    prepared,
+    { originSessionId: ctx.caller === 'agent' ? ctx.sessionId : null },
+    // Its replies to this chat go back into the thread it was asked in, unless asked for at the top level.
+    ctx.caller === 'agent'
+      ? { threadId: bool(args.top_level) ? null : ctx.threadId, messagingGroupId: ctx.messagingGroupId || null }
+      : undefined,
+  );
   return toOutput(session, row);
 }
 
@@ -521,6 +527,11 @@ registerResource({
           name: 'script',
           type: 'string',
           description: 'Pre-task gate script (bash) — see the --script contract above.',
+        },
+        {
+          name: 'top_level',
+          type: 'boolean',
+          description: 'Reply at the top level of the chat, not in the thread the task was asked from.',
         },
         {
           name: 'group',
