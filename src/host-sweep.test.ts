@@ -199,8 +199,6 @@ describe('decideStuckAction', () => {
     expect(res.action).toBe('ok');
   });
 
-  // #4558: writing a message reconciles the session. An idle container just
-  // past the ceiling must not be stopped by the message it is about to answer.
   it('defers the ceiling while a fresh message waits to be claimed', () => {
     const res = decideStuckAction({
       now: BASE,

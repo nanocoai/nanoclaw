@@ -252,8 +252,6 @@ describe('absolute-ceiling kill logging', () => {
     }
   });
 
-  // #4558: the message that just arrived must not stop the container that
-  // is about to answer it.
   it('does not stop an idle container for a message it has not claimed yet', async () => {
     const db = new Database(outboundDbPath(AG, SESS));
     db.prepare('DELETE FROM processing_ack').run();

@@ -24,12 +24,8 @@
  *        living forever (see decideStuckAction's grace-period comment).
  *
  *        Deferred while there is fresh work: a message claimed within the
- *        claim tolerance, or due messages not yet claimed that all arrived
- *        within it. Writing a message reconciles the session, and an idle
- *        container just past the ceiling would otherwise be stopped by the
- *        very message it is about to answer (#4558). The deferral is bounded:
- *        past the tolerance, an unclaimed message no longer defers, and a
- *        silent claim is the claim-stuck check's job.
+ *        claim tolerance, or due unclaimed messages that all arrived within
+ *        it, so a new message does not stop the container about to answer it.
  *
  *     2. Message-scoped stuck: for each 'processing' row, tolerance =
  *        max(60s, current_bash_timeout_ms_if_Bash_running). If
@@ -131,10 +127,8 @@ export function decideStuckAction(args: {
   if (effectiveHeartbeatMs !== 0) {
     const heartbeatAge = now - effectiveHeartbeatMs;
     const ceiling = Math.max(ABSOLUTE_CEILING_MS, declaredBashMs ?? 0);
-    // A container answering (or about to answer) a fresh message is not idle.
-    // Every unclaimed message must be fresh: one left waiting past the
-    // tolerance means the container is not picking work up, and a steady
-    // stream of new arrivals must not keep it alive.
+    // Fresh work defers the ceiling. All unclaimed messages must be fresh, so
+    // new arrivals cannot keep alive a container that is not picking work up.
     const freshWork =
       claims.some((c) => isFresh(c.statusChanged)) ||
       (unclaimedDue.length > 0 && unclaimedDue.every((m) => isFresh(m.dueSince)));

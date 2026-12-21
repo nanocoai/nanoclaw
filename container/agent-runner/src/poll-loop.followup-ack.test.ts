@@ -1,9 +1,4 @@
-/**
- * #4558: a follow-up pushed into an open query stays 'processing' until the
- * turn that answers it ends. Acking it completed at push time meant a
- * container that died before answering (an idle stop racing the very message
- * that woke it) left the message completed with no reply and nothing to retry.
- */
+/** When processQuery acks a follow-up pushed into an open query. */
 import { afterEach, beforeEach, expect, it } from 'bun:test';
 
 import { closeSessionDb, getInboundDb, getOutboundDb, initTestSessionDb } from './mailbox/sqlite/connection.js';
@@ -92,8 +87,7 @@ it('acks a follow-up pushed during a running turn at push time', async () => {
   const run = processQuery(query, ROUTING, ['m1'], 'claude', undefined, 'prompt', undefined);
 
   emit({ type: 'init', continuation: 'sess-1' });
-  // m1's turn is still in flight when m2 is pushed. A provider may fold m2
-  // into that turn and emit one result for both, so m2 cannot wait for its own.
+  // A provider may fold m2 into m1's running turn and emit one result for both.
   insertChat('m2', 'one more thing');
   await waitFor(() => pushes.length === 1);
   await waitFor(() => ackStatus('m2') === 'completed');

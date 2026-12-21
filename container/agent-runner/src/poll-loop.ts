@@ -444,11 +444,9 @@ export async function processQuery(
   // moved past them, so both doors check retry blocks against this window and
   // skip exact repeats. Follow-ups queued in between keep their own window.
   let nudgedWindow: SeqWindow | undefined;
-  // Messages acked at the running turn's result: the initial batch, or a
-  // follow-up that arrived while the query was idle (#4558: if the container
-  // dies first, the host resets the claim and the message is retried).
-  // A follow-up pushed while a turn is running is acked at push, as before:
-  // a provider may fold it into the running turn and emit one result for both.
+  // Messages to ack at the running turn's result: the initial batch, or a
+  // follow-up adopted while the query was idle. A follow-up pushed mid-turn is
+  // acked at push, since a provider may fold it into the running turn.
   let turnMessageIds: string[] = initialBatchIds;
   const adoptTurn = (next: QueuedTurn, messageIds: string[] = []): void => {
     Object.assign(routing, next.routing);
@@ -735,9 +733,8 @@ export async function processQuery(
       }
     }
   } catch (err) {
-    // Freeze the queue before awaiting notices. Queued follow-ups were acked at
-    // push and the turn in flight is acked in the finally below, so an abandoned
-    // turn cannot rely on redelivery.
+    // Freeze the queue before awaiting notices. Every turn is acked (queued ones
+    // at push, the one in flight in the finally below), so none is redelivered.
     done = true;
     const cancelled = endedForCommand || signal?.aborted;
     const errMsg = err instanceof Error ? err.message : String(err);
@@ -783,9 +780,8 @@ export async function processQuery(
   } finally {
     done = true;
     clearInterval(pollHandle);
-    // The stream ended (or failed, with notices sent above) before the turn
-    // in flight got a result. Ack it as before; only a dead container leaves
-    // it 'processing' for the host to retry.
+    // The stream ended without a result for the turn in flight: ack it. Only a
+    // dead container leaves it 'processing' for the host to retry.
     if (turnMessageIds.length > 0) markCompleted(turnMessageIds);
   }
 
