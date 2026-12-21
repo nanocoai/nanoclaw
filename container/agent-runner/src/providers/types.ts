@@ -146,6 +146,12 @@ export interface AgentQuery {
   /** Signal that no more input will be sent. */
   end(): void;
 
+  /**
+   * True once the query takes no more input. Optional: without it, a follow-up
+   * that races the close is claimed and waits for the host's claim sweep.
+   */
+  readonly closed?: boolean;
+
   /** Output event stream. */
   events: AsyncIterable<ProviderEvent>;
 

@@ -9,14 +9,14 @@
     "test": "bun test --isolate"
   },
   "dependencies": {
-    "@anthropic-ai/claude-agent-sdk": "^0.3.296",
-    "@anthropic-ai/sdk": "^0.108.0",
-    "@modelcontextprotocol/sdk": "^1.29.0",
-    "zod": "^4.0.0"
+    "@anthropic-ai/claude-agent-sdk": "^0.3.325",
+    "@anthropic-ai/sdk": "^1.7.0",
+    "@modelcontextprotocol/sdk": "^1.32.2",
+    "zod": "^4.6.7"
   },
   "devDependencies": {
-    "@types/bun": "^1.1.0",
-    "@types/node": "^22.10.7",
+    "@types/bun": "^1.4.4",
+    "@types/node": "^22.20.5",
     "typescript": "^5.7.3"
   }
 }
