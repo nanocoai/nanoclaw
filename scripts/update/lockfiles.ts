@@ -102,8 +102,8 @@ function withoutLabels(text: string): string {
     .trim();
 }
 
-/** Git's conflict text for one file, as [ours, base, theirs]. */
-function conflictOutput(runner: CommandRunner, root: string, copies: { stdout: string }[]): string {
+/** Git's conflict text for one file, as [ours, base, theirs], in each style merge.conflictStyle can pick. */
+function conflictOutputs(runner: CommandRunner, root: string, copies: { stdout: string }[]): string[] {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'nanoclaw-manifest-'));
   try {
     const paths = copies.map((copy, i) => {
@@ -112,7 +112,9 @@ function conflictOutput(runner: CommandRunner, root: string, copies: { stdout: s
       return file;
     });
     // Exits non-zero with the conflict count; the text is on stdout either way.
-    return withoutLabels(runner.tryRun('git', ['merge-file', '-p', ...paths], root).stdout);
+    return [[], ['--diff3'], ['--zdiff3']].map((style) =>
+      withoutLabels(runner.tryRun('git', ['merge-file', '-p', ...style, ...paths], root).stdout),
+    );
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
@@ -133,7 +135,7 @@ function mergedManifests(runner: CommandRunner, root: string, unmerged: string[]
     // Only git's own conflict output, or this merge from a run killed midway: an operator's edit is theirs to add.
     const target = path.join(root, file);
     const current = fs.existsSync(target) ? fs.readFileSync(target, 'utf8') : '';
-    if (current === text || withoutLabels(current) === conflictOutput(runner, root, [ours, base, theirs]))
+    if (current === text || conflictOutputs(runner, root, [ours, base, theirs]).includes(withoutLabels(current)))
       merged.set(file, text);
   }
   return merged;
@@ -157,10 +159,21 @@ export function resolveLockfileConflicts(runner: CommandRunner, root: string): L
   const files = [...manifests.keys(), ...lockfiles];
   if (files.length === 0) return { kind: 'none' };
   if (conflicted.length + manifests.size < unmerged.length) return { kind: 'mixed', files };
+  // A lockfile git merged cleanly can still miss what its merged manifest asks for.
+  const companions = Object.keys(LOCKFILES).filter(
+    (file) =>
+      !lockfiles.includes(file) &&
+      manifests.has(path.posix.join(LOCKFILES[file].dir, 'package.json')) &&
+      // Tracked, not on disk: a run killed midway can leave the file missing.
+      runner.tryRun('git', ['ls-files', '--error-unmatch', '--', file], root).ok,
+  );
+  const touched = [...files, ...companions];
+  // Every manifest already holds this merge: a run killed midway, whose own lockfile edits may remain.
+  const retry = [...manifests].every(([file, text]) => fs.readFileSync(path.join(root, file), 'utf8') === text);
 
   // The clean check refuses anything else anyway, and starting clean means
   // every later change besides the lockfiles is the package manager's.
-  const dirty = otherChanges(runner, root, files);
+  const dirty = otherChanges(runner, root, retry ? touched : files);
   const others = [...dirty.modified, ...dirty.untracked];
   if (others.length > 0) return { kind: 'blocked', files, others };
 
@@ -197,7 +210,8 @@ export function resolveLockfileConflicts(runner: CommandRunner, root: string): L
         : runner.tryRun('git', ['restore', '--source=MERGE_HEAD', '--worktree', '--', file], root);
       if (!theirs.ok) return fail(`upstream has no ${file} to start from: ${tail(theirs.stdout)}`);
     }
-    for (const file of lockfiles) {
+    if (companions.length > 0) runner.run('git', ['checkout', '--', ...companions], root);
+    for (const file of [...lockfiles, ...companions]) {
       let command: [string, string[]];
       try {
         command = regenerateCommand(runner, root, file);
@@ -209,7 +223,7 @@ export function resolveLockfileConflicts(runner: CommandRunner, root: string): L
       if (!result.ok) return fail(`${command[0]} ${command[1].join(' ')}:\n${tail(result.stdout)}`);
     }
     // A package manager that touched anything else did more than regenerate.
-    const stray = otherChanges(runner, root, files);
+    const stray = otherChanges(runner, root, touched);
     const indexChanged = runner.run('git', ['ls-files', '--stage'], root) !== listing;
     const rewritten = [...manifests].filter(([file, text]) => fs.readFileSync(path.join(root, file), 'utf8') !== text);
     const what = [
@@ -220,7 +234,7 @@ export function resolveLockfileConflicts(runner: CommandRunner, root: string): L
     ];
     if (what.length > 0) return fail(`it also changed ${what.join(', ')}`);
 
-    runner.run('git', ['add', '--', ...files], root);
+    runner.run('git', ['add', '--', ...touched], root);
     const marked = markedLockfiles(runner, root);
     if (marked.length > 0) return fail(`${marked.join(', ')} still has conflict markers`);
     const committed = runner.tryRun('git', ['commit', '--no-edit'], root);
@@ -236,7 +250,7 @@ export function resolveLockfileConflicts(runner: CommandRunner, root: string): L
   } finally {
     fs.rmSync(backupDir, { recursive: true, force: true });
   }
-  return { kind: 'resolved', files: lockfiles, manifests: [...manifests.keys()] };
+  return { kind: 'resolved', files: [...lockfiles, ...companions], manifests: [...manifests.keys()] };
 }
 
 /** What to tell the operator about lockfiles in a merge that stays conflicted. */
