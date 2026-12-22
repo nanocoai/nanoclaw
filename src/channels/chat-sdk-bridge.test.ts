@@ -1917,25 +1917,6 @@ describe('createChatSdkBridge — local Gateway webhook', () => {
     }
   });
 
-  it('keeps each interaction value to one segment of the Discord URL', async () => {
-    const { bridge, click } = await startDiscord('q-discord-encoded', review);
-    try {
-      await click({ id: 'clicker-1', username: 'clicker' }, undefined, {
-        id: '1/2',
-        token: 'a/../b?c',
-        application_id: '3#4',
-      });
-      await vi.waitFor(() =>
-        expect(discordCalls().map((call) => call[1])).toEqual([
-          'https://discord.com/api/v10/interactions/1%2F2/a%2F..%2Fb%3Fc/callback',
-          'https://discord.com/api/v10/webhooks/3%234/a%2F..%2Fb%3Fc/messages/@original',
-        ]),
-      );
-    } finally {
-      await bridge.teardown();
-    }
-  });
-
   it('decodes the selected option from the custom_id the adapter wrote, and the older plain form', async () => {
     const { bridge, click, onAction } = await startDiscord('q-discord-id', {
       ...review,

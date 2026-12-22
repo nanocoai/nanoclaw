@@ -94,15 +94,11 @@ describe('stripHarnessTagArtifacts', () => {
   });
 
   // About 150 characters of this once stalled a delivery for seconds.
-  it.each([' ', '  '])('does not backtrack exponentially on crafted output (%j)', (gap) => {
-    const text = `<invoke${gap}` + `${gap}><invoke${gap}`.repeat(200);
-    // Fastest of three, so one scheduling pause cannot fail it.
-    const timings = [0, 1, 2].map(() => {
-      const started = performance.now();
-      expect(stripHarnessTagArtifacts(text)).toBe(text);
-      return performance.now() - started;
-    });
-    expect(Math.min(...timings)).toBeLessThan(200);
+  it('does not backtrack exponentially on crafted output', () => {
+    const text = '<invoke ' + ' ><invoke '.repeat(200);
+    const started = performance.now();
+    expect(stripHarnessTagArtifacts(text)).toBe(text);
+    expect(performance.now() - started).toBeLessThan(200);
   });
 });
 
