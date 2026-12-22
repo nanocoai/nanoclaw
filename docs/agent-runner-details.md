@@ -65,6 +65,9 @@ interface QueryInput {
   /** System context to inject; the provider translates it into whatever its
    *  SDK expects (preset append, full system prompt, per-turn injection). */
   systemContext?: { instructions?: string };
+
+  /** The session's size watchdog for agent-writable context files (docs/memory.md). */
+  contextSizeWatchdog?: ContextSizeWatchdog;
 }
 
 type McpServerConfig =
@@ -220,7 +223,7 @@ class ClaudeProvider implements AgentProvider {
         mcpServers: this.mcpServers,
         hooks: {
           PreToolUse: [{ hooks: [preToolUseHook] }],
-          PostToolUse: [{ hooks: [postToolUseHook] }],
+          PostToolUse: [{ hooks: [postToolUseHook, createContextSizeHook(input.contextSizeWatchdog)] }],
           PostToolUseFailure: [{ hooks: [postToolUseHook] }],
           PreCompact: [{ hooks: [createPreCompactHook(this.assistantName)] }],
         },
@@ -256,6 +259,7 @@ SDK message (so the idle timer stays honest) and maps recognized messages to `Pr
 - `TOOL_ALLOWLIST` (Bash, Read, Write, Edit, Glob, Grep, WebSearch, WebFetch, Task, Skill, …) extended at the call site with a `mcp__<server>__*` pattern per registered MCP server; `SDK_DISALLOWED_TOOLS` blocks SDK builtins that collide with NanoClaw's own scheduling/interaction model (CronCreate/Delete/List, ScheduleWakeup, AskUserQuestion, Enter/ExitPlanMode, Enter/ExitWorktree)
 - **PreToolUse hook** records the current tool + its declared timeout to `container_state` (so the host sweep widens its stuck tolerance while a long Bash runs) and, as defense-in-depth, blocks any `SDK_DISALLOWED_TOOLS` call that slips through. It does **not** sanitize bash env vars — there is no such hook.
 - **PostToolUse / PostToolUseFailure** hooks clear the in-flight tool
+- **PostToolUse** also checks the context size watchdog and returns its nudge as `additionalContext` (main thread only); other providers get it on the next prompt, from the poll loop
 - **PreCompact** hook archives the transcript to `conversations/` before compaction
 - `maybeRotateContinuation` drops a continuation whose transcript is gone (Claude Code deletes transcripts after `cleanupPeriodDays`, 30 by default) or oversized/aged (default caps 12 MB / 14 days, both operator-overridable), so a cold container neither resumes into a deleted transcript nor is killed reloading days of `.jsonl` before the host idle ceiling; `isSessionInvalid` clears a continuation whose resume still fails
 - `additionalDirectories` for multi-directory access

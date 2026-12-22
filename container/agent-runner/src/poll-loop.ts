@@ -32,6 +32,7 @@ import {
   type RoutingContext,
 } from './formatter.js';
 import { stripHarnessTagArtifacts } from './harness-tag-strip.js';
+import { ContextSizeWatchdog, withContextSizeNudge } from './memory/size-watchdog.js';
 import { isUploadTraceCommand, uploadTrace } from './upload-trace.js';
 import type { AgentProvider, AgentQuery, ProviderEvent, ProviderExchange } from './providers/types.js';
 import type { ProviderRuntimeContract } from './provider-contracts/registry.js';
@@ -122,6 +123,8 @@ export async function runPollLoop(config: PollLoopConfig): Promise<void> {
   clearStaleProcessingAcks();
   // Same for the reply stamp a killed container left behind (see session-state.ts).
   clearCurrentReplyRoute();
+
+  const contextSizeWatchdog = new ContextSizeWatchdog(config.cwd);
 
   let pollCount = 0;
   let isFirstPoll = true;
@@ -252,11 +255,14 @@ export async function runPollLoop(config: PollLoopConfig): Promise<void> {
 
     log(`Processing ${keep.length} message(s), kinds: ${[...new Set(keep.map((m) => m.kind))].join(',')}`);
 
+    // No continuation means a new context window, which reloads these files.
+    if (!continuation) contextSizeWatchdog.reset();
     const query = config.provider.query({
-      prompt,
+      prompt: withContextSizeNudge(prompt, contextSizeWatchdog),
       continuation,
       cwd: config.cwd,
       systemContext: config.systemContext,
+      contextSizeWatchdog,
     });
     // Process the query while concurrently polling for new messages
     const skippedSet = new Set(skipped.map((s) => s.id));
@@ -287,6 +293,7 @@ export async function runPollLoop(config: PollLoopConfig): Promise<void> {
         continuation,
         midTurnCompleteDelivery,
         config.signal,
+        contextSizeWatchdog,
       );
       if (result.continuation && result.continuation !== continuation) {
         continuation = result.continuation;
@@ -391,6 +398,7 @@ export async function processQuery(
    */
   midTurnCompleteDelivery = false,
   signal?: AbortSignal,
+  contextSizeWatchdog?: ContextSizeWatchdog,
 ): Promise<QueryResult> {
   // adoptTurn mutates routing in place; keep the caller's batch route intact.
   routing = { ...routing };
@@ -571,7 +579,7 @@ export async function processQuery(
         const keptIds = keep.map((m) => m.id);
         const prompt = formatMessages(keep);
         log(`Pushing ${keep.length} follow-up message(s) into active query`);
-        query.push(prompt);
+        query.push(withContextSizeNudge(prompt, contextSizeWatchdog));
         archivePrompts.push(prompt);
         const next: QueuedTurn = {
           routing: extractRouting(keep),

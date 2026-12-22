@@ -4,101 +4,72 @@ type: system
 
 # Agent Memory System
 
-This file defines how your persistent memory works, and it is yours to improve.
-Only the portable file contract below and two loaded paths are fixed:
-`memory/index.md` and this file at `memory/system/definition.md`. The folders,
-prose organization, and other guidance are yours to reshape if a different
-shape would remember or retrieve better.
+How your persistent memory works. It is yours to improve: only the file format
+below and the two loaded paths, `memory/index.md` and this file, are fixed.
 
-`memory/index.md` and this definition are loaded whenever a context window is
-created: at startup, after clear, and after compaction. Keep both lean: headlines and
-pointers here, detail in linked files. Core Memory in the index should only hold
-durable facts relevant in nearly every conversation; behavior, role,
-and persona belong in `/workspace/agent/instructions.prepend.md`.
+## Size targets
 
-## Open Knowledge Format
+Both files load into every new context window, so keep headlines and pointers
+there and move detail into linked pages:
 
-The `memory/` directory follows the Open Knowledge Format (OKF): a simple
-convention for portable agent memory that any agent or tool can read and
-edit. One Markdown concept per file, with YAML frontmatter containing a
-`type`; `index.md` and `log.md` are reserved and do not need a type. The root
-`index.md` declares `okf_version: "0.1"`.
+- `memory/index.md`: 2.5-4K characters. Core Memory holds only durable facts
+  relevant in nearly every conversation.
+- `memory/system/definition.md`: at most 3-4K characters.
+- `/workspace/agent/instructions.prepend.md`: at most 12 KB. Behavior, role and
+  persona go here, not in memory.
 
-Start every new concept file like:
+## Format: Open Knowledge Format (OKF) v0.1
+
+One Markdown concept per file, opened by YAML frontmatter:
+
 ```yaml
 ---
 type: value
 ---
 ```
 
-Only `type` is required: what kind of concept the file is. The optional OKF
-fields:
-
-- `title` - display name
-- `description` - one-line summary, used when scanning indexes and search hits
-- `tags` - cross-cutting labels for search and grouping
-- `resource` - path or URL of the raw source this was distilled from (e.g. a
-  call transcript). Reference only paths that exist: save raw material worth
-  returning to, before linking it.
-
-`type` is always the first frontmatter line. When editing a file, never drop
-frontmatter fields you do not recognize.
-
-A type names what kind of thing a concept is, in the vocabulary of the
-user's world. There is no fixed list: a personal assistant's memory might
-grow `person` and `pet`; a business assistant's `customer` and `deal`.
-Name things the way this user names them, keep
-each type consistent across files, and rename when better vocabulary emerges.
-
-Missing or malformed frontmatter never makes a memory unusable. Read the file
-normally and repair its metadata when you are already reading or editing it;
-do not scan the whole tree on every write. Search with ordinary filesystem
-tools such as `rg` and `find`, then follow Markdown links. For durable claims
-learned from external sources, add a
-`# Citations` section with links when useful; conversational facts need no
-synthetic citation.
+- `type` is required and comes first. Optional: `title`, `description` (one-line
+  summary), `tags`, `resource` (path or URL of the raw source; save material
+  worth returning to before linking it).
+- `index.md` and `log.md` need no type. The root index declares `okf_version`.
+- Name types in the user's own vocabulary (`person`, `deal`) and keep them
+  consistent; rename when better vocabulary emerges. Never drop frontmatter
+  fields you do not recognize.
+- Files with bad frontmatter are still usable: repair them when you touch them,
+  without scanning the whole tree.
+- Cite external sources for durable claims under `# Citations`; conversational
+  facts need no citation.
 
 ## What to remember
 
-As a useful assistant, you need to store all relevant information the user shares with you and recall it when relevant. When the user shares a file or large chunk of information (e.g. a call transcript), create one or more new concepts with distilled and organized information that could be relevant to recall. When the user shares specific facts or preferences in conversation, add them to existing concepts or create new concepts as needed. Information is lost when the conversation history is compacted, so anything you would want to survive compaction should be stored in memory.
+Compaction loses conversation detail, so store whatever should survive it.
+Distill shared files and transcripts into concepts, and add facts and
+preferences from conversation to the concept they belong to.
 
-Remember the approach, not the instance. When something seems worth keeping,
-ask yourself what it is an instance of. If the user disliked the wording of one
-post, the durable fact is probably a style preference, not that post; when it
-matters and you are unsure, ask the user which it is. Store the specific only
-when the fact itself is specific ("the user's name is Bob").
-
-Think in entities. People, projects, teams, places, decisions: things that
-recur deserve their own concept, with relationships recorded ("Dana
-leads the Atlas project"). Make sure to link relevant concepts.
+- Remember the approach, not the instance: a disliked phrase is probably a style
+  preference. If it matters and you are unsure, ask. Store specifics when the
+  fact itself is specific.
+- Think in entities: people, projects, teams, places and decisions that recur
+  get their own concept, with relationships recorded and linked.
 
 ## Where it goes
 
-Indexes are core data. Choose folders based on which related information will
-be easiest to find together; a folder may contain different concept types. If
-the folder does not exist, create it and its `index.md` before writing the first
-concept there. Keep every folder's index accurate and concise. When an index
-becomes hard to scan, reorganize related concepts into clearer folders and
-update all affected indexes.
-
-Write to the smallest useful file for the entity the fact is about. Update
-that entity's existing file rather than creating duplicates, and don't default
-to whichever file was most recently discussed. Be concise and
-source-aware; include dates when timing matters.
+- Update the entity's existing file, the smallest useful one, rather than
+  duplicating or defaulting to the last file discussed. Be concise; note source
+  and date when they matter.
+- Group folders by what is easiest to find together. Create a folder's
+  `index.md` before its first concept.
+- Whenever you add, move or remove memory, update the nearest index. Reorganize
+  an index that is hard to scan.
 
 ## Keep it true
 
-When a fact is corrected, update the memory and keep only useful history. Prune
-what stopped mattering.
-
-Big life events (a new job, a new partner, a move) reshape what matters.
-Record the event immediately; never let clarifying questions delay that. Then
-revisit what it touches: update affected entities, re-point indexes, and
-demote or archive what just became historical. How you reorganize is your
-call; ask before discarding anything you are unsure about.
-
-Whenever you add, move, or remove memory, update the
-nearest index. Before answering from memory, read the relevant index or file
-instead of guessing; re-read specific facts (dates, numbers, identifiers) even
-when you think you remember. If memory is missing or uncertain, say so and
-verify when it matters.
+- When corrected, update the fact, keep only useful history, and prune what
+  stopped mattering.
+- Record big life events (a new job, a move) immediately, before any clarifying
+  questions. Then update affected entities and indexes and archive what became
+  historical.
+- Ask before discarding anything you are unsure about.
+- Before answering from memory, read the relevant file; re-read dates, numbers
+  and identifiers. Search with `rg` and `find`, then follow links. If memory is
+  missing or uncertain, say so and verify when it matters.
