@@ -41,6 +41,7 @@ import { initTestDb, closeDb, runMigrations, createAgentGroup } from './db/index
 import { createSession } from './db/sessions.js';
 import { getContainerStartedAtMs, isContainerRunning, killContainer, wakeContainer } from './container-runner.js';
 import { startHostSweep, stopHostSweep } from './host-sweep.js';
+import { CLAIM_STUCK_MS } from './reconcile-session.js';
 import { log } from './log.js';
 import { getAgentMailbox } from './mailbox/index.js';
 import { inboundDbPath, outboundDbPath } from './mailbox/sqlite/paths.js';
@@ -259,6 +260,32 @@ describe('absolute-ceiling kill logging', () => {
 
     await runSweepTick();
     expect(killContainer).not.toHaveBeenCalled();
+  });
+
+  it('gives a message delivered late the same grace as one sent just now', async () => {
+    const db = new Database(outboundDbPath(AG, SESS));
+    db.prepare('DELETE FROM processing_ack').run();
+    db.close();
+    const sentAt = new Date(Date.now() - 10 * 60 * 1000).toISOString();
+    await writeSessionMessage(AG, SESS, { id: 'm-late', kind: 'chat', timestamp: sentAt, content: '{"text":"late"}' });
+
+    await runSweepTick();
+    expect(killContainer).not.toHaveBeenCalled();
+  });
+
+  it('stops a container that leaves a message unclaimed, even when new ones arrive', async () => {
+    const db = new Database(outboundDbPath(AG, SESS));
+    db.prepare('DELETE FROM processing_ack').run();
+    db.close();
+
+    vi.useFakeTimers({ toFake: ['Date'], now: Date.now() + CLAIM_STUCK_MS + 1000 });
+    try {
+      await writeSessionMessage(AG, SESS, { id: 'm-new', kind: 'chat', timestamp: now(), content: '{"text":"new"}' });
+      await runSweepTick();
+      expect(killContainer).toHaveBeenCalledWith(SESS, 'absolute-ceiling');
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('keeps the warning when a message is in flight', async () => {

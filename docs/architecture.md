@@ -224,7 +224,8 @@ CREATE TABLE messages_in (
   thread_id      TEXT,
   content        TEXT NOT NULL,      -- JSON blob (structure depends on kind)
   source_session_id TEXT,            -- a2a return path: source session that emitted the trigger
-  on_wake        INTEGER NOT NULL DEFAULT 0  -- 1 = only deliver on a container's first poll
+  on_wake        INTEGER NOT NULL DEFAULT 0, -- 1 = only deliver on a container's first poll
+  received_at    TEXT                -- when the host wrote the row; timestamp is the platform's
 );
 
 -- outbound.db — container writes, host opens read-only

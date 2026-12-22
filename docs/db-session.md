@@ -50,7 +50,8 @@ CREATE TABLE messages_in (
   thread_id      TEXT,
   content        TEXT NOT NULL,            -- JSON; shape depends on kind
   source_session_id TEXT,                  -- agent-to-agent return path
-  on_wake        INTEGER NOT NULL DEFAULT 0 -- 1 = only deliver on container's first poll
+  on_wake        INTEGER NOT NULL DEFAULT 0, -- 1 = only deliver on container's first poll
+  received_at    TEXT                      -- when the host wrote the row; timestamp is the platform's
 );
 CREATE INDEX idx_messages_in_series ON messages_in(series_id);
 ```

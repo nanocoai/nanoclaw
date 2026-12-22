@@ -307,7 +307,8 @@ function makeSessionDbs() {
       platform_id   TEXT,
       channel_type  TEXT,
       thread_id     TEXT,
-      content       TEXT NOT NULL
+      content       TEXT NOT NULL,
+      received_at   TEXT
     );
   `);
   const rawOut = new Database(':memory:');
@@ -421,7 +422,7 @@ describe('resetStuckProcessingRows — orphan claim cleanup', () => {
 });
 
 describe('getDueInboundMessages', () => {
-  it('lists due trigger messages by the later of timestamp and process_after', () => {
+  it('lists due trigger messages by the later of receive time and process_after', () => {
     const { inDb } = makeSessionDbs();
     const insert = inDb.prepare(
       `INSERT INTO messages_in (id, kind, timestamp, status, process_after, trigger, content)
@@ -429,6 +430,8 @@ describe('getDueInboundMessages', () => {
     );
     insert.run('chat', 'chat', '2026-04-20T12:00:00.000Z', 'pending', null, 1);
     insert.run('task', 'task', '2026-04-20T11:00:00.000Z', 'pending', '2026-04-20T11:30:00.000Z', 1);
+    insert.run('late', 'chat', '2026-04-20T11:00:00.000Z', 'pending', null, 1);
+    inDb.prepare("UPDATE messages_in SET received_at = '2026-04-20T12:00:00.000Z' WHERE id = 'late'").run();
     insert.run('context', 'chat', '2026-04-20T12:00:00.000Z', 'pending', null, 0);
     insert.run('system', 'system', '2026-04-20T12:00:00.000Z', 'pending', null, 1);
     insert.run('done', 'chat', '2026-04-20T12:00:00.000Z', 'completed', null, 1);
@@ -436,6 +439,7 @@ describe('getDueInboundMessages', () => {
 
     expect(inDb.getDueInboundMessages().sort((a, b) => a.messageId.localeCompare(b.messageId))).toEqual([
       { messageId: 'chat', dueSince: '2026-04-20T12:00:00.000Z' },
+      { messageId: 'late', dueSince: '2026-04-20T12:00:00.000Z' },
       { messageId: 'task', dueSince: '2026-04-20T11:30:00.000Z' },
     ]);
   });
