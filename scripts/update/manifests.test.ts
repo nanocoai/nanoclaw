@@ -16,37 +16,25 @@ describe('mergeManifest', () => {
     );
   });
 
-  it('follows a removal on one side and keeps additions on the other, a new top-level key last', () => {
-    const ours = { ...base, dependencies: { a: '^1.0.0', b: '1.0.0', c: '^1.0.0' }, pnpm: { overrides: { z: '1' } } };
-    const theirs = { ...base, dependencies: { c: '^1.0.0', d: '^3.0.0' } };
+  it("follows an upstream removal and addition next to the install's own", () => {
+    const ours = { ...base, dependencies: { a: '^1.0.0', b: '1.0.0', c: '^1.0.0' } };
+    const theirs = { ...base, dependencies: { c: '^1.0.0', d: '^3.0.0' }, pnpm: { overrides: { z: '1' } } };
 
     const merged = JSON.parse(mergeManifest(text(base), text(ours), text(theirs))!);
 
     expect(merged.dependencies).toEqual({ b: '1.0.0', c: '^1.0.0', d: '^3.0.0' });
-    expect(Object.keys(merged)).toEqual(['name', 'version', 'dependencies', 'engines', 'pnpm']);
+    expect(merged.pnpm).toEqual({ overrides: { z: '1' } });
   });
 
-  it('declines a local key in a map whose order can matter', () => {
-    const exports = { default: './a.js' };
-    const ours = { ...base, exports: { node: './node.js', default: './a.js' } };
-    const theirs = { ...base, exports: { default: './b.js' } };
+  it.each([
+    ['added a key', { pnpm: { overrides: { z: '1' } } }],
+    ['changed a key', { engines: { node: '>=24' } }],
+    ['reordered a map', { name: 'x', engines: { node: '>=22' }, version: '1.0.0' }],
+  ])('declines when the install %s outside the dependency lists', (_, change) => {
+    const ours = { ...change, ...base, ...change, dependencies: { a: '^1.0.0', b: '1.0.0', c: '^1.0.0' } };
+    const theirs = { ...base, dependencies: { a: '^1.1.0', c: '^1.0.0' } };
 
-    expect(mergeManifest(text({ ...base, exports }), text(ours), text(theirs))).toBeUndefined();
-  });
-
-  it('declines a local reorder of a map whose order can matter', () => {
-    const exports = { default: './a.js', node: './node.js' };
-    const ours = { ...base, exports: { node: './node.js', default: './a.js' } };
-    const theirs = { ...base, exports: { default: './b.js', node: './node.js' } };
-
-    expect(mergeManifest(text({ ...base, exports }), text(ours), text(theirs))).toBeUndefined();
-  });
-
-  it('declines keys both sides added to a map whose order can matter', () => {
-    const ours = { ...base, exports: { default: './fallback.js' } };
-    const theirs = { ...base, exports: { node: './node.js' } };
-
-    expect(mergeManifest(text({ ...base, exports: {} }), text(ours), text(theirs))).toBeUndefined();
+    expect(mergeManifest(text(base), text(ours), text(theirs))).toBeUndefined();
   });
 
   it('declines when a merge would change which listing of a package wins', () => {

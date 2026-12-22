@@ -404,16 +404,6 @@ describe('update lockfile conflicts', () => {
     expect(read(state.stageRoot, 'pnpm-lock.yaml')).toBe(lockfile(['a@1.1.0', 'c@1.1.0', 'b@1.0.0']));
   });
 
-  it.each(['diff3', 'zdiff3'])('merges a manifest under merge.conflictStyle=%s', (style) => {
-    const { install } = fixture({ manifestBump: true });
-    git(install, ['config', 'merge.conflictStyle', style]);
-
-    const state = prepare(install, runner().runtime);
-
-    expect(state.phase).toBe('prepared');
-    expect(state.mergedManifests).toEqual(['package.json']);
-  });
-
   it('leaves a manifest to the operator when both sides changed the same dependency', () => {
     const { install } = fixture({ manifestBump: true, manifestClash: true });
     const { runtime, calls } = runner();
@@ -437,33 +427,35 @@ describe('update lockfile conflicts', () => {
     expect(read(state.stageRoot, 'package.json')).toContain('"c": "^2.0.0"');
   });
 
-  it('puts the manifest conflict back when regenerating the lockfile fails, and resume retries', () => {
+  it('keeps the merged manifest when regenerating the lockfile fails, and resume retries', () => {
     const { install } = fixture({ manifestBump: true });
+    const merged = pretty({ a: '^1.1.0', b: '^1.0.0', c: '^1.1.0' });
 
     let state = prepare(install, runner({ failRegenerate: true }).runtime);
 
     expect(state.phase).toBe('conflict');
     expect(state.lastError).toContain(
-      'Only dependency manifests and lockfiles conflicted (package.json, pnpm-lock.yaml), but resolving them failed',
+      'Merged the dependencies in package.json, but regenerating pnpm-lock.yaml failed',
     );
-    expect(unmerged(state.stageRoot).sort()).toEqual(['package.json', 'pnpm-lock.yaml']);
-    expect(read(state.stageRoot, 'package.json')).toMatch(/^<{7}[\s\S]*^={7}[\s\S]*^>{7}/m);
+    expect(unmerged(state.stageRoot)).toEqual(['pnpm-lock.yaml']);
+    expect(read(state.stageRoot, 'package.json')).toBe(merged);
 
     state = resumePreparedUpdate(install, state.id, runner().runtime);
     expect(state.phase).toBe('prepared');
     expect(state.mergedManifests).toEqual(['package.json']);
-    expect(read(state.stageRoot, 'package.json')).toBe(pretty({ a: '^1.1.0', b: '^1.0.0', c: '^1.1.0' }));
+    expect(read(state.stageRoot, 'package.json')).toBe(merged);
   });
 
-  it('resolves the lockfiles and a mergeable manifest once the operator resolved another file', () => {
+  it('merges the manifest at once and leaves the lockfiles until the operator resolved another file', () => {
     const { install } = fixture({ manifestBump: true, otherConflict: true });
     const { runtime, calls } = runner();
 
     let state = prepare(install, runtime);
 
     expect(state.phase).toBe('conflict');
-    expect(state.lastError).toContain('Do not edit package.json, pnpm-lock.yaml: resolve and git add the other files');
-    expect(read(state.stageRoot, 'package.json')).toMatch(/^<{7}/m);
+    expect(state.lastError).toContain('Do not edit pnpm-lock.yaml: resolve and git add the other files');
+    expect(state.mergedManifests).toEqual(['package.json']);
+    expect(unmerged(state.stageRoot).sort()).toEqual(['pnpm-lock.yaml', 'src/value.ts']);
     expect(calls).toEqual([]);
 
     write(state.stageRoot, 'src/value.ts', 'export const value = "local and new";\n');
@@ -471,29 +463,31 @@ describe('update lockfile conflicts', () => {
     state = resumePreparedUpdate(install, state.id, runtime);
 
     expect(state.phase).toBe('prepared');
-    expect(state.mergedManifests).toEqual(['package.json']);
     expect(read(state.stageRoot, 'package.json')).toBe(pretty({ a: '^1.1.0', b: '^1.0.0', c: '^1.1.0' }));
+    expect(read(state.stageRoot, 'pnpm-lock.yaml')).toBe(lockfile(['a@1.1.0', 'c@1.1.0', 'b@1.0.0']));
   });
 
-  it("keeps the operator's own edit of a manifest that was not added yet", () => {
+  it("keeps the operator's own edit of a merged manifest", () => {
     const { install } = fixture({ manifestBump: true, otherConflict: true });
     const { runtime, calls } = runner();
-    const state = prepare(install, runtime);
+    let state = prepare(install, runtime);
     const edited = pretty({ a: '^1.1.0', b: '^3.0.0', c: '^1.1.0' });
     write(state.stageRoot, 'package.json', edited);
     write(state.stageRoot, 'src/value.ts', 'export const value = "local and new";\n');
     git(state.stageRoot, ['add', 'src/value.ts']);
 
-    expect(() => resumePreparedUpdate(install, state.id, runtime)).toThrow(/must be clean/);
+    state = resumePreparedUpdate(install, state.id, runtime);
 
+    expect(state.phase).toBe('conflict');
+    expect(state.lastError).toContain('the stage has changes that are not added (package.json)');
     expect(read(state.stageRoot, 'package.json')).toBe(edited);
-
-    // A half-resolved copy that still has a marker is the operator's too.
-    const half = `${edited}<<<<<<< HEAD\n=======\n>>>>>>> origin/main\n`;
-    write(state.stageRoot, 'package.json', half);
-    expect(() => resumePreparedUpdate(install, state.id, runtime)).toThrow(/must be clean/);
-    expect(read(state.stageRoot, 'package.json')).toBe(half);
     expect(calls).toEqual([]);
+
+    git(state.stageRoot, ['add', 'package.json']);
+    state = resumePreparedUpdate(install, state.id, runtime);
+
+    expect(state.phase).toBe('prepared');
+    expect(read(state.stageRoot, 'package.json')).toBe(edited);
   });
 
   it("does not run the package manager while the operator's own changes are in the stage, and says why", () => {

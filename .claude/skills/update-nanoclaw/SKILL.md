@@ -137,12 +137,12 @@ by hand. With `merge`, `prepare` regenerates them itself when they are the only
 conflicts (listed under `regeneratedLockfiles`): it starts from upstream's
 lockfile, so a version pinned only in the local lockfile, not in
 `package.json`, becomes upstream's. Tell the user. A `package.json` (root or
-`container/agent-runner`) that conflicts only because the install added a
-dependency next to ones upstream bumped is merged the same way, key by key
-(listed under `mergedManifests`); one where both sides changed the same entry
-is left for you. If other files conflict too, resolve and `git add` those,
-leave the lockfiles and any `package.json` the note names alone, and run
-`resume` without committing: it finishes them and commits the merge. With
+`container/agent-runner`) where the install only added or changed its own
+dependencies is merged and staged during `prepare` (listed under
+`mergedManifests`); one where both sides changed the same package, or the
+install changed anything else, is left for you. If other files conflict too,
+resolve and `git add` those, leave the lockfiles alone, and run `resume`
+without committing: it regenerates the lockfiles and commits the merge. With
 `rebase` or `cherry-pick`, check out upstream's copy (`--ours` during a rebase,
 `--theirs` in a cherry-pick), run `pnpm install --lockfile-only` (or
 `bun install --lockfile-only` in `container/agent-runner`), and add it.
