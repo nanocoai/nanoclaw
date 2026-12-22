@@ -23,6 +23,7 @@ Thanks to the community contributors whose fixes are in this beta: @slambert, @p
 ### 🛠️ Fixes
 
 - **A message sent to an agent idle for about 30 minutes no longer goes unanswered.** The idle stop waits for it, and the message is retried if its container stops first. ([#4572](https://github.com/nanocoai/nanoclaw/pull/4572))
+- **A scheduled task set for a fixed time no longer skips the day the clocks go forward.** A daily 09:00 task missed that one day in time zones with daylight saving. `cron-parser` moves to 5.10.7. ([#4644](https://github.com/nanocoai/nanoclaw/pull/4644))
 - **An agent that ends a chat turn without answering is asked once to reply,** unless a newer message is already waiting for it. ([#4568](https://github.com/nanocoai/nanoclaw/pull/4568))
 - **Threaded chats stay in the right thread after `/clear`**, and after a message that arrives while the agent is working. ([#4159](https://github.com/nanocoai/nanoclaw/pull/4159))
 - **In chats where the agent only stores unaddressed messages, `/clear` and `/upload-trace` no longer make it answer them**, and a non-admin's unaddressed `/clear` no longer gets a public "Permission denied" reply. ([#4289](https://github.com/nanocoai/nanoclaw/pull/4289), [#4655](https://github.com/nanocoai/nanoclaw/pull/4655))
@@ -38,6 +39,7 @@ Thanks to the community contributors whose fixes are in this beta: @slambert, @p
 ### 🔒 Security
 
 - **`cross-spawn` moves to 7.1.2 (CVE-2026-137199)** in the host and agent-runner lockfiles. ([#4630](https://github.com/nanocoai/nanoclaw/pull/4630))
+- **Crafted model output can no longer stall a reply for seconds** while NanoClaw strips trailing internal tags from it. ([#4726](https://github.com/nanocoai/nanoclaw/pull/4726))
 
 ### 🔧 For custom installations
 
