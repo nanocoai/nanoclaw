@@ -80,6 +80,18 @@ describe('CodexProvider', () => {
     }
   });
 
+  it('writes the default model when the options carry none', async () => {
+    const previous = codexRuntimeOwnership.contractOwnsRuntimeFiles;
+    codexRuntimeOwnership.contractOwnsRuntimeFiles = false;
+    try {
+      const { runtime, writes } = recordingRuntime();
+      await runQueryToHandshake(new CodexProvider({}, runtime));
+      expect(writes[0][2]).toEqual({ model: 'gpt-6.2-sol', effort: undefined, fastMode: undefined });
+    } finally {
+      codexRuntimeOwnership.contractOwnsRuntimeFiles = previous;
+    }
+  });
+
   it('leaves the runtime files to the contract when its module owns them', async () => {
     const previous = codexRuntimeOwnership.contractOwnsRuntimeFiles;
     codexRuntimeOwnership.contractOwnsRuntimeFiles = true;

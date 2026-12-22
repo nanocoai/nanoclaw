@@ -457,13 +457,17 @@ export function codexExecutionPolicySection(): CodexConfigPlan['executionPolicy'
  * legacy provider path normalizes in its constructor and passes the result
  * through `buildCodexConfigPlan` untouched — both land on the same bytes.
  */
+// Used when neither the group nor the install sets a model, so the Codex
+// catalog's own default cannot change what an unconfigured group runs.
+export const CODEX_DEFAULT_MODEL = 'gpt-6.2-sol';
+
 export function codexInferenceSection(input: {
   model?: string;
   effort?: string;
   speed?: string;
 }): CodexConfigPlan['inference'] {
   return {
-    model: input.model,
+    model: input.model || CODEX_DEFAULT_MODEL,
     effort: normalizeCodexEffort(input.effort),
     fastMode: input.speed === 'fast' || undefined,
   };
