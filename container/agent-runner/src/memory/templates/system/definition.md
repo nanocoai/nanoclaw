@@ -15,8 +15,8 @@ there and move detail into linked pages:
 - `memory/index.md`: 2.5-4K characters. Core Memory holds only durable facts
   relevant in nearly every conversation.
 - `memory/system/definition.md`: at most 3-4K characters.
-- `/workspace/agent/instructions.prepend.md`: at most 12 KB. Behavior, role and
-  persona go here, not in memory.
+- `/workspace/agent/instructions.prepend.md`: at most 12,000 characters. Behavior,
+  role and persona go here, not in memory.
 
 ## Format: Open Knowledge Format (OKF) v0.1
 

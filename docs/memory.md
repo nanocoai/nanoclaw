@@ -59,7 +59,11 @@ everything the index left unused. A file that does not fit is cut, and a notice
 at the top of its section tells the agent to read the full file from disk and
 slim it. A provider whose CLI has a different limit can pass its own budget:
 `renderMemorySection(baseDir, { budgetChars })`, or the second argument of the
-`memory/hook.ts` command.
+`memory/hook.ts` command. A budget under 2,000 characters is raised to 2,000,
+the least that holds the headings and both notices.
+
+A symlink or anything else that is not a regular file is never read: it shows as
+unavailable in the injected section and gets no size notices.
 
 For anything deeper, the agent follows links from the index and reads the files
 directly. This keeps the always-loaded footprint small no matter how large
@@ -84,12 +88,15 @@ truncated. They only decide when the agent hears about it:
   that may still matter. Shrinking the file below 75% re-arms its nudges, and so
   does a new context window. On Claude the nudge arrives right after the tool
   call (`PostToolUse`); for every provider, one still pending goes out with the
-  next prompt. Both share one watchdog, so a nudge is never sent twice.
+  next prompt. Both share one watchdog, so a nudge is never sent twice. Its state
+  is kept in the session's `session_state`, so a restarted container that resumes
+  the conversation still sends a pending nudge and does not repeat a sent one.
 - **At session start.** A file already at or over target gets one line in the
   injected memory section, asking the agent to offer the user a cleanup. It is
   not repeated after tool calls while the file is unchanged.
 
-The code is `container/agent-runner/src/memory/size-watchdog.ts`.
+The code is `size-watchdog.ts` and `context-files.ts` in
+`container/agent-runner/src/memory/`.
 
 ## Portable format (OKF)
 

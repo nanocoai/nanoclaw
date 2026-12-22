@@ -3,8 +3,10 @@ import fs from 'fs';
 import os from 'os';
 import path from 'path';
 
+import { runBun } from '../test-utils/run-bun.js';
+import { formatOverBudgetNotice, inspectContextFiles } from './context-files.js';
 import { ensureMemoryScaffold } from './scaffold.js';
-import { ContextSizeWatchdog, withContextSizeNudge } from './size-watchdog.js';
+import { ContextSizeWatchdog, withContextSizeNudge, type WatchdogStore } from './size-watchdog.js';
 
 let base: string;
 
@@ -20,6 +22,10 @@ const PERSONA = 'instructions.prepend.md';
 
 function write(file: string, chars: number, char = 'x'): void {
   fs.writeFileSync(path.join(base, file), char.repeat(chars));
+}
+
+function startupNotice(dir = base): string | undefined {
+  return formatOverBudgetNotice(inspectContextFiles(dir));
 }
 
 describe('ContextSizeWatchdog', () => {
@@ -56,8 +62,8 @@ describe('ContextSizeWatchdog', () => {
     write(PERSONA, 100);
     const watchdog = new ContextSizeWatchdog(base);
 
-    expect(watchdog.startupOverBudgetNotice()).toContain(INDEX);
-    expect(watchdog.startupOverBudgetNotice()).not.toContain(PERSONA);
+    expect(startupNotice()).toContain(INDEX);
+    expect(startupNotice()).not.toContain(PERSONA);
     expect(watchdog.checkAfterActivity()).toBeUndefined();
 
     // Slimming it down is not growth, even while it is still over target.
@@ -86,7 +92,6 @@ describe('ContextSizeWatchdog', () => {
     watchdog.checkAfterActivity();
 
     watchdog.reset();
-    expect(watchdog.startupOverBudgetNotice()).toContain(INDEX);
     expect(watchdog.checkAfterActivity()).toBeUndefined();
     write(INDEX, 4_600);
     expect(watchdog.checkAfterActivity()).toBeDefined();
@@ -108,15 +113,61 @@ describe('ContextSizeWatchdog', () => {
   });
 
   it('ignores missing files and a missing workspace', () => {
-    const watchdog = new ContextSizeWatchdog(path.join(base, 'nowhere'));
-    expect(watchdog.startupOverBudgetNotice()).toBeUndefined();
-    expect(watchdog.checkAfterActivity()).toBeUndefined();
+    const nowhere = path.join(base, 'nowhere');
+    expect(startupNotice(nowhere)).toBeUndefined();
+    expect(new ContextSizeWatchdog(nowhere).checkAfterActivity()).toBeUndefined();
+  });
+
+  it('never blocks on, follows or counts anything but a regular file', async () => {
+    const outside = path.join(base, 'outside.md');
+    fs.writeFileSync(outside, 'x'.repeat(20_000));
+    fs.symlinkSync(outside, path.join(base, INDEX));
+    fs.mkdirSync(path.join(base, 'memory/system/definition.md'));
+    expect(await Bun.spawn(['mkfifo', path.join(base, PERSONA)]).exited).toBe(0);
+
+    // A blocking open would freeze this process past any test timeout, so the
+    // look happens in a child that can be killed.
+    const script = `
+      const { ContextSizeWatchdog } = await import(${JSON.stringify(path.join(import.meta.dir, 'size-watchdog.ts'))});
+      const { renderMemorySection } = await import(${JSON.stringify(path.join(import.meta.dir, 'context.ts'))});
+      const base = ${JSON.stringify(base)};
+      const nudge = new ContextSizeWatchdog(base).checkAfterActivity() ?? null;
+      console.log(JSON.stringify({ nudge, section: renderMemorySection(base) }));`;
+    const proc = await runBun(['-e', script], '');
+
+    expect(proc.exitCode).toBe(0);
+    const { nudge, section } = JSON.parse(proc.stdout);
+    expect(nudge).toBeNull();
+    expect(section.match(/unavailable during this hook invocation/g)).toHaveLength(2);
+    expect(section).not.toContain('Over target size');
+  });
+
+  it('reads only the start of a runaway file, and still reports it', () => {
+    const watchdog = new ContextSizeWatchdog(base);
+    // Sparse: 8 GB on paper, more than one read call can return.
+    fs.writeFileSync(path.join(base, INDEX), '');
+    fs.truncateSync(path.join(base, INDEX), 8 * 1024 ** 3);
+
+    expect(watchdog.checkAfterActivity()).toContain('8,589,934,592 of 4,000');
+    expect(startupNotice()).toContain(INDEX);
   });
 
   it('stays quiet on a freshly scaffolded workspace', () => {
     ensureMemoryScaffold(base);
-    const watchdog = new ContextSizeWatchdog(base);
-    expect(watchdog.startupOverBudgetNotice()).toBeUndefined();
+    expect(startupNotice()).toBeUndefined();
+    expect(new ContextSizeWatchdog(base).checkAfterActivity()).toBeUndefined();
+  });
+
+  it('keeps nudging from memory when its state cannot be saved or read back', () => {
+    const store: WatchdogStore = {
+      load: () => '{torn',
+      save: () => {
+        throw new Error('disk full');
+      },
+    };
+    const watchdog = new ContextSizeWatchdog(base, store);
+    write(INDEX, 3_500);
+    expect(watchdog.checkAfterActivity()).toBeDefined();
     expect(watchdog.checkAfterActivity()).toBeUndefined();
   });
 });

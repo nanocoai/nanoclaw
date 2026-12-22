@@ -5,6 +5,7 @@ import path from 'node:path';
 
 import { getUndeliveredMessages } from '../db/messages-out.js';
 import { closeSessionDb, getInboundDb, initTestSessionDb } from '../mailbox/sqlite/connection.js';
+import { ContextSizeWatchdog } from '../memory/size-watchdog.js';
 import { processQuery } from '../poll-loop.js';
 import { HISTORY_REFUSED_NOTICE, RESUME_REJECTED_NOTICE, SAFEGUARD_REFUSAL_NOTICE } from './claude-refusal.js';
 import type { AgentProvider } from './types.js';
@@ -102,8 +103,8 @@ function newProvider(model?: string): AgentProvider {
   return provider;
 }
 
-async function drain(provider: AgentProvider, continuation?: string) {
-  const query = provider.query({ prompt: 'hi', cwd: tmp, continuation });
+async function drain(provider: AgentProvider, continuation?: string, contextSizeWatchdog?: ContextSizeWatchdog) {
+  const query = provider.query({ prompt: 'hi', cwd: tmp, continuation, contextSizeWatchdog });
   const events: Array<{ type: string; [k: string]: unknown }> = [];
   for await (const e of query.events) events.push(e as (typeof events)[0]);
   return { query, results: events.filter((e) => e.type === 'result') };
@@ -198,12 +199,19 @@ it.each([
 ])('starts a fresh session when %s', async (_label, withEvent, transcriptHasUuid) => {
   writeTranscript(transcriptHasUuid ? [{ uuid: REFUSED_USER, parentUuid: KEPT_ENTRY }] : []);
   const provider = newProvider();
+  const growPersona = (chars: number) => fs.writeFileSync(path.join(tmp, 'instructions.prepend.md'), 'x'.repeat(chars));
+  const watchdog = new ContextSizeWatchdog(tmp);
+  growPersona(9_500);
+  expect(watchdog.checkAfterActivity()).toBeDefined();
   scripts.push(refusedTurn(withEvent));
-  await drain(provider, SESSION);
-  await drain(provider, SESSION);
+  await drain(provider, SESSION, watchdog);
+  await drain(provider, SESSION, watchdog);
 
   expect(calls[1].resume).toBeUndefined();
   expect(calls[1].resumeSessionAt).toBeUndefined();
+  // The new context window never saw the earlier nudge, so growth earns one again.
+  growPersona(9_600);
+  expect(watchdog.checkAfterActivity()).toBeDefined();
 });
 
 it('keeps the rewind across a container restart', async () => {

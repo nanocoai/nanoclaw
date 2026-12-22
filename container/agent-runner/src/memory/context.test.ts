@@ -4,6 +4,7 @@ import path from 'path';
 
 import {
   MEMORY_HOOK_BUDGET_CHARS,
+  MEMORY_HOOK_MIN_BUDGET_CHARS,
   MEMORY_INDEX_CAP_CHARS,
   MEMORY_TRUNCATION_MARKER,
   renderMemorySection,
@@ -82,10 +83,22 @@ describe('renderMemorySection', () => {
 
     expect(renderMemorySection(BASE, { budgetChars: 20_000 })).toContain('d'.repeat(11_000));
 
-    const small = renderMemorySection(BASE, { budgetChars: 3_000 });
-    expect(small.length).toBeLessThanOrEqual(3_000);
-    expect(sections(small).index.startsWith(MEMORY_TRUNCATION_MARKER)).toBe(true);
-    expect(sections(small).definition.startsWith(MEMORY_TRUNCATION_MARKER)).toBe(true);
+    // Below the minimum there is no room for both notices, so it is raised.
+    fs.writeFileSync(path.join(BASE, 'instructions.prepend.md'), 'p'.repeat(13_000));
+    for (const budgetChars of [3_000, MEMORY_HOOK_MIN_BUDGET_CHARS, 1]) {
+      const small = renderMemorySection(BASE, { budgetChars });
+      expect(small.length).toBeLessThanOrEqual(Math.max(budgetChars, MEMORY_HOOK_MIN_BUDGET_CHARS));
+      expect(sections(small).index).toContain('index.md in full from disk');
+      expect(sections(small).definition).toContain('definition.md in full from disk');
+    }
+  });
+
+  it('marks a file too large to read whole as cut, even when the budget has room', () => {
+    writeMemoryTree('# Index', 'd'.repeat(300_000));
+
+    const { definition } = sections(renderMemorySection(BASE, { budgetChars: 400_000 }));
+
+    expect(definition.startsWith(`${MEMORY_TRUNCATION_MARKER} only the start of this 300,000-char file`)).toBe(true);
   });
 
   it('never splits a surrogate pair, wherever the cut lands', () => {

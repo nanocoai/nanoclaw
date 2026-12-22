@@ -1,21 +1,7 @@
 import fs from 'fs';
 import path from 'path';
 
-interface WatchedFile {
-  /** Relative to the agent workspace. */
-  readonly path: string;
-  readonly targetChars: number;
-}
-
-/**
- * Agent-writable files that reach every new context window. Targets are soft:
- * crossing one only produces a nudge, never a cut.
- */
-export const WATCHED_CONTEXT_FILES: readonly WatchedFile[] = [
-  { path: 'memory/index.md', targetChars: 4_000 },
-  { path: 'memory/system/definition.md', targetChars: 4_000 },
-  { path: 'instructions.prepend.md', targetChars: 12_000 },
-];
+import { formatSize, readContextFile, WATCHED_CONTEXT_FILES } from './context-files.js';
 
 const SOFT_NUDGE_RATIO = 0.75;
 
@@ -30,11 +16,17 @@ interface FileState {
   chars: number;
 }
 
-interface WatchEntry {
-  readonly file: WatchedFile;
-  state: FileState;
+interface WatchState {
+  /** The file as of the last check: growth is measured from here. */
+  seen: FileState;
   /** Highest nudge already sent; cleared when the file shrinks below 75%. */
   nudged: 'none' | 'soft' | 'target';
+}
+
+/** Where the watchdog keeps its state, as an opaque string, between containers. */
+export interface WatchdogStore {
+  load(): string | undefined;
+  save(state: string): void;
 }
 
 const MISSING: FileState = { size: -1, mtimeMs: -1, chars: 0 };
@@ -43,70 +35,95 @@ const MISSING: FileState = { size: -1, mtimeMs: -1, chars: 0 };
  * Tells the agent once when a context file it is growing nears its target
  * (75%), and once when it reaches it. One instance covers one agent session:
  * every surface that can deliver a nudge shares it, so none is sent twice.
+ * With a store, a restarted container that resumes the session picks up where
+ * the last one stopped: a pending nudge still goes out, a sent one does not
+ * repeat.
  */
 export class ContextSizeWatchdog {
-  private readonly files: WatchEntry[];
-  private startupNotice: string | undefined;
+  private states: Record<string, WatchState>;
+  private saved: string | undefined;
 
-  constructor(private readonly baseDir = '/workspace/agent') {
-    this.files = WATCHED_CONTEXT_FILES.map((file) => ({ file, state: MISSING, nudged: 'none' }));
-    this.reset();
+  constructor(
+    private readonly baseDir = '/workspace/agent',
+    private readonly store?: WatchdogStore,
+  ) {
+    this.saved = store?.load();
+    this.states = { ...this.baseline(), ...parseStates(this.saved) };
+    this.save();
   }
 
   /** Start over for a new context window: current sizes become the baseline. */
   reset(): void {
-    for (const entry of this.files) {
-      entry.state = this.observe(entry.file, entry.state);
-      entry.nudged = 'none';
-    }
-    const over = this.files.filter(({ file, state }) => state.chars >= file.targetChars);
-    this.startupNotice =
-      over.length > 0
-        ? `Over target size: ${over.map(({ file, state }) => `${file.path} (${formatSize(state, file)})`).join(', ')}. ` +
-          "After the user's current request, offer to slim down together; remove nothing substantive without asking."
-        : undefined;
-  }
-
-  /** Files that were already at or over target when this context window began. */
-  startupOverBudgetNotice(): string | undefined {
-    return this.startupNotice;
+    this.states = this.baseline();
+    this.save();
   }
 
   /** A nudge for files that grew across a threshold since the last check. */
   checkAfterActivity(): string | undefined {
     const lines: string[] = [];
-    for (const entry of this.files) {
-      const { file } = entry;
-      const previous = entry.state;
-      entry.state = this.observe(file, previous);
-      const { chars } = entry.state;
+    for (const { path: name, targetChars } of WATCHED_CONTEXT_FILES) {
+      const state = this.states[name];
+      const previousChars = state.seen.chars;
+      state.seen = this.observe(name, state.seen);
+      const { chars } = state.seen;
 
-      if (chars < file.targetChars * SOFT_NUDGE_RATIO) {
-        entry.nudged = 'none';
+      if (chars < targetChars * SOFT_NUDGE_RATIO) {
+        state.nudged = 'none';
         continue;
       }
-      if (chars <= previous.chars) continue;
+      if (chars <= previousChars) continue;
 
-      const level = chars >= file.targetChars ? 'target' : 'soft';
-      if (entry.nudged === 'target' || entry.nudged === level) continue;
-      entry.nudged = level;
+      const level = chars >= targetChars ? 'target' : 'soft';
+      if (state.nudged === 'target' || state.nudged === level) continue;
+      state.nudged = level;
       const status = level === 'target' ? 'has reached its target size' : 'is nearing its target size';
-      lines.push(`${path.join(this.baseDir, file.path)} ${status}: ${formatSize(entry.state, file)}.`);
+      lines.push(`${path.join(this.baseDir, name)} ${status}: ${formatSize(chars, targetChars)}.`);
     }
+    this.save();
     return lines.length > 0 ? [...lines, NUDGE_GUIDANCE].join('\n') : undefined;
   }
 
+  private baseline(): Record<string, WatchState> {
+    return Object.fromEntries(
+      WATCHED_CONTEXT_FILES.map((file) => [file.path, { seen: this.observe(file.path, MISSING), nudged: 'none' }]),
+    );
+  }
+
   /** Runs after every tool call, so unchanged files cost only a stat. */
-  private observe(file: WatchedFile, previous: FileState): FileState {
-    const filePath = path.join(this.baseDir, file.path);
+  private observe(name: string, previous: FileState): FileState {
+    const filePath = path.join(this.baseDir, name);
     try {
-      const { size, mtimeMs } = fs.statSync(filePath);
+      const { size, mtimeMs } = fs.lstatSync(filePath);
       if (size === previous.size && mtimeMs === previous.mtimeMs) return previous;
-      return { size, mtimeMs, chars: fs.readFileSync(filePath, 'utf-8').length };
+      const file = readContextFile(filePath);
+      return file ? { size, mtimeMs, chars: file.chars } : previous;
     } catch (err) {
       // Anything but a missing file says nothing about its size.
       return (err as NodeJS.ErrnoException).code === 'ENOENT' ? MISSING : previous;
     }
+  }
+
+  private save(): void {
+    if (!this.store) return;
+    const next = JSON.stringify(this.states);
+    if (next === this.saved) return;
+    try {
+      this.store.save(next);
+      this.saved = next;
+    } catch (err) {
+      // A turn must not fail over this. Memory still covers this container,
+      // and the next check tries again.
+      console.error(`[size-watchdog] Could not save state: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+}
+
+function parseStates(saved: string | undefined): Record<string, WatchState> {
+  if (!saved) return {};
+  try {
+    return JSON.parse(saved) as Record<string, WatchState>;
+  } catch {
+    return {};
   }
 }
 
@@ -119,8 +136,4 @@ export function withContextSizeNudge(prompt: string, watchdog: ContextSizeWatchd
   if (!watchdog || prompt.startsWith('/')) return prompt;
   const nudge = watchdog.checkAfterActivity();
   return nudge ? `${prompt}\n\n<system>${nudge}</system>` : prompt;
-}
-
-function formatSize(state: FileState, file: WatchedFile): string {
-  return `${state.chars.toLocaleString('en-US')} of ${file.targetChars.toLocaleString('en-US')} target chars`;
 }

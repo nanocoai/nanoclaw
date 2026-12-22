@@ -9,6 +9,7 @@
  * on file and resumes cleanly if the user flips back.
  */
 import { getAgentMailbox } from '../mailbox/index.js';
+import type { WatchdogStore } from '../memory/size-watchdog.js';
 
 const LEGACY_KEY = 'sdk_session_id';
 
@@ -70,6 +71,15 @@ export function setContinuation(providerName: string, id: string): void {
 
 export function clearContinuation(providerName: string): void {
   deleteValue(continuationKey(providerName));
+}
+
+/**
+ * What the context size watchdog saw and sent in this provider's conversation,
+ * so a container that resumes it neither drops nor repeats a nudge.
+ */
+export function contextSizeStore(providerName: string): WatchdogStore {
+  const key = `context_sizes:${providerName.toLowerCase()}`;
+  return { load: () => getValue(key), save: (state) => setValue(key, state) };
 }
 
 /**

@@ -1,7 +1,12 @@
-import fs from 'fs';
 import path from 'path';
 
-import { ContextSizeWatchdog } from './size-watchdog.js';
+import {
+  formatOverBudgetNotice,
+  inspectContextFiles,
+  MEMORY_DEFINITION_FILE,
+  MEMORY_INDEX_FILE,
+  type ContextFile,
+} from './context-files.js';
 
 /**
  * Ceiling for the whole rendered section. Claude Code replaces a SessionStart
@@ -9,12 +14,14 @@ import { ContextSizeWatchdog } from './size-watchdog.js';
  * the index and the entire definition.
  */
 export const MEMORY_HOOK_BUDGET_CHARS = 9_800;
+/** Room for the headings and both truncation notices; a smaller override is raised to this. */
+export const MEMORY_HOOK_MIN_BUDGET_CHARS = 2_000;
 /** The index is placed first, up to this; the definition gets all that is left. */
 export const MEMORY_INDEX_CAP_CHARS = 5_500;
 export const MEMORY_TRUNCATION_MARKER = '[TRUNCATED:';
 
 export interface MemorySectionOptions {
-  /** Total output ceiling, for a CLI whose hook limit differs from Claude's. */
+  /** Total output ceiling, for a CLI whose hook limit differs from Claude's. At least `MEMORY_HOOK_MIN_BUDGET_CHARS`. */
   budgetChars?: number;
 }
 
@@ -23,12 +30,13 @@ export interface MemorySectionOptions {
  * composers never read agent-controlled memory.
  */
 export function renderMemorySection(baseDir = '/workspace/agent', options: MemorySectionOptions = {}): string {
-  const budget = options.budgetChars ?? MEMORY_HOOK_BUDGET_CHARS;
-  const indexPath = path.join(baseDir, 'memory', 'index.md');
-  const definitionPath = path.join(baseDir, 'memory', 'system', 'definition.md');
-  const index = readMemoryFile(indexPath);
-  const definition = readMemoryFile(definitionPath);
-  const overBudget = new ContextSizeWatchdog(baseDir).startupOverBudgetNotice();
+  const budget = Math.max(options.budgetChars ?? MEMORY_HOOK_BUDGET_CHARS, MEMORY_HOOK_MIN_BUDGET_CHARS);
+  const files = inspectContextFiles(baseDir);
+  const section = (name: string): MemoryText =>
+    memoryText(path.join(baseDir, name), files.find((file) => file.path === name)?.file);
+  const index = section(MEMORY_INDEX_FILE);
+  const definition = section(MEMORY_DEFINITION_FILE);
+  const overBudget = formatOverBudgetNotice(files);
 
   const compose = (indexText: string, definitionText: string): string =>
     [
@@ -52,33 +60,33 @@ export function renderMemorySection(baseDir = '/workspace/agent', options: Memor
     ].join('\n');
 
   const room = budget - compose('', '').length;
-  // Under a small override, still leave the definition its pointer to disk.
-  const definitionFloor = Math.min(definition.length, truncationNotice(definitionPath, definition).length);
-  const indexText = fitToRoom(index, indexPath, Math.min(MEMORY_INDEX_CAP_CHARS, room - definitionFloor));
-  const definitionText = fitToRoom(definition, definitionPath, room - indexText.length);
-  return sliceChars(compose(indexText, definitionText), budget);
+  // Whatever the index takes, leave the definition its pointer to disk.
+  const definitionFloor = Math.min(definition.text.length, definition.notice.length);
+  const indexText = fitToRoom(index, Math.min(MEMORY_INDEX_CAP_CHARS, room - definitionFloor));
+  return compose(indexText, fitToRoom(definition, room - indexText.length));
 }
 
-function readMemoryFile(filePath: string): string {
-  try {
-    return fs.readFileSync(filePath, 'utf-8').trim();
-  } catch {
-    return '(unavailable during this hook invocation)';
-  }
+interface MemoryText {
+  readonly text: string;
+  readonly complete: boolean;
+  /** Put in front of the text when not all of it can be shown. */
+  readonly notice: string;
+}
+
+function memoryText(filePath: string, file: ContextFile | undefined): MemoryText {
+  if (!file) return { text: '(unavailable during this hook invocation)', complete: true, notice: '' };
+  return {
+    text: file.content.trim(),
+    complete: file.complete,
+    notice:
+      `${MEMORY_TRUNCATION_MARKER} only the start of this ${file.chars.toLocaleString('en-US')}-char file is below. ` +
+      `Read ${filePath} in full from disk, then slim it and move detail into linked memory files.]`,
+  };
 }
 
 /** The notice goes first: a cut file's end is where an agent is least likely to look. */
-function fitToRoom(content: string, filePath: string, room: number): string {
-  if (content.length <= room) return content;
-  const notice = truncationNotice(filePath, content);
-  return sliceChars(`${notice}\n${content}`, Math.max(room, notice.length));
-}
-
-function truncationNotice(filePath: string, content: string): string {
-  return (
-    `${MEMORY_TRUNCATION_MARKER} only the start of this ${content.length.toLocaleString('en-US')}-char file is below. ` +
-    `Read ${filePath} in full from disk, then slim it and move detail into linked memory files.]`
-  );
+function fitToRoom({ text, complete, notice }: MemoryText, room: number): string {
+  return complete && text.length <= room ? text : sliceChars(`${notice}\n${text}`, room);
 }
 
 /** Slice without leaving half of a surrogate pair at the end. */

@@ -337,6 +337,7 @@ export class ClaudeProvider implements AgentProvider {
       } else {
         log(`Safeguard refusal recovery: starting a fresh session (${plan.reason})`);
         resume = undefined;
+        input.contextSizeWatchdog?.reset();
       }
     }
 

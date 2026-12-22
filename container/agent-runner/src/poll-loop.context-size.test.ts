@@ -134,6 +134,43 @@ it('puts a pending nudge on the next prompt, once, for a provider without a tool
   expect(exchanges.some((exchange) => exchange.prompt.includes('target size'))).toBe(false);
 }, 15_000);
 
+it('carries a pending nudge into a restarted container, and does not repeat it in the next one', async () => {
+  const prompts: string[] = [];
+  // One container: answers one message, grows the index after its last check, idles out.
+  const runContainer = (id: string, growTo: number) => {
+    controller = new AbortController();
+    insertMessage(id);
+    return run(
+      {
+        registerMemorySessionHook: () => {},
+        isSessionInvalid: () => false,
+        query: (input) => {
+          prompts.push(input.prompt);
+          return {
+            push: () => {},
+            end: () => {},
+            abort: () => {},
+            events: (async function* () {
+              yield { type: 'init' as const, continuation: 'session-1' };
+              yield { type: 'text' as const, text: REPLY };
+              yield { type: 'result' as const, text: REPLY };
+              growIndex(growTo);
+              controller.abort();
+            })(),
+          };
+        },
+      },
+      'mock',
+    );
+  };
+
+  await runContainer('one', 3_200);
+  await runContainer('two', 3_400);
+  await runContainer('three', 3_400);
+
+  expect(prompts.map((p) => p.includes(NUDGE))).toEqual([false, true, false]);
+}, 15_000);
+
 it("delivers from Claude's PostToolUse to the main agent, and not again on the next prompt", async () => {
   const prompts: string[] = [];
   const hookContexts: Array<string | undefined> = [];

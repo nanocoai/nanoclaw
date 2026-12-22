@@ -15,6 +15,7 @@ import {
   clearContinuation,
   getContinuation,
   clearCurrentReplyRoute,
+  contextSizeStore,
   migrateLegacyContinuation,
   setContinuation,
   setCurrentReplyRoute,
@@ -124,7 +125,7 @@ export async function runPollLoop(config: PollLoopConfig): Promise<void> {
   // Same for the reply stamp a killed container left behind (see session-state.ts).
   clearCurrentReplyRoute();
 
-  const contextSizeWatchdog = new ContextSizeWatchdog(config.cwd);
+  const contextSizeWatchdog = new ContextSizeWatchdog(config.cwd, contextSizeStore(config.providerName));
 
   let pollCount = 0;
   let isFirstPoll = true;
