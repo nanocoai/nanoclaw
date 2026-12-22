@@ -92,9 +92,9 @@ const MANUAL_STEPS =
   'git add it, commit, then resume. Never merge a lockfile by hand.';
 
 /**
- * Resolve and stage each conflicted manifest where the install only changed
- * its own dependencies: one a skill added sorts next to ones upstream bumped,
- * which git reads as one changed block. Returns the manifests it staged.
+ * Resolve and stage each conflicted manifest where the install only added
+ * dependencies: one a skill added sorts next to ones upstream bumped, which
+ * git reads as one changed block. Returns the manifests it staged.
  */
 export function stageMergedManifests(runner: CommandRunner, root: string): string[] {
   if (!runner.tryRun('git', ['rev-parse', '-q', '--verify', 'MERGE_HEAD'], root).ok) return [];
@@ -116,9 +116,9 @@ export function stageMergedManifests(runner: CommandRunner, root: string): strin
  * Finish a merge whose only conflicts are lockfiles: take upstream's copy (it
  * carries upstream's lockfile-only security bumps), let the package manager add
  * back local dependencies from the merged manifest, and commit. The lockfile
- * beside each of `manifests` (merged by stageMergedManifests) is regenerated
- * too, from git's merge of it. A failure before the commit puts the lockfile
- * conflict back as git left it.
+ * beside each of `manifests` (merged by stageMergedManifests) is handled the
+ * same way even when git merged it cleanly. A failure before the commit puts
+ * the conflict back as git left it.
  */
 export function resolveLockfileConflicts(
   runner: CommandRunner,
@@ -130,16 +130,13 @@ export function resolveLockfileConflicts(
   const conflicted = unmerged.filter(isLockfile);
   // A `git add` with markers still in a lockfile drops it from the list above,
   // but upstream's copy fixes it the same way.
-  const upstream = [...conflicted, ...markedLockfiles(runner, root).filter((file) => !conflicted.includes(file))];
-  // A lockfile git merged cleanly can still miss what its merged manifest asks for.
   const beside = Object.keys(LOCKFILES).filter(
     (file) =>
-      !upstream.includes(file) &&
       manifests.includes(path.posix.join(LOCKFILES[file].dir, 'package.json')) &&
-      runner.tryRun('git', ['ls-files', '--error-unmatch', '--', file], root).ok,
+      runner.tryRun('git', ['cat-file', '-e', `MERGE_HEAD:${file}`], root).ok,
   );
-  const files = [...upstream, ...beside];
-  if (files.length === 0 && (manifests.length === 0 || unmerged.length > 0)) return { kind: 'none' };
+  const files = [...new Set([...conflicted, ...markedLockfiles(runner, root), ...beside])];
+  if (files.length === 0) return { kind: 'none' };
   if (conflicted.length < unmerged.length) return { kind: 'mixed', files };
 
   // The clean check refuses anything else anyway, and starting clean means
@@ -159,29 +156,23 @@ export function resolveLockfileConflicts(
     const stray = otherChanges(runner, root, files);
     if (stray.modified.length > 0) runner.tryRun('git', ['checkout', '--', ...stray.modified], root);
     for (const file of stray.untracked) fs.rmSync(path.join(root, file), { force: true });
-    if (upstream.length > 0) runner.tryRun('git', ['checkout', '-m', '--', ...upstream], root);
-    if (beside.length > 0) runner.tryRun('git', ['checkout', '--', ...beside], root);
+    runner.tryRun('git', ['checkout', '-m', '--', ...files], root);
     return {
       kind: 'failed',
       files,
-      message:
-        manifests.length > 0
-          ? `Merged the dependencies in ${manifests.join(', ')}, but regenerating ${files.join(', ')} failed: ${reason}\n${MANUAL_STEPS}`
-          : `Only lockfiles conflicted (${files.join(', ')}), but regenerating them failed: ${reason}\n${MANUAL_STEPS}`,
+      message: `Only lockfiles conflicted (${files.join(', ')}), but regenerating them failed: ${reason}\n${MANUAL_STEPS}`,
     };
   };
 
   try {
     // Worktree only: the index keeps the conflict (or the marked copy), so a
     // run killed midway is still found and retried by the next resume.
-    for (const file of upstream) {
+    for (const file of files) {
       const theirs = conflicted.includes(file)
         ? runner.tryRun('git', ['checkout', '--theirs', '--', file], root)
         : runner.tryRun('git', ['restore', '--source=MERGE_HEAD', '--worktree', '--', file], root);
       if (!theirs.ok) return fail(`upstream has no ${file} to start from: ${tail(theirs.stdout)}`);
     }
-    // A run killed midway may have left its own half-written copy.
-    if (beside.length > 0) runner.run('git', ['checkout', '--', ...beside], root);
     for (const file of files) {
       let command: [string, string[]];
       try {
@@ -199,7 +190,7 @@ export function resolveLockfileConflicts(
     const what = [...stray.modified, ...stray.untracked, ...(indexChanged ? ['the git index'] : [])];
     if (what.length > 0) return fail(`it also changed ${what.join(', ')}`);
 
-    if (files.length > 0) runner.run('git', ['add', '--', ...files], root);
+    runner.run('git', ['add', '--', ...files], root);
     const marked = markedLockfiles(runner, root);
     if (marked.length > 0) return fail(`${marked.join(', ')} still has conflict markers`);
     const committed = runner.tryRun('git', ['commit', '--no-edit'], root);

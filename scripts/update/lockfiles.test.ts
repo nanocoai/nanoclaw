@@ -434,9 +434,7 @@ describe('update lockfile conflicts', () => {
     let state = prepare(install, runner({ failRegenerate: true }).runtime);
 
     expect(state.phase).toBe('conflict');
-    expect(state.lastError).toContain(
-      'Merged the dependencies in package.json, but regenerating pnpm-lock.yaml failed',
-    );
+    expect(state.lastError).toContain('Only lockfiles conflicted (pnpm-lock.yaml), but regenerating them failed');
     expect(unmerged(state.stageRoot)).toEqual(['pnpm-lock.yaml']);
     expect(read(state.stageRoot, 'package.json')).toBe(merged);
 
@@ -465,29 +463,6 @@ describe('update lockfile conflicts', () => {
     expect(state.phase).toBe('prepared');
     expect(read(state.stageRoot, 'package.json')).toBe(pretty({ a: '^1.1.0', b: '^1.0.0', c: '^1.1.0' }));
     expect(read(state.stageRoot, 'pnpm-lock.yaml')).toBe(lockfile(['a@1.1.0', 'c@1.1.0', 'b@1.0.0']));
-  });
-
-  it("keeps the operator's own edit of a merged manifest", () => {
-    const { install } = fixture({ manifestBump: true, otherConflict: true });
-    const { runtime, calls } = runner();
-    let state = prepare(install, runtime);
-    const edited = pretty({ a: '^1.1.0', b: '^3.0.0', c: '^1.1.0' });
-    write(state.stageRoot, 'package.json', edited);
-    write(state.stageRoot, 'src/value.ts', 'export const value = "local and new";\n');
-    git(state.stageRoot, ['add', 'src/value.ts']);
-
-    state = resumePreparedUpdate(install, state.id, runtime);
-
-    expect(state.phase).toBe('conflict');
-    expect(state.lastError).toContain('the stage has changes that are not added (package.json)');
-    expect(read(state.stageRoot, 'package.json')).toBe(edited);
-    expect(calls).toEqual([]);
-
-    git(state.stageRoot, ['add', 'package.json']);
-    state = resumePreparedUpdate(install, state.id, runtime);
-
-    expect(state.phase).toBe('prepared');
-    expect(read(state.stageRoot, 'package.json')).toBe(edited);
   });
 
   it("does not run the package manager while the operator's own changes are in the stage, and says why", () => {
