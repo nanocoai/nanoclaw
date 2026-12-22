@@ -44,6 +44,7 @@ function commit(root: string, message: string): void {
 
 const manifest = (deps: string[]) =>
   `${JSON.stringify({ name: 'x', dependencies: Object.fromEntries(deps.map((d) => [d, '^1.0.0'])) })}\n`;
+const pretty = (deps: Record<string, string>) => `${JSON.stringify({ name: 'x', dependencies: deps }, null, 2)}\n`;
 const lockfile = (entries: string[]) =>
   `lockfileVersion: '9.0'\n\npackages:\n${entries.map((e) => `  ${e}: {}\n`).join('')}`;
 
@@ -53,18 +54,30 @@ const lockfile = (entries: string[]) =>
  * Git cannot merge the two, though the manifests merge cleanly.
  */
 function fixture(
-  options: { bun?: boolean; markerSize?: { base?: number; upstream?: number }; otherConflict?: boolean } = {},
+  options: {
+    bun?: boolean;
+    /** Upstream also bumps `a` and `c` in the manifest, on the lines around the install's `b`. */
+    manifestBump?: boolean;
+    /** The install pins `c` to its own version as well. */
+    manifestClash?: boolean;
+    markerSize?: { base?: number; upstream?: number };
+    otherConflict?: boolean;
+  } = {},
 ): { install: string } {
   const attributes = (size: number) => `pnpm-lock.yaml conflict-marker-size=${size}\n`;
   const seed = temp('lockfile-seed-');
   git(seed, ['init', '-q', '-b', 'main']);
-  write(seed, 'package.json', manifest(['a', 'c']));
+  write(seed, 'package.json', options.manifestBump ? pretty({ a: '^1.0.0', c: '^1.0.0' }) : manifest(['a', 'c']));
   write(seed, 'pnpm-lock.yaml', lockfile(['a@1.0.0', 'c@1.0.0']));
   write(seed, 'src/value.ts', 'export const value = "old";\n');
   if (options.markerSize?.base) write(seed, '.gitattributes', attributes(options.markerSize.base));
   if (options.bun) {
     write(seed, 'container/Dockerfile', 'ARG BUN_VERSION=1.4.4\n');
-    write(seed, 'container/agent-runner/package.json', manifest(['a', 'c']));
+    write(
+      seed,
+      'container/agent-runner/package.json',
+      options.manifestBump ? pretty({ a: '^1.0.0', c: '^1.0.0' }) : manifest(['a', 'c']),
+    );
     write(seed, 'container/agent-runner/bun.lock', lockfile(['a@1.0.0', 'c@1.0.0']));
   }
   commit(seed, 'base');
@@ -73,6 +86,10 @@ function fixture(
 
   write(seed, 'pnpm-lock.yaml', lockfile(['a@1.0.0', 'c@1.0.1']));
   if (options.bun) write(seed, 'container/agent-runner/bun.lock', lockfile(['a@1.0.0', 'c@1.0.1']));
+  if (options.manifestBump) {
+    write(seed, 'package.json', pretty({ a: '^1.1.0', c: '^1.1.0' }));
+    if (options.bun) write(seed, 'container/agent-runner/package.json', pretty({ a: '^1.1.0', c: '^1.1.0' }));
+  }
   write(seed, 'src/value.ts', 'export const value = "new";\n');
   if (options.markerSize?.upstream) write(seed, '.gitattributes', attributes(options.markerSize.upstream));
   commit(seed, 'upstream bump');
@@ -84,10 +101,13 @@ function fixture(
   git(install, ['config', 'user.name', 'Test']);
   git(install, ['config', 'user.email', 'test@example.com']);
   git(install, ['config', 'commit.gpgsign', 'false']);
-  write(install, 'package.json', manifest(['a', 'b', 'c']));
+  const local = options.manifestBump
+    ? pretty({ a: '^1.0.0', b: '^1.0.0', c: options.manifestClash ? '^2.0.0' : '^1.0.0' })
+    : manifest(['a', 'b', 'c']);
+  write(install, 'package.json', local);
   write(install, 'pnpm-lock.yaml', lockfile(['a@1.0.0', 'b@1.0.0', 'c@1.0.0']));
   if (options.bun) {
-    write(install, 'container/agent-runner/package.json', manifest(['a', 'b', 'c']));
+    write(install, 'container/agent-runner/package.json', local);
     write(install, 'container/agent-runner/bun.lock', lockfile(['a@1.0.0', 'b@1.0.0', 'c@1.0.0']));
   }
   if (options.otherConflict) write(install, 'src/value.ts', 'export const value = "local";\n');
@@ -324,6 +344,107 @@ describe('update lockfile conflicts', () => {
     expect(state.phase).toBe('prepared');
     expect(git(state.stageRoot, ['ls-files', 'staged.txt', 'stray.txt'])).toBe('');
     expect(read(state.stageRoot, 'src/value.ts')).toContain('"new"');
+  });
+
+  it('merges a manifest where the install added a dependency next to ones upstream bumped', () => {
+    const { install } = fixture({ bun: true, manifestBump: true });
+    const { runtime, calls } = runner({ hostBun: '1.4.4' });
+
+    const state = prepare(install, runtime);
+
+    expect(state.phase).toBe('prepared');
+    expect(state.mergedManifests).toEqual(['container/agent-runner/package.json', 'package.json']);
+    expect(state.regeneratedLockfiles).toEqual(['container/agent-runner/bun.lock', 'pnpm-lock.yaml']);
+    for (const file of ['package.json', 'container/agent-runner/package.json']) {
+      expect(read(state.stageRoot, file)).toBe(pretty({ a: '^1.1.0', b: '^1.0.0', c: '^1.1.0' }));
+    }
+    expect(read(state.stageRoot, 'pnpm-lock.yaml')).toContain('b@1.0.0');
+    expect(git(state.stageRoot, ['rev-list', '--parents', '-n', '1', 'HEAD']).split(' ')).toHaveLength(3);
+    expect(git(state.stageRoot, ['status', '--porcelain'])).toBe('');
+    expect(calls.filter((call) => call.args.includes('--lockfile-only'))).toHaveLength(2);
+    expect(read(install, 'package.json')).toContain('"a": "^1.0.0"');
+  });
+
+  it('leaves a manifest to the operator when both sides changed the same dependency', () => {
+    const { install } = fixture({ manifestBump: true, manifestClash: true });
+    const { runtime, calls } = runner();
+
+    let state = prepare(install, runtime);
+
+    expect(state.phase).toBe('conflict');
+    expect(state.mergedManifests).toBeUndefined();
+    expect(unmerged(state.stageRoot).sort()).toEqual(['package.json', 'pnpm-lock.yaml']);
+    expect(read(state.stageRoot, 'package.json')).toMatch(/^<{7}/m);
+    expect(state.lastError).toContain('Do not edit pnpm-lock.yaml: resolve and git add the other files');
+    expect(calls).toEqual([]);
+
+    write(state.stageRoot, 'package.json', pretty({ a: '^1.1.0', b: '^1.0.0', c: '^2.0.0' }));
+    git(state.stageRoot, ['add', 'package.json']);
+    state = resumePreparedUpdate(install, state.id, runtime);
+
+    expect(state.phase).toBe('prepared');
+    expect(state.mergedManifests).toBeUndefined();
+    expect(state.regeneratedLockfiles).toEqual(['pnpm-lock.yaml']);
+    expect(read(state.stageRoot, 'package.json')).toContain('"c": "^2.0.0"');
+  });
+
+  it('puts the manifest conflict back when regenerating the lockfile fails, and resume retries', () => {
+    const { install } = fixture({ manifestBump: true });
+
+    let state = prepare(install, runner({ failRegenerate: true }).runtime);
+
+    expect(state.phase).toBe('conflict');
+    expect(state.lastError).toContain(
+      'Only dependency manifests and lockfiles conflicted (package.json, pnpm-lock.yaml), but resolving them failed',
+    );
+    expect(unmerged(state.stageRoot).sort()).toEqual(['package.json', 'pnpm-lock.yaml']);
+    expect(read(state.stageRoot, 'package.json')).toMatch(/^<{7}[\s\S]*^={7}[\s\S]*^>{7}/m);
+
+    state = resumePreparedUpdate(install, state.id, runner().runtime);
+    expect(state.phase).toBe('prepared');
+    expect(state.mergedManifests).toEqual(['package.json']);
+    expect(read(state.stageRoot, 'package.json')).toBe(pretty({ a: '^1.1.0', b: '^1.0.0', c: '^1.1.0' }));
+  });
+
+  it('resolves the lockfiles and a mergeable manifest once the operator resolved another file', () => {
+    const { install } = fixture({ manifestBump: true, otherConflict: true });
+    const { runtime, calls } = runner();
+
+    let state = prepare(install, runtime);
+
+    expect(state.phase).toBe('conflict');
+    expect(state.lastError).toContain('Do not edit package.json, pnpm-lock.yaml: resolve and git add the other files');
+    expect(read(state.stageRoot, 'package.json')).toMatch(/^<{7}/m);
+    expect(calls).toEqual([]);
+
+    write(state.stageRoot, 'src/value.ts', 'export const value = "local and new";\n');
+    git(state.stageRoot, ['add', 'src/value.ts']);
+    state = resumePreparedUpdate(install, state.id, runtime);
+
+    expect(state.phase).toBe('prepared');
+    expect(state.mergedManifests).toEqual(['package.json']);
+    expect(read(state.stageRoot, 'package.json')).toBe(pretty({ a: '^1.1.0', b: '^1.0.0', c: '^1.1.0' }));
+  });
+
+  it("keeps the operator's own edit of a manifest that was not added yet", () => {
+    const { install } = fixture({ manifestBump: true, otherConflict: true });
+    const { runtime, calls } = runner();
+    const state = prepare(install, runtime);
+    const edited = pretty({ a: '^1.1.0', b: '^3.0.0', c: '^1.1.0' });
+    write(state.stageRoot, 'package.json', edited);
+    write(state.stageRoot, 'src/value.ts', 'export const value = "local and new";\n');
+    git(state.stageRoot, ['add', 'src/value.ts']);
+
+    expect(() => resumePreparedUpdate(install, state.id, runtime)).toThrow(/must be clean/);
+
+    expect(read(state.stageRoot, 'package.json')).toBe(edited);
+
+    // A half-resolved copy that still has a marker is the operator's too.
+    const half = `${edited}<<<<<<< HEAD\n=======\n>>>>>>> origin/main\n`;
+    write(state.stageRoot, 'package.json', half);
+    expect(() => resumePreparedUpdate(install, state.id, runtime)).toThrow(/must be clean/);
+    expect(read(state.stageRoot, 'package.json')).toBe(half);
+    expect(calls).toEqual([]);
   });
 
   it("does not run the package manager while the operator's own changes are in the stage, and says why", () => {

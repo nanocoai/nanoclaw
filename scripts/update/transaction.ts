@@ -63,6 +63,8 @@ export interface UpdateState {
   changedFiles: string[];
   /** Lockfile conflicts the controller resolved by regenerating them. */
   regeneratedLockfiles?: string[];
+  /** Manifest conflicts the controller resolved by merging both sides' keys. */
+  mergedManifests?: string[];
   requirements: UpdateRequirement[];
   skillRefresh?: SkillsRefreshReport;
   service?: ServiceHandle;
@@ -406,10 +408,15 @@ export function prepareUpdate(options: PrepareOptions, runtime = createUpdateRun
       saveState(state);
       return state;
     }
-    state.regeneratedLockfiles = lockfiles.files;
+    recordResolved(state, lockfiles);
   }
   refreshPreparedState(state, runtime);
   return state;
+}
+
+function recordResolved(state: UpdateState, resolved: { files: string[]; manifests: string[] }): void {
+  if (resolved.files.length > 0) state.regeneratedLockfiles = resolved.files;
+  if (resolved.manifests.length > 0) state.mergedManifests = resolved.manifests;
 }
 
 /** Still at the original head with nothing changed or in progress. */
@@ -445,7 +452,7 @@ export function resumePreparedUpdate(projectRoot: string, id: string, runtime = 
     }
     if (lockfiles.kind === 'resolved') {
       // Saved now: the clean check below can still refuse an operator's leftover file.
-      state.regeneratedLockfiles = lockfiles.files;
+      recordResolved(state, lockfiles);
       saveState(state);
     }
   }
@@ -1525,6 +1532,7 @@ export function summarizeState(state: UpdateState): Record<string, unknown> {
     stageCleanedAt: state.stageCleanedAt,
     changedFiles: state.changedFiles,
     regeneratedLockfiles: state.regeneratedLockfiles,
+    mergedManifests: state.mergedManifests,
     requirements: state.requirements,
     skillRefresh: state.skillRefresh,
     service: state.service,

@@ -3,6 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 
 import { pinnedBunVersion } from '../provider-contract-verifier.js';
+import { MANIFESTS, mergeManifest } from './manifests.js';
 import type { CommandRunner } from './service.js';
 
 /** Lockfiles the update can rebuild from the merged manifest, and where. */
@@ -17,7 +18,7 @@ export type LockfileOutcome =
   | { kind: 'none' }
   | { kind: 'mixed'; files: string[] }
   | { kind: 'blocked'; files: string[]; others: string[] }
-  | { kind: 'resolved'; files: string[] }
+  | { kind: 'resolved'; files: string[]; manifests: string[] }
   | { kind: 'failed'; files: string[]; message: string };
 
 function isLockfile(file: string): boolean {
@@ -90,21 +91,72 @@ const MANUAL_STEPS =
   '(pnpm install --lockfile-only, or bun install --lockfile-only in container/agent-runner), ' +
   'git add it, commit, then resume. Never merge a lockfile by hand.';
 
+const MARKER_LINE = /^(<{7}|\|{7}|={7}|>{7})( .*)?$/;
+
+/** What git writes for these three copies, without the marker labels: they name the refs. */
+function withoutLabels(text: string): string {
+  return text
+    .split('\n')
+    .map((line) => line.replace(MARKER_LINE, '$1'))
+    .join('\n')
+    .trim();
+}
+
+/** Git's conflict text for one file, as [ours, base, theirs]. */
+function conflictOutput(runner: CommandRunner, root: string, copies: { stdout: string }[]): string {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'nanoclaw-manifest-'));
+  try {
+    const paths = copies.map((copy, i) => {
+      const file = path.join(dir, String(i));
+      fs.writeFileSync(file, `${copy.stdout}\n`);
+      return file;
+    });
+    // Exits non-zero with the conflict count; the text is on stdout either way.
+    return withoutLabels(runner.tryRun('git', ['merge-file', '-p', ...paths], root).stdout);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+
 /**
- * Finish a merge whose only conflicts are lockfiles: take upstream's copy (it
- * carries upstream's lockfile-only security bumps), let the package manager add
- * back local dependencies from the merged manifest, and commit. A failure before
- * the commit puts the conflict back as git left it.
+ * Conflicted manifests whose two sides changed different keys, with the merged
+ * text. A dependency a skill added sorts next to ones upstream bumped, which
+ * git reads as one changed block.
+ */
+function mergedManifests(runner: CommandRunner, root: string, unmerged: string[]): Map<string, string> {
+  const merged = new Map<string, string>();
+  for (const file of unmerged.filter((name) => MANIFESTS.includes(name))) {
+    const [base, ours, theirs] = [1, 2, 3].map((stage) => runner.tryRun('git', ['show', `:${stage}:${file}`], root));
+    if (!base.ok || !ours.ok || !theirs.ok) continue;
+    const text = mergeManifest(base.stdout, ours.stdout, theirs.stdout);
+    if (text === undefined) continue;
+    // Only git's own conflict output, or this merge from a run killed midway: an operator's edit is theirs to add.
+    const target = path.join(root, file);
+    const current = fs.existsSync(target) ? fs.readFileSync(target, 'utf8') : '';
+    if (current === text || withoutLabels(current) === conflictOutput(runner, root, [ours, base, theirs]))
+      merged.set(file, text);
+  }
+  return merged;
+}
+
+/**
+ * Finish a merge whose only conflicts are lockfiles and manifests that merge by
+ * key: write the merged manifests, take upstream's lockfiles (they carry
+ * upstream's lockfile-only security bumps), let the package manager add back
+ * local dependencies from the merged manifest, and commit. A failure before the
+ * commit puts the conflict back as git left it.
  */
 export function resolveLockfileConflicts(runner: CommandRunner, root: string): LockfileOutcome {
   if (!runner.tryRun('git', ['rev-parse', '-q', '--verify', 'MERGE_HEAD'], root).ok) return { kind: 'none' };
   const unmerged = lines(runner.run('git', ['diff', '--name-only', '--diff-filter=U'], root));
+  const manifests = mergedManifests(runner, root, unmerged);
   const conflicted = unmerged.filter(isLockfile);
   // A `git add` with markers still in a lockfile drops it from the list above,
   // but upstream's copy fixes it the same way.
-  const files = [...conflicted, ...markedLockfiles(runner, root).filter((file) => !conflicted.includes(file))];
+  const lockfiles = [...conflicted, ...markedLockfiles(runner, root).filter((file) => !conflicted.includes(file))];
+  const files = [...manifests.keys(), ...lockfiles];
   if (files.length === 0) return { kind: 'none' };
-  if (conflicted.length < unmerged.length) return { kind: 'mixed', files };
+  if (conflicted.length + manifests.size < unmerged.length) return { kind: 'mixed', files };
 
   // The clean check refuses anything else anyway, and starting clean means
   // every later change besides the lockfiles is the package manager's.
@@ -127,20 +179,25 @@ export function resolveLockfileConflicts(runner: CommandRunner, root: string): L
     return {
       kind: 'failed',
       files,
-      message: `Only lockfiles conflicted (${files.join(', ')}), but regenerating them failed: ${reason}\n${MANUAL_STEPS}`,
+      message:
+        manifests.size > 0
+          ? `Only dependency manifests and lockfiles conflicted (${files.join(', ')}), but resolving them failed: ${reason}\n` +
+            `Keep both sides' dependencies in each package.json and git add it. ${MANUAL_STEPS}`
+          : `Only lockfiles conflicted (${files.join(', ')}), but regenerating them failed: ${reason}\n${MANUAL_STEPS}`,
     };
   };
 
   try {
     // Worktree only: the index keeps the conflict (or the marked copy), so a
     // run killed midway is still found and retried by the next resume.
-    for (const file of files) {
+    for (const [file, text] of manifests) fs.writeFileSync(path.join(root, file), text);
+    for (const file of lockfiles) {
       const theirs = conflicted.includes(file)
         ? runner.tryRun('git', ['checkout', '--theirs', '--', file], root)
         : runner.tryRun('git', ['restore', '--source=MERGE_HEAD', '--worktree', '--', file], root);
       if (!theirs.ok) return fail(`upstream has no ${file} to start from: ${tail(theirs.stdout)}`);
     }
-    for (const file of files) {
+    for (const file of lockfiles) {
       let command: [string, string[]];
       try {
         command = regenerateCommand(runner, root, file);
@@ -154,7 +211,13 @@ export function resolveLockfileConflicts(runner: CommandRunner, root: string): L
     // A package manager that touched anything else did more than regenerate.
     const stray = otherChanges(runner, root, files);
     const indexChanged = runner.run('git', ['ls-files', '--stage'], root) !== listing;
-    const what = [...stray.modified, ...stray.untracked, ...(indexChanged ? ['the git index'] : [])];
+    const rewritten = [...manifests].filter(([file, text]) => fs.readFileSync(path.join(root, file), 'utf8') !== text);
+    const what = [
+      ...rewritten.map(([file]) => file),
+      ...stray.modified,
+      ...stray.untracked,
+      ...(indexChanged ? ['the git index'] : []),
+    ];
     if (what.length > 0) return fail(`it also changed ${what.join(', ')}`);
 
     runner.run('git', ['add', '--', ...files], root);
@@ -166,14 +229,14 @@ export function resolveLockfileConflicts(runner: CommandRunner, root: string): L
         kind: 'failed',
         files,
         message:
-          `Regenerated and staged ${files.join(', ')}, but the merge commit failed:\n${tail(committed.stdout)}\n` +
+          `Resolved and staged ${files.join(', ')}, but the merge commit failed:\n${tail(committed.stdout)}\n` +
           'Commit the merge in the stage, then resume.',
       };
     }
   } finally {
     fs.rmSync(backupDir, { recursive: true, force: true });
   }
-  return { kind: 'resolved', files };
+  return { kind: 'resolved', files: lockfiles, manifests: [...manifests.keys()] };
 }
 
 /** What to tell the operator about lockfiles in a merge that stays conflicted. */
@@ -190,7 +253,7 @@ export function lockfileNote(outcome: LockfileOutcome): string | undefined {
   if (outcome.kind === 'mixed') {
     return (
       `Do not edit ${outcome.files.join(', ')}: resolve and git add the other files, ` +
-      'then run resume without committing. Resume regenerates the lockfiles and commits the merge.'
+      'then run resume without committing. Resume finishes these and commits the merge.'
     );
   }
   return undefined;
