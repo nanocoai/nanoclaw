@@ -1,26 +1,41 @@
 import fs from 'fs';
-import path from 'path';
-
-interface WatchedFile {
-  /** Relative to the agent workspace. */
-  readonly path: string;
-  readonly targetChars: number;
-}
 
 export const MEMORY_INDEX_FILE = 'memory/index.md';
 export const MEMORY_DEFINITION_FILE = 'memory/system/definition.md';
+export const INSTRUCTIONS_PREPEND_FILE = 'instructions.prepend.md';
 
 /**
- * Agent-writable files that reach every new context window. Targets are soft:
- * crossing one only produces a notice, never a cut.
+ * Ceiling for the whole rendered memory section. Claude Code replaces a
+ * SessionStart hook output over 10,000 chars with a 2 KB preview, which would
+ * lose most of the index and the entire definition.
  */
-export const WATCHED_CONTEXT_FILES: readonly WatchedFile[] = [
-  { path: MEMORY_INDEX_FILE, targetChars: 4_000 },
-  { path: MEMORY_DEFINITION_FILE, targetChars: 4_000 },
-  { path: 'instructions.prepend.md', targetChars: 12_000 },
-];
+export const MEMORY_HOOK_BUDGET_CHARS = 9_800;
+/** Room for the headings and both truncation notices; a smaller override is raised to this. */
+export const MEMORY_HOOK_MIN_BUDGET_CHARS = 2_000;
+/** When both files exceed the budget, index gets priority up to this before the definition takes the rest. */
+export const MEMORY_INDEX_CAP_CHARS = 5_500;
+/** Budget for agent-editable standing instructions injected on every turn. */
+export const INSTRUCTIONS_BUDGET_CHARS = 12_000;
 
-/** Far above every target and hook budget, so only a runaway file is read in part. */
+/** Minimal headings-only wrapper so the full startup hook budget goes to the memory files themselves. */
+export function composeMemorySection(indexText: string, definitionText: string): string {
+  return [
+    '## Memory',
+    '',
+    '### memory/index.md',
+    '',
+    indexText,
+    '',
+    '### memory/system/definition.md',
+    '',
+    definitionText,
+    '',
+  ].join('\n');
+}
+
+export const MEMORY_SECTION_OVERHEAD_CHARS = composeMemorySection('', '').length;
+
+/** Far above every budget, so only a runaway file is read in part. */
 const MAX_READ_BYTES = 256 * 1024;
 
 export interface ContextFile {
@@ -49,38 +64,11 @@ export function readContextFile(filePath: string): ContextFile | undefined {
     }
     const content = buffer.toString('utf-8', 0, bytes);
     const complete = stat.size <= MAX_READ_BYTES;
-    return { content, chars: complete ? content.length : Math.round((content.length * stat.size) / bytes), complete };
+    const chars = complete ? content.length : bytes === 0 ? 0 : Math.round((content.length * stat.size) / bytes);
+    return { content, chars, complete };
   } catch {
     return undefined;
   } finally {
     if (fd !== undefined) fs.closeSync(fd);
   }
-}
-
-export interface InspectedContextFile extends WatchedFile {
-  readonly file: ContextFile | undefined;
-}
-
-/** One read of every watched file, for callers that keep no state between looks. */
-export function inspectContextFiles(baseDir: string): InspectedContextFile[] {
-  return WATCHED_CONTEXT_FILES.map((watched) => ({
-    ...watched,
-    file: readContextFile(path.join(baseDir, watched.path)),
-  }));
-}
-
-/** One line naming the files already at or over target, or undefined when there are none. */
-export function formatOverBudgetNotice(files: readonly InspectedContextFile[]): string | undefined {
-  const over = files.flatMap(({ path: name, targetChars, file }) =>
-    file && file.chars >= targetChars ? [`${name} (${formatSize(file.chars, targetChars)})`] : [],
-  );
-  if (over.length === 0) return undefined;
-  return (
-    `Over target size: ${over.join(', ')}. ` +
-    "After the user's current request, offer to slim down together; remove nothing substantive without asking."
-  );
-}
-
-export function formatSize(chars: number, targetChars: number): string {
-  return `${chars.toLocaleString('en-US')} of ${targetChars.toLocaleString('en-US')} target chars`;
 }

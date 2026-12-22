@@ -31,17 +31,15 @@ beforeEach(() => {
 afterEach(() => fs.rmSync(BASE, { recursive: true, force: true }));
 
 describe('renderMemorySection', () => {
-  it('inlines existing untyped memory without blocking it', () => {
+  it('inlines existing untyped memory with minimal headings only', () => {
     writeMemoryTree('# Memory Index\n- [Casa](projects/casa.md)\n', 'custom doctrine\n');
 
     const section = renderMemorySection(BASE);
 
-    expect(section).toContain('## Memory');
-    expect(section).toContain('files on disk are authoritative');
-    expect(section).toContain('Open Knowledge Format (OKF) v0.1 bundle');
+    expect(section).toStartWith('## Memory\n\n### memory/index.md\n\n');
     expect(section).toContain('- [Casa](projects/casa.md)');
     expect(section).toContain('custom doctrine');
-    expect(section).not.toContain('Over target size');
+    expect(section).not.toContain(MEMORY_TRUNCATION_MARKER);
   });
 
   it('degrades without throwing when a file is missing', () => {
@@ -61,21 +59,39 @@ describe('renderMemorySection', () => {
 
       expect(rendered.length).toBeLessThanOrEqual(MEMORY_HOOK_BUDGET_CHARS);
       expect(index).toHaveLength(MEMORY_INDEX_CAP_CHARS);
-      expect(definition.length).toBeGreaterThan(3_000);
+      expect(definition.length).toBeGreaterThan(3_500);
       expect(index.startsWith(MEMORY_TRUNCATION_MARKER)).toBe(true);
+      expect(index.split('\n')[0]).toContain('9,800-char hook limit');
+      expect(index.split('\n')[0]).toContain('12,000-char file');
       expect(index.split('\n')[0]).toContain(path.join(BASE, 'memory', 'index.md'));
       expect(definition.startsWith(MEMORY_TRUNCATION_MARKER)).toBe(true);
       expect(definition.split('\n')[0]).toContain(path.join(BASE, 'memory', 'system', 'definition.md'));
     });
   }
 
-  it('gives the definition the room a small index leaves unused', () => {
+  it('does not truncate either file when their combined size fits in the shared budget', () => {
     writeMemoryTree('i'.repeat(2_500), 'd'.repeat(6_500));
-
-    const rendered = renderMemorySection(BASE);
-
+    let rendered = renderMemorySection(BASE);
     expect(sections(rendered)).toEqual({ index: 'i'.repeat(2_500), definition: 'd'.repeat(6_500) });
     expect(rendered.length).toBeLessThanOrEqual(MEMORY_HOOK_BUDGET_CHARS);
+
+    // Even when index exceeds MEMORY_INDEX_CAP_CHARS, a compact definition lets both fit uncut.
+    writeMemoryTree('i'.repeat(6_200), 'd'.repeat(3_200));
+    rendered = renderMemorySection(BASE);
+    expect(sections(rendered)).toEqual({ index: 'i'.repeat(6_200), definition: 'd'.repeat(3_200) });
+    expect(rendered.length).toBeLessThanOrEqual(MEMORY_HOOK_BUDGET_CHARS);
+  });
+
+  it('gives an oversized index the room a small definition leaves unused', () => {
+    writeMemoryTree('i'.repeat(12_000), 'd'.repeat(1_000));
+
+    const rendered = renderMemorySection(BASE);
+    const { index, definition } = sections(rendered);
+
+    expect(rendered.length).toBeLessThanOrEqual(MEMORY_HOOK_BUDGET_CHARS);
+    expect(definition).toBe('d'.repeat(1_000));
+    expect(index.length).toBeGreaterThan(8_000);
+    expect(index.startsWith(MEMORY_TRUNCATION_MARKER)).toBe(true);
   });
 
   it('honors a caller budget above and below the default', () => {
@@ -84,10 +100,13 @@ describe('renderMemorySection', () => {
     expect(renderMemorySection(BASE, { budgetChars: 20_000 })).toContain('d'.repeat(11_000));
 
     // Below the minimum there is no room for both notices, so it is raised.
-    fs.writeFileSync(path.join(BASE, 'instructions.prepend.md'), 'p'.repeat(13_000));
     for (const budgetChars of [3_000, MEMORY_HOOK_MIN_BUDGET_CHARS, 1]) {
       const small = renderMemorySection(BASE, { budgetChars });
-      expect(small.length).toBeLessThanOrEqual(Math.max(budgetChars, MEMORY_HOOK_MIN_BUDGET_CHARS));
+      const effectiveBudget = Math.max(budgetChars, MEMORY_HOOK_MIN_BUDGET_CHARS);
+      expect(small.length).toBeLessThanOrEqual(effectiveBudget);
+      expect(sections(small).index).toContain(
+        `exceeded the ${effectiveBudget.toLocaleString('en-US')}-char hook limit`,
+      );
       expect(sections(small).index).toContain('index.md in full from disk');
       expect(sections(small).definition).toContain('definition.md in full from disk');
     }
@@ -98,7 +117,8 @@ describe('renderMemorySection', () => {
 
     const { definition } = sections(renderMemorySection(BASE, { budgetChars: 400_000 }));
 
-    expect(definition.startsWith(`${MEMORY_TRUNCATION_MARKER} only the start of this 300,000-char file`)).toBe(true);
+    expect(definition.startsWith(MEMORY_TRUNCATION_MARKER)).toBe(true);
+    expect(definition.split('\n')[0]).toContain('this 300,000-char file');
   });
 
   it('keeps the definition notice or placeholder at the minimum budget when unavailable or whitespace-prefixed', () => {
@@ -121,20 +141,5 @@ describe('renderMemorySection', () => {
 
       expect(renderMemorySection(BASE).isWellFormed()).toBe(true);
     }
-  });
-
-  it('names files already over target in one line, without cutting them', () => {
-    writeMemoryTree('i'.repeat(4_500), '# Definition');
-    fs.writeFileSync(path.join(BASE, 'instructions.prepend.md'), 'p'.repeat(13_000));
-
-    const rendered = renderMemorySection(BASE);
-    const notices = rendered.split('\n').filter((line) => line.startsWith('Over target size'));
-
-    expect(notices).toHaveLength(1);
-    expect(notices[0]).toContain('memory/index.md (4,500 of 4,000 target chars)');
-    expect(notices[0]).toContain('instructions.prepend.md (13,000 of 12,000 target chars)');
-    expect(notices[0]).not.toContain('definition.md');
-    expect(rendered).toContain('i'.repeat(4_500));
-    expect(rendered).not.toContain(MEMORY_TRUNCATION_MARKER);
   });
 });

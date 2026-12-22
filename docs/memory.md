@@ -26,10 +26,10 @@ Two files are always loaded:
 
 - **`index.md`** holds the Core Memory section (the few durable facts relevant
   in nearly every conversation) and a map of everything else. Headlines and
-  pointers only; detail belongs in linked files. Target: 2.5-4K characters.
+  pointers only; detail belongs in linked files.
 - **`system/definition.md`** tells the agent how its memory works: what to
   store, where to put it, and how to keep it true. It belongs to the agent and
-  the agent may improve it over time. Target: at most 3-4K characters.
+  the agent may improve it over time.
 
 `system/index.md` is a normal folder index and is not injected separately.
 
@@ -51,13 +51,15 @@ the group runs, so every provider gets the same behavior. For Claude it is
 wired through the Agent SDK; other providers wire it through their own
 session-start mechanism.
 
-Only those two files are injected, as one hook output that shares a budget of
-9,800 characters, headings included. Claude Code replaces a hook output over
+Only those two files are injected, under minimal Markdown headings, sharing a
+single budget of 9,800 characters. Claude Code replaces a hook output over
 10,000 characters with a short preview, so going over would lose most of both
-files. `index.md` is placed first, up to 5,500 characters; `definition.md` gets
-everything the index left unused. A file that does not fit is cut, and a notice
-at the top of its section tells the agent to read the full file from disk and
-slim it. A provider whose CLI has a different limit can pass its own budget:
+files. As long as both files fit together inside the budget, neither is cut.
+When their combined size exceeds the budget, `index.md` gets priority (at least
+5,500 characters, or more if `definition.md` is small) and `definition.md` gets
+the rest; any cut file opens with a truncation notice telling the agent why it
+was cut, to read the full file from disk, and to reorganize detail into linked
+files. A provider whose CLI has a different limit can pass its own budget:
 `renderMemorySection(baseDir, { budgetChars })`, or the second argument of the
 `memory/hook.ts` command. A budget under 2,000 characters is raised to 2,000,
 the least that holds the headings and both notices.
@@ -71,29 +73,28 @@ memory grows.
 
 ## Size targets and the watchdog
 
-Three agent-writable files reach every new context, and each has a soft target:
+Two agent-writable context budgets are watched in the runner:
 
-| File | Target | First nudge (75%) | Second nudge (100%) |
-|------|--------|-------------------|---------------------|
-| `memory/index.md` | 4,000 chars | 3,000 | 4,000 |
-| `memory/system/definition.md` | 4,000 chars | 3,000 | 4,000 |
-| `instructions.prepend.md` | 12,000 chars | 9,000 | 12,000 |
+| Budget | Limit | First nudge (85%, once) | Over limit (100%+, every check) |
+|--------|-------|-------------------------|---------------------------------|
+| Always-loaded memory (`memory/index.md` + `memory/system/definition.md` + headings) | 9,800 chars | 8,330 | 9,800 |
+| Standing instructions (`instructions.prepend.md`) | 12,000 chars | 10,200 | 12,000 |
 
-The targets never cut anything; `instructions.prepend.md` in particular is never
-truncated. They only decide when the agent hears about it:
-
-- **While it works.** When a file grows across a threshold during the session,
-  the agent gets one nudge per threshold: finish the user's request, then move
-  detail into linked pages, and check with the user before removing anything
-  that may still matter. Shrinking the file below 75% re-arms its nudges, and so
-  does a new context window. On Claude the nudge arrives right after the tool
-  call (`PostToolUse`); for every provider, one still pending goes out with the
-  next prompt. Both share one watchdog, so a nudge is never sent twice. Its state
-  is kept in the session's `session_state`, so a restarted container that resumes
-  the conversation still sends a pending nudge and does not repeat a sent one.
-- **At session start.** A file already at or over target gets one line in the
-  injected memory section, asking the agent to offer the user a cleanup. It is
-  not repeated after tool calls while the file is unchanged.
+- **At 85%.** When growth crosses 85%, the agent gets one nudge explaining the
+  limit and current per-file sizes. Shrinking below 85% re-arms it, and so does
+  a new context window.
+- **At 100%+.** While a budget stays at or over 100%, the agent is nudged on
+  every check until it brings the files back under the limit. For memory, it
+  reorganizes and prunes clearly stale content autonomously, asking the user
+  only before permanently dropping important information that may still matter.
+  For `instructions.prepend.md` (persona, role, and standing instructions), it
+  only removes high-confidence out-of-place content on its own and syncs with
+  the user with suggested edits for everything else.
+- **Delivery and persistence.** On Claude, the nudge arrives right after tool
+  calls (`PostToolUse`, main thread only); for providers without a mid-turn
+  hook, the poll loop attaches any pending nudge to the next prompt. Both share
+  one watchdog backed by `session_state`, so a restarted container that resumes
+  the session neither drops a pending nudge nor repeats a sent 85% nudge.
 
 The code is `size-watchdog.ts` and `context-files.ts` in
 `container/agent-runner/src/memory/`.

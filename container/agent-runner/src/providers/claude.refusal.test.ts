@@ -201,7 +201,7 @@ it.each([
   const provider = newProvider();
   const growPersona = (chars: number) => fs.writeFileSync(path.join(tmp, 'instructions.prepend.md'), 'x'.repeat(chars));
   const watchdog = new ContextSizeWatchdog(tmp);
-  growPersona(9_500);
+  growPersona(10_300);
   expect(watchdog.checkAfterActivity()).toBeDefined();
   scripts.push(refusedTurn(withEvent));
   await drain(provider, SESSION, watchdog);
@@ -210,7 +210,7 @@ it.each([
   expect(calls[1].resume).toBeUndefined();
   expect(calls[1].resumeSessionAt).toBeUndefined();
   // The new context window never saw the earlier nudge, so growth earns one again.
-  growPersona(9_600);
+  growPersona(10_400);
   expect(watchdog.checkAfterActivity()).toBeDefined();
 });
 

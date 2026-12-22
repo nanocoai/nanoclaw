@@ -1,6 +1,7 @@
 /**
  * The context-size nudge through the real poll loop: Claude delivers it from
- * PostToolUse, other providers get it on the next prompt, nobody gets it twice.
+ * PostToolUse, other providers get it on the next prompt, 85% goes out once,
+ * and 100%+ repeats until brought back under the limit.
  */
 import { afterEach, beforeEach, expect, it, mock } from 'bun:test';
 import fs from 'fs';
@@ -22,7 +23,8 @@ const { runPollLoop } = await import('./poll-loop.js');
 type AgentProvider = import('./providers/types.js').AgentProvider;
 type ProviderExchange = import('./providers/types.js').ProviderExchange;
 
-const NUDGE = 'is nearing its target size';
+const SOFT_NUDGE = 'is approaching its startup context limit';
+const LIMIT_NUDGE = 'has exceeded its startup context limit';
 const REPLY = '<message to="main">ok</message>';
 
 let base: string;
@@ -81,7 +83,7 @@ function run(provider: AgentProvider, providerName: string): Promise<void> {
   });
 }
 
-it('puts a pending nudge on the next prompt, once, for a provider without a tool hook', async () => {
+it('puts a pending nudge on the next prompt for a provider without a tool hook', async () => {
   const prompts: string[] = [];
   const exchanges: ProviderExchange[] = [];
   let queries = 0;
@@ -101,19 +103,19 @@ it('puts a pending nudge on the next prompt, once, for a provider without a tool
           events: (async function* () {
             yield { type: 'init' as const, continuation: 'session-1' };
             if (first) {
-              growIndex(3_200);
+              growIndex(8_500);
               yield { type: 'text' as const, text: REPLY };
               yield { type: 'result' as const, text: REPLY };
-              // A follow-up into the open query carries it...
+              // A follow-up into the open query carries the 85% nudge once...
               insertMessage('two');
               await waitFor(() => prompts.length === 2);
               yield { type: 'text' as const, text: REPLY };
               yield { type: 'result' as const, text: REPLY };
-              growIndex(4_100);
+              growIndex(10_200);
               insertMessage('three');
               return;
             }
-            // ...and so does the prompt that opens the next query.
+            // ...and crossing 100% carries the limit nudge on the next query.
             yield { type: 'text' as const, text: REPLY };
             yield { type: 'result' as const, text: REPLY };
             controller.abort();
@@ -124,17 +126,17 @@ it('puts a pending nudge on the next prompt, once, for a provider without a tool
     'mock',
   );
 
-  expect(prompts.map((p) => [p.includes(NUDGE), p.includes('has reached its target size')])).toEqual([
+  expect(prompts.map((p) => [p.includes(SOFT_NUDGE), p.includes(LIMIT_NUDGE)])).toEqual([
     [false, false],
     [true, false],
     [false, true],
   ]);
   // The archive keeps what the user said, not the runner's note.
   expect(exchanges).toHaveLength(3);
-  expect(exchanges.some((exchange) => exchange.prompt.includes('target size'))).toBe(false);
+  expect(exchanges.some((exchange) => exchange.prompt.includes('startup context limit'))).toBe(false);
 }, 15_000);
 
-it('carries a pending nudge into a restarted container, and does not repeat it in the next one', async () => {
+it('carries a pending 85% nudge into a restarted container, and does not repeat it in the next one', async () => {
   const prompts: string[] = [];
   // One container: answers one message, grows the index after its last check, idles out.
   const runContainer = (id: string, growTo: number) => {
@@ -164,14 +166,14 @@ it('carries a pending nudge into a restarted container, and does not repeat it i
     );
   };
 
-  await runContainer('one', 3_200);
-  await runContainer('two', 3_400);
-  await runContainer('three', 3_400);
+  await runContainer('one', 8_500);
+  await runContainer('two', 8_700);
+  await runContainer('three', 8_700);
 
-  expect(prompts.map((p) => p.includes(NUDGE))).toEqual([false, true, false]);
+  expect(prompts.map((p) => p.includes(SOFT_NUDGE))).toEqual([false, true, false]);
 }, 15_000);
 
-it("delivers from Claude's PostToolUse to the main agent, and not again on the next prompt", async () => {
+it("delivers from Claude's PostToolUse to the main agent: once at 85%, every tool call at 100%+", async () => {
   const prompts: string[] = [];
   const hookContexts: Array<string | undefined> = [];
 
@@ -207,7 +209,7 @@ it("delivers from Claude's PostToolUse to the main agent, and not again on the n
       await nextPrompt();
       yield { type: 'system', subtype: 'init', session_id: 'session-1' };
       await callTool();
-      growIndex(3_200);
+      growIndex(8_500);
       await callTool('subagent-1');
       await callTool();
       await callTool();
@@ -216,9 +218,15 @@ it("delivers from Claude's PostToolUse to the main agent, and not again on the n
 
       insertMessage('two');
       await nextPrompt();
-      // A compacted context lost the nudge, so further growth earns a new one.
+      // A compacted context lost the 85% nudge, so further growth earns a new one.
       yield { type: 'system', subtype: 'compact_boundary', compact_metadata: {} };
-      growIndex(3_300);
+      growIndex(8_700);
+      await callTool();
+      // Past 100%, every main-thread tool call nudges until shrunk back below 100%.
+      growIndex(10_200);
+      await callTool();
+      await callTool();
+      growIndex(9_000);
       await callTool();
       yield assistant;
       yield result;
@@ -231,7 +239,11 @@ it("delivers from Claude's PostToolUse to the main agent, and not again on the n
   insertMessage('one');
   await run(provider, 'claude');
 
-  expect(hookContexts.map((context) => context?.includes(NUDGE) ?? false)).toEqual([false, false, true, false, true]);
+  expect(
+    hookContexts.map((context) =>
+      context?.includes(LIMIT_NUDGE) ? 'limit' : context?.includes(SOFT_NUDGE) ? 'soft' : 'none',
+    ),
+  ).toEqual(['none', 'none', 'soft', 'none', 'soft', 'limit', 'limit', 'none']);
   expect(prompts).toHaveLength(2);
-  expect(prompts.some((p) => p.includes('target size'))).toBe(false);
+  expect(prompts.some((p) => p.includes('startup context limit'))).toBe(false);
 }, 15_000);

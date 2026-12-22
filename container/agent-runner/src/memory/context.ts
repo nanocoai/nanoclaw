@@ -1,23 +1,19 @@
 import path from 'path';
 
 import {
-  formatOverBudgetNotice,
-  inspectContextFiles,
+  composeMemorySection,
   MEMORY_DEFINITION_FILE,
+  MEMORY_HOOK_BUDGET_CHARS,
+  MEMORY_HOOK_MIN_BUDGET_CHARS,
+  MEMORY_INDEX_CAP_CHARS,
   MEMORY_INDEX_FILE,
+  MEMORY_SECTION_OVERHEAD_CHARS,
+  readContextFile,
   type ContextFile,
 } from './context-files.js';
 
-/**
- * Ceiling for the whole rendered section. Claude Code replaces a SessionStart
- * hook output over 10,000 chars with a 2 KB preview, which would lose most of
- * the index and the entire definition.
- */
-export const MEMORY_HOOK_BUDGET_CHARS = 9_800;
-/** Room for the headings and both truncation notices; a smaller override is raised to this. */
-export const MEMORY_HOOK_MIN_BUDGET_CHARS = 2_000;
-/** The index is placed first, up to this; the definition gets all that is left. */
-export const MEMORY_INDEX_CAP_CHARS = 5_500;
+export { MEMORY_HOOK_BUDGET_CHARS, MEMORY_HOOK_MIN_BUDGET_CHARS, MEMORY_INDEX_CAP_CHARS };
+
 export const MEMORY_TRUNCATION_MARKER = '[TRUNCATED:';
 
 export interface MemorySectionOptions {
@@ -31,41 +27,23 @@ export interface MemorySectionOptions {
  */
 export function renderMemorySection(baseDir = '/workspace/agent', options: MemorySectionOptions = {}): string {
   const budget = Math.max(options.budgetChars ?? MEMORY_HOOK_BUDGET_CHARS, MEMORY_HOOK_MIN_BUDGET_CHARS);
-  const files = inspectContextFiles(baseDir);
-  const section = (name: string): MemoryText =>
-    memoryText(path.join(baseDir, name), files.find((file) => file.path === name)?.file);
+  const section = (name: string): MemoryText => {
+    const filePath = path.join(baseDir, name);
+    return memoryText(filePath, readContextFile(filePath), budget);
+  };
   const index = section(MEMORY_INDEX_FILE);
   const definition = section(MEMORY_DEFINITION_FILE);
-  const overBudget = formatOverBudgetNotice(files);
 
-  const compose = (indexText: string, definitionText: string): string =>
-    [
-      '## Memory',
-      '',
-      'Loaded at startup, after clear, and after compaction. The files on disk are authoritative:',
-      'edit them directly, and follow links from the index when more detail is relevant.',
-      '',
-      '`memory/` is an Open Knowledge Format (OKF) v0.1 bundle: one Markdown concept per file,',
-      'opened by YAML frontmatter with a `type` (`index.md` and `log.md` are exempt).',
-      '',
-      ...(overBudget ? [overBudget, ''] : []),
-      '### memory/index.md',
-      '',
-      indexText,
-      '',
-      '### memory/system/definition.md',
-      '',
-      definitionText,
-      '',
-    ].join('\n');
-
-  const room = budget - compose('', '').length;
+  const room = budget - MEMORY_SECTION_OVERHEAD_CHARS;
   // Whatever the index takes, leave the definition its placeholder or pointer to disk.
   const definitionFloor = definition.complete
     ? Math.min(definition.text.length, definition.notice.length || definition.text.length)
     : definition.notice.length;
-  const indexText = fitToRoom(index, Math.min(MEMORY_INDEX_CAP_CHARS, room - definitionFloor));
-  return compose(indexText, fitToRoom(definition, room - indexText.length));
+  // Never cap index prematurely when definition leaves extra room inside the shared budget.
+  const definitionNeeded = definition.complete ? definition.text.length : Infinity;
+  const indexBudget = Math.min(Math.max(MEMORY_INDEX_CAP_CHARS, room - definitionNeeded), room - definitionFloor);
+  const indexText = fitToRoom(index, indexBudget);
+  return composeMemorySection(indexText, fitToRoom(definition, room - indexText.length));
 }
 
 interface MemoryText {
@@ -75,14 +53,16 @@ interface MemoryText {
   readonly notice: string;
 }
 
-function memoryText(filePath: string, file: ContextFile | undefined): MemoryText {
+function memoryText(filePath: string, file: ContextFile | undefined, budget: number): MemoryText {
   if (!file) return { text: '(unavailable during this hook invocation)', complete: true, notice: '' };
   return {
     text: file.content.trim(),
     complete: file.complete,
     notice:
-      `${MEMORY_TRUNCATION_MARKER} only the start of this ${file.chars.toLocaleString('en-US')}-char file is below. ` +
-      `Read ${filePath} in full from disk, then slim it and move detail into linked memory files.]`,
+      `${MEMORY_TRUNCATION_MARKER} Combined startup memory exceeded the ${budget.toLocaleString('en-US')}-char hook limit, ` +
+      `so this ${file.chars.toLocaleString('en-US')}-char file was cut here to keep the rest of startup memory intact. ` +
+      `Read ${filePath} in full from disk so you do not miss context, then reorganize detail into linked memory files ` +
+      `to bring startup memory back under the limit.]`,
   };
 }
 

@@ -256,10 +256,11 @@ export async function runPollLoop(config: PollLoopConfig): Promise<void> {
 
     log(`Processing ${keep.length} message(s), kinds: ${[...new Set(keep.map((m) => m.kind))].join(',')}`);
 
-    // No continuation means a new context window, which reloads these files.
+    // No continuation means a new context window, which reloads these files
+    // via the session-start hook; skip appending a prompt nudge on Turn 1.
     if (!continuation) contextSizeWatchdog.reset();
     const query = config.provider.query({
-      prompt: withContextSizeNudge(prompt, contextSizeWatchdog),
+      prompt: continuation ? withContextSizeNudge(prompt, contextSizeWatchdog) : prompt,
       continuation,
       cwd: config.cwd,
       systemContext: config.systemContext,
