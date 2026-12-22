@@ -10,7 +10,6 @@ Thanks to the community contributors whose fixes are in this beta: @slambert, @p
 
 ### ⚠️ Before you update
 
-- [BREAKING] **Codex groups with no model set now run GPT-6.2 Sol, in new and in already open conversations.** Affected: Codex groups where `ncl groups config get --id <group-id>` shows `"model": null`, on installs with no `NANOCLAW_DEFAULT_MODEL` in `.env`. Why: Codex's own default moved to GPT-6.3 Astra, so NanoClaw now names the model itself. Before, Codex chose it and open conversations kept theirs. Fix, to choose another model or if your ChatGPT workspace does not allow GPT-6.2 Sol: `ncl groups config update --id <group-id> --model <model>`, then `ncl groups restart --id <group-id>`. ([#4727](https://github.com/nanocoai/nanoclaw/pull/4727))
 - [BREAKING] **Custom gateway certificates must be marked as a certificate authority.** Affected: installs that gave agents their own trusted certificate; OneCLI's and Iron Proxy's own certificates already pass. Detect: `openssl x509 -in <your-cert.pem> -noout -ext basicConstraints` does not print `CA:TRUE`. Why: Claude Code 2.1.347 and later refuse a trusted certificate that is not a CA, and Claude agents then cannot reach the model. Fix: issue the certificate again with basic constraints `CA:TRUE` before you update. ([#4727](https://github.com/nanocoai/nanoclaw/pull/4727))
 - **`/update-nanoclaw` stops on a `package.json` conflict on most installs.** Affected: installs with a credential gateway (OneCLI is the default), a channel, or Cursor. Their own dependency lines sit next to lines this release changes. Keep the new versions plus your own lines, in `package.json` and, for Cursor, `container/agent-runner/package.json`, then resume; the lockfiles are rebuilt. ([#4727](https://github.com/nanocoai/nanoclaw/pull/4727))
 
@@ -24,7 +23,7 @@ Thanks to the community contributors whose fixes are in this beta: @slambert, @p
 ### 🛠️ Fixes
 
 - **A message sent to an agent idle for about 30 minutes no longer goes unanswered.** The idle stop waits for it, and the message is retried if its container stops first. ([#4572](https://github.com/nanocoai/nanoclaw/pull/4572))
-- **An agent that ends a chat turn without answering is asked once to reply.** ([#4568](https://github.com/nanocoai/nanoclaw/pull/4568))
+- **An agent that ends a chat turn without answering is asked once to reply,** unless a newer message is already waiting for it. ([#4568](https://github.com/nanocoai/nanoclaw/pull/4568))
 - **Threaded chats stay in the right thread after `/clear`**, and after a message that arrives while the agent is working. ([#4159](https://github.com/nanocoai/nanoclaw/pull/4159))
 - **In chats where the agent only stores unaddressed messages, `/clear` and `/upload-trace` no longer make it answer them**, and a non-admin's unaddressed `/clear` no longer gets a public "Permission denied" reply. ([#4289](https://github.com/nanocoai/nanoclaw/pull/4289), [#4655](https://github.com/nanocoai/nanoclaw/pull/4655))
 - **A Claude agent that hits a safety refusal says so and keeps working**, with no `/clear` needed. ([#4660](https://github.com/nanocoai/nanoclaw/pull/4660))
