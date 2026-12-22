@@ -124,11 +124,11 @@ describe('verifyCursorInstall', () => {
     }
     fs.writeFileSync(
       path.join(root, 'container/agent-runner/package.json'),
-      JSON.stringify({ dependencies: { '@cursor/sdk': '1.0.28' } }),
+      JSON.stringify({ dependencies: { '@cursor/sdk': '1.6.1' } }),
     );
     fs.writeFileSync(
       path.join(root, 'container/agent-runner/bun.lock'),
-      JSON.stringify({ workspaces: { '': { dependencies: { '@cursor/sdk': '1.0.28' } } } }),
+      JSON.stringify({ workspaces: { '': { dependencies: { '@cursor/sdk': '1.6.1' } } } }),
     );
     fs.writeFileSync(path.join(root, 'package.json'), JSON.stringify({ dependencies: {} }));
     fs.writeFileSync(path.join(root, 'container/cli-tools.json'), '[]\n');
@@ -155,21 +155,21 @@ describe('verifyCursorInstall', () => {
     const root = fakeCursorTree();
     fs.writeFileSync(
       path.join(root, 'container/agent-runner/package.json'),
-      JSON.stringify({ dependencies: { '@cursor/sdk': '^1.0.28' } }),
+      JSON.stringify({ dependencies: { '@cursor/sdk': '^1.6.1' } }),
     );
     fs.writeFileSync(
       path.join(root, 'container/agent-runner/bun.lock'),
-      JSON.stringify({ workspaces: { '': { dependencies: { '@cursor/sdk': '1.0.27' } } } }),
+      JSON.stringify({ workspaces: { '': { dependencies: { '@cursor/sdk': '1.6.0' } } } }),
     );
     const result = verifyCursorInstall(root);
     expect(result.ok).toBe(false);
-    expect(result.problems).toContain('container/agent-runner/package.json must pin @cursor/sdk exactly to 1.0.28');
-    expect(result.problems).toContain('container/agent-runner/bun.lock must resolve @cursor/sdk 1.0.28');
+    expect(result.problems).toContain('container/agent-runner/package.json must pin @cursor/sdk exactly to 1.6.1');
+    expect(result.problems).toContain('container/agent-runner/bun.lock must resolve @cursor/sdk 1.6.1');
   });
 
   it('rejects installing the Cursor SDK in the host pnpm tree', () => {
     const root = fakeCursorTree();
-    fs.writeFileSync(path.join(root, 'package.json'), JSON.stringify({ devDependencies: { '@cursor/sdk': '1.0.28' } }));
+    fs.writeFileSync(path.join(root, 'package.json'), JSON.stringify({ devDependencies: { '@cursor/sdk': '1.6.1' } }));
     expect(verifyCursorInstall(root).problems).toContain('@cursor/sdk must not be installed in the host pnpm package');
   });
 
@@ -191,8 +191,8 @@ describe('verifyCursorInstall', () => {
     fs.writeFileSync(path.join(root, 'package.json'), '{');
     const result = verifyCursorInstall(root);
     expect(result.ok).toBe(false);
-    expect(result.problems).toContain('container/agent-runner/package.json must pin @cursor/sdk exactly to 1.0.28');
-    expect(result.problems).toContain('container/agent-runner/bun.lock must resolve @cursor/sdk 1.0.28');
+    expect(result.problems).toContain('container/agent-runner/package.json must pin @cursor/sdk exactly to 1.6.1');
+    expect(result.problems).toContain('container/agent-runner/bun.lock must resolve @cursor/sdk 1.6.1');
     expect(result.problems).toContain('host package.json is unreadable');
   });
 });
@@ -434,7 +434,7 @@ describe('trunk reach-ins', () => {
     expect(skill).toContain('payload/setup/providers/cursor.ts -> setup/providers/cursor.ts');
     expect(skill).not.toContain('from-branch');
     expect(skill).toContain('nc:dep manager:bun cwd:container/agent-runner');
-    expect(skill).toContain('@cursor/sdk@1.0.28');
+    expect(skill).toContain('@cursor/sdk@1.6.1');
     expect(skill).toContain('--step provider-auth cursor');
     for (const barrel of CURSOR_BARRELS) expect(skill).toContain(`nc:append to:${barrel}`);
   });
