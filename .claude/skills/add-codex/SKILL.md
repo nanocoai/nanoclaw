@@ -144,7 +144,7 @@ ncl groups config update --id <group-id> --provider codex
 ncl groups restart --id <group-id>
 ```
 
-A Codex group with no model set runs `gpt-6.2-sol`. To choose another, add `--model <model>` (for example `--model gpt-6.3-astra`), or set `NANOCLAW_DEFAULT_MODEL` in `.env` for every group without one.
+A Codex group with no model set runs `gpt-6.2-sol`. To choose another, add `--model <model>` (for example `--model gpt-6.3-astra`), or set `NANOCLAW_DEFAULT_MODEL` in `.env` for every group without one. Do the same if your ChatGPT workspace does not allow that model: the group's runs fail until it has a model the account can use.
 
 Switching is an operator action — run it from the host. Every provider uses the
 same `memory/` tree, so memory carries across automatically. Run

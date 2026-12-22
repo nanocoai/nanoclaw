@@ -452,15 +452,15 @@ export function codexExecutionPolicySection(): CodexConfigPlan['executionPolicy'
   };
 }
 
+// Used when neither the group nor the install sets a model, so the Codex
+// catalog's own default cannot change what an unconfigured group runs.
+export const CODEX_DEFAULT_MODEL = 'gpt-6.2-sol';
+
 /**
  * The contract path receives the raw core input and normalizes here; the
  * legacy provider path normalizes in its constructor and passes the result
  * through `buildCodexConfigPlan` untouched — both land on the same bytes.
  */
-// Used when neither the group nor the install sets a model, so the Codex
-// catalog's own default cannot change what an unconfigured group runs.
-export const CODEX_DEFAULT_MODEL = 'gpt-6.2-sol';
-
 export function codexInferenceSection(input: {
   model?: string;
   effort?: string;
