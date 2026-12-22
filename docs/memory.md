@@ -26,10 +26,10 @@ Two files are always loaded:
 
 - **`index.md`** holds the Core Memory section (the few durable facts relevant
   in nearly every conversation) and a map of everything else. Headlines and
-  pointers only; detail belongs in linked files.
+  pointers only; detail belongs in linked files. Target: 2.5-4K characters.
 - **`system/definition.md`** tells the agent how its memory works: what to
   store, where to put it, and how to keep it true. It belongs to the agent and
-  the agent may improve it over time.
+  the agent may improve it over time. Target: at most 3-4K characters.
 
 `system/index.md` is a normal folder index and is not injected separately.
 
@@ -51,10 +51,45 @@ the group runs, so every provider gets the same behavior. For Claude it is
 wired through the Agent SDK; other providers wire it through their own
 session-start mechanism.
 
-Only those two files are injected, and each is capped at 16k characters (a
-truncation notice tells the agent to slim the file). For anything deeper, the
-agent follows links from the index and reads the files directly. This keeps
-the always-loaded footprint small no matter how large memory grows.
+Only those two files are injected, as one hook output that shares a budget of
+9,800 characters, headings included. Claude Code replaces a hook output over
+10,000 characters with a short preview, so going over would lose most of both
+files. `index.md` is placed first, up to 5,500 characters; `definition.md` gets
+everything the index left unused. A file that does not fit is cut, and a notice
+at the top of its section tells the agent to read the full file from disk and
+slim it. A provider whose CLI has a different limit can pass its own budget:
+`renderMemorySection(baseDir, { budgetChars })`, or the second argument of the
+`memory/hook.ts` command.
+
+For anything deeper, the agent follows links from the index and reads the files
+directly. This keeps the always-loaded footprint small no matter how large
+memory grows.
+
+## Size targets and the watchdog
+
+Three agent-writable files reach every new context, and each has a soft target:
+
+| File | Target | First nudge (75%) | Second nudge (100%) |
+|------|--------|-------------------|---------------------|
+| `memory/index.md` | 4,000 chars | 3,000 | 4,000 |
+| `memory/system/definition.md` | 4,000 chars | 3,000 | 4,000 |
+| `instructions.prepend.md` | 12,000 chars | 9,000 | 12,000 |
+
+The targets never cut anything; `instructions.prepend.md` in particular is never
+truncated. They only decide when the agent hears about it:
+
+- **While it works.** When a file grows across a threshold during the session,
+  the agent gets one nudge per threshold: finish the user's request, then move
+  detail into linked pages, and check with the user before removing anything
+  that may still matter. Shrinking the file below 75% re-arms its nudges, and so
+  does a new context window. On Claude the nudge arrives right after the tool
+  call (`PostToolUse`); for every provider, one still pending goes out with the
+  next prompt. Both share one watchdog, so a nudge is never sent twice.
+- **At session start.** A file already at or over target gets one line in the
+  injected memory section, asking the agent to offer the user a cleanup. It is
+  not repeated after tool calls while the file is unchanged.
+
+The code is `container/agent-runner/src/memory/size-watchdog.ts`.
 
 ## Portable format (OKF)
 
@@ -98,4 +133,6 @@ them, and migration preserves their contents.
 - The default templates live at
   `container/agent-runner/src/memory/templates/`, mirroring the generated
   memory tree. NanoClaw copies a template only when that memory file is missing.
-  It never overwrites an existing memory file.
+  It never overwrites an existing memory file, so groups created with an older,
+  longer `definition.md` keep it and see the session-start line until it is
+  slimmed.

@@ -17,6 +17,14 @@ function readSource(): MemorySessionStartSource | undefined {
   return undefined;
 }
 
+/** Optional second argument: the output ceiling of a CLI whose hook limit is not Claude's. */
+function readBudget(): number | undefined {
+  const budget = Number(process.argv[3]);
+  return Number.isInteger(budget) && budget > 0 ? budget : undefined;
+}
+
 const source = readSource();
-const context = source ? memoryContextForSessionStart(source, process.argv[2]) : undefined;
+const context = source
+  ? memoryContextForSessionStart(source, process.argv[2], { budgetChars: readBudget() })
+  : undefined;
 if (context) console.log(context);

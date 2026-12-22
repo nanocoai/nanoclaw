@@ -1,4 +1,4 @@
-import { renderMemorySection } from './context.js';
+import { renderMemorySection, type MemorySectionOptions } from './context.js';
 
 const MEMORY_CONTEXT_SOURCES = ['startup', 'clear', 'compact'] as const;
 
@@ -18,6 +18,10 @@ export const MEMORY_SESSION_HOOK: MemorySessionHookRegistration = {
 };
 
 /** Return memory only when a provider is establishing a new context window. */
-export function memoryContextForSessionStart(source: MemorySessionStartSource, baseDir?: string): string | undefined {
-  return source === 'resume' ? undefined : renderMemorySection(baseDir);
+export function memoryContextForSessionStart(
+  source: MemorySessionStartSource,
+  baseDir?: string,
+  options?: MemorySectionOptions,
+): string | undefined {
+  return source === 'resume' ? undefined : renderMemorySection(baseDir, options);
 }
