@@ -1,43 +1,54 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, type MockInstance, vi } from 'vitest';
+
+import type { Approval, OneCLI } from '@onecli-sh/sdk';
 
 import type { GatewayApprovalRequest, GatewaySessionInput } from './gateway-provider-registry.js';
+import type { SessionRecord } from './onecli-sessions.js';
 
-const sdk = vi.hoisted(() => ({
-  ensureAgent: vi.fn(async (_input: { name: string; identifier: string }) => ({ created: false })),
-  getContainerConfig: vi.fn(async () => ({
-    env: { HTTPS_PROXY: 'http://host.docker.internal:15001' },
-    caCertificate: 'fixture-ca',
-    caCertificateContainerPath: '/tmp/onecli-ca.pem',
-  })),
-  startApproval: vi.fn(),
-  manualApproval: undefined as undefined | ((request: Record<string, unknown>) => Promise<'approve' | 'deny'>),
-  stopApproval: vi.fn(),
+// A OneCLI in memory: one vault's services, its agent sessions, and its held calls.
+const api = vi.hoisted(() => ({
+  services: [] as Array<{ id: string; name: string; app: string | null; hosts: string[]; vaultId: string }>,
+  sessions: new Map<string, { id: string; token: string; vaultId: string; services: string[] }>(),
+  /** Token -> the error its own calls answer with (e.g. session_over). */
+  tokenErrors: new Map<string, { status: number; code: string }>(),
+  calls: [] as string[],
+  create: vi.fn(),
+  get: vi.fn(),
+  addService: vi.fn(),
+  sandbox: vi.fn(),
+  list: vi.fn(),
+  decide: vi.fn(),
+  nextId: 0,
 }));
 
-vi.mock('@onecli-sh/sdk', () => ({
-  OneCLI: class {
-    ensureAgent = sdk.ensureAgent;
-    getContainerConfig = sdk.getContainerConfig;
-  },
-  ApprovalClient: class {
-    resolve?: () => void;
-    start(callback: (request: Record<string, unknown>) => Promise<'approve' | 'deny'>) {
-      sdk.manualApproval = callback;
-      const running = sdk.startApproval(callback);
-      if (running) return running;
-      return new Promise<void>((resolve) => {
-        this.resolve = resolve;
-      });
+vi.mock('@onecli-sh/sdk', () => {
+  class OneCLIApiError extends Error {
+    constructor(
+      readonly statusCode: number,
+      readonly code: string,
+      readonly details: Array<{ issue?: string }> = [],
+    ) {
+      super(`OneCLI ${statusCode} ${code}`);
     }
-    stop() {
-      sdk.stopApproval();
-      this.resolve?.();
+  }
+  class OneCLI {
+    services = {
+      iterate: async function* (vault: string) {
+        api.calls.push(`GET /v2/vaults/${vault}/services`);
+        for (const service of api.services) if (service.vaultId === vault) yield service;
+      },
+    };
+    agentSessions = { create: api.create, get: api.get, addService: api.addService };
+    approvals = { list: api.list, decide: api.decide };
+    static agentSession({ token }: { token: string }) {
+      return { sandbox: () => api.sandbox(token) };
     }
-  },
-}));
+  }
+  return { OneCLI, OneCLIApiError };
+});
 // Per run, so parallel runs never share one data directory.
 const { ADAPTER_DATA } = vi.hoisted(() => ({
   ADAPTER_DATA: `/tmp/nanoclaw-onecli-adapter-${process.pid}-${Date.now()}`,
@@ -54,11 +65,20 @@ vi.mock('../env.js', () => ({
   readEnvFile: () => ({
     ONECLI_URL: 'http://localhost:1',
     ONECLI_API_KEY: 'unused',
+    ONECLI_VAULT_ID: 'vault1',
     ANTHROPIC_BASE_URL: 'https://anthropic.example.com',
   }),
 }));
 
-import { contributionFromConfig, grantProviderCredentials, withProviderEnv } from './onecli.js';
+import {
+  claudeAuthEnv,
+  containerEnv,
+  contributionFromConfig,
+  grantProviderCredentials,
+  isHostLocalAddress,
+  remoteProxyWarning,
+  withProviderEnv,
+} from './onecli.js';
 import { recordProviderCredentials } from './onecli-provider-credentials.js';
 import { log } from '../log.js';
 import { getGatewayProviderRegistration } from './gateway-provider-registry.js';
@@ -83,108 +103,171 @@ const input = (sessionId: string): GatewaySessionInput => ({
   capabilities: {} as never,
 });
 
+const PEM = '-----BEGIN CERTIFICATE-----\nZml4dHVyZQ==\n-----END CERTIFICATE-----\n';
+const sessionEnv = (token: string): Record<string, string> => ({
+  HTTPS_PROXY: `http://x:${token}@127.0.0.1:10255`,
+  HTTP_PROXY: `http://x:${token}@127.0.0.1:10255`,
+  ONECLI_API_HOST: 'http://localhost:10256',
+  ONECLI_AGENT_TOKEN: token,
+  NODE_EXTRA_CA_CERTS: '/tmp/onecli/gateway-ca.pem',
+  SSL_CERT_FILE: '/tmp/onecli/ca-bundle.pem',
+  NO_PROXY: 'localhost,127.0.0.1',
+});
+
+/** The mocked SDK's error, as the adapter's own `instanceof` sees it. */
+async function apiError(status: number, code: string, details: Array<{ issue?: string }> = []): Promise<Error> {
+  const { OneCLIApiError } = await import('@onecli-sh/sdk');
+  const Ctor = OneCLIApiError as unknown as new (s: number, c: string, d: Array<{ issue?: string }>) => Error;
+  return new Ctor(status, code, details);
+}
+
+const sessionsFile = () => path.join(ADAPTER_DATA, 'onecli', 'sessions.json');
+const readSessions = (): SessionRecord => JSON.parse(fs.readFileSync(sessionsFile(), 'utf8'));
+function writeSessions(record: SessionRecord): void {
+  fs.mkdirSync(path.dirname(sessionsFile()), { recursive: true, mode: 0o700 });
+  fs.writeFileSync(sessionsFile(), JSON.stringify(record), { mode: 0o600 });
+}
+function addService(id: string, name: string, app: string | null = null, vaultId = 'vault1') {
+  api.services.push({ id, name, app, hosts: [`${id}.example.com`], vaultId });
+}
+/** A session OneCLI already holds, as an earlier spawn left it. */
+function liveSession(id: string, services: string[] = [], vaultId = 'vault1') {
+  const token = `oc_agent_${id}`;
+  api.sessions.set(id, { id, token, vaultId, services });
+  return { id, token, vaultId };
+}
+
+let fetchMock: MockInstance<typeof fetch>;
+let fetchRoutes: Record<string, (init?: RequestInit) => Response | Promise<Response>>;
+const fetched = (pathname: string) => fetchMock.mock.calls.some(([url]) => new URL(String(url)).pathname === pathname);
+
 beforeEach(() => {
   vi.clearAllMocks();
-  sdk.manualApproval = undefined;
+  fs.rmSync(ADAPTER_DATA, { recursive: true, force: true });
+  api.services.length = 0;
+  api.sessions.clear();
+  api.tokenErrors.clear();
+  api.calls.length = 0;
+  api.nextId = 0;
+  api.sandbox.mockImplementation(async (token: string) => {
+    const err = api.tokenErrors.get(token);
+    if (err) throw await apiError(err.status, err.code);
+    return { env: sessionEnv(token) };
+  });
+  api.create.mockImplementation(async (body: { vaultId: string; services: string[] }) => {
+    api.calls.push('POST /v2/agent-sessions');
+    const id = `ses${++api.nextId}`;
+    const token = `oc_agent_tok${api.nextId}`;
+    api.sessions.set(id, { id, token, vaultId: body.vaultId, services: [...body.services] });
+    return { id, token, env: sessionEnv(token) };
+  });
+  api.get.mockImplementation(async (id: string) => {
+    api.calls.push(`GET /v2/agent-sessions/${id}`);
+    return { id, services: (api.sessions.get(id)?.services ?? []).map((service) => ({ id: service })) };
+  });
+  api.addService.mockImplementation(async (id: string, service: string) => {
+    api.calls.push(`PUT /v2/agent-sessions/${id}/services/${service}`);
+    api.sessions.get(id)!.services.push(service);
+  });
+  api.list.mockResolvedValue({ data: [], truncated: false });
+  api.decide.mockResolvedValue({});
+  fetchRoutes = {
+    '/v1/gateway/ca': () => new Response(PEM),
+    '/v1/health': () => Response.json({ status: 'ok' }),
+    '/v1/secrets': () => Response.json([]),
+  };
+  fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async (url, init) => {
+    const { pathname } = new URL(String(url));
+    api.calls.push(`fetch ${pathname}`);
+    const route = fetchRoutes[pathname];
+    if (!route) throw new Error(`unexpected fetch ${String(url)}`);
+    return route(init);
+  });
 });
 
 afterEach(() => {
   vi.useRealTimers();
+  fetchMock.mockRestore();
   fs.rmSync(ADAPTER_DATA, { recursive: true, force: true });
 });
 
 describe('OneCLI gateway package', () => {
-  it.each(['copy-a', 'copy-b'])('leaves foreign requests untouched by the real SDK poller: %s', async (owned) => {
-    const { ApprovalClient } = await vi.importActual<typeof import('@onecli-sh/sdk')>('@onecli-sh/sdk');
-    const controller = new AbortController();
-    let client: InstanceType<typeof ApprovalClient>;
-    let callbacksSettled = 0;
-    sdk.startApproval.mockImplementationOnce((callback) => {
-      client = new ApprovalClient('http://fixture.test', '', 'http://fixture.test', null);
-      return client.start(async (request) => {
-        try {
-          return await callback(request);
-        } finally {
-          callbacksSettled++;
-        }
-      });
+  const approval = (id: string, sessionId: string | null, overrides: Partial<Approval> = {}): Approval => ({
+    id,
+    app: null,
+    createdAt: new Date(Date.now() + 1_000).toISOString(),
+    expiresAt: new Date(Date.now() + 30_000).toISOString(),
+    request: { action: null, details: [], host: 'api.example.test', method: 'POST', path: '/resource' },
+    serviceId: null,
+    sessionId,
+    sessionName: 'Group One',
+    status: 'pending',
+    tool: null,
+    vaultId: 'vault1',
+    ...overrides,
+  });
+  const twoGroups = () =>
+    writeSessions({
+      version: 1,
+      groups: {
+        'copy-a': { grants: [], session: { id: 'ses-a', token: 'oc_agent_a', vaultId: 'vault1' } },
+        'copy-b': { grants: [], session: { id: 'ses-b', token: 'oc_agent_b', vaultId: 'vault1' } },
+        g1: { grants: [], session: { id: 'ses-g1', token: 'oc_agent_g1', vaultId: 'vault1' } },
+      },
     });
-    sdk.stopApproval.mockImplementationOnce(() => client.stop());
+
+  it.each(['copy-a', 'copy-b'])('leaves foreign requests untouched: %s', async (owned) => {
+    twoGroups();
     const requests = ['copy-a', 'copy-b'].flatMap((group) =>
-      [false, true].map((stale) => ({
-        id: `${group}-${stale ? 'stale' : 'fresh'}`,
-        createdAt: new Date(stale ? 0 : Date.now() + 1000).toISOString(),
-        expiresAt: new Date(Date.now() + 30000).toISOString(),
-        method: 'POST',
-        host: 'api.example.test',
-        path: '/resource',
-        agent: { name: group, externalId: group },
-      })),
+      [false, true].map((stale) =>
+        approval(`${group}-${stale ? 'stale' : 'fresh'}`, `ses-${group.slice(-1)}`, {
+          createdAt: new Date(stale ? 0 : Date.now() + 1000).toISOString(),
+          sessionName: group,
+        }),
+      ),
     );
-    let polled = false;
-    const decisions: Array<{ id: string; decision: string }> = [];
-    const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async (url, options) => {
-      const endpoint = new URL(String(url));
-      if (endpoint.pathname.endsWith('/decision')) {
-        decisions.push({ id: endpoint.pathname.split('/')[3], ...JSON.parse(String(options?.body)) });
-        return new Response('{}');
-      }
-      if (!polled) {
-        polled = true;
-        return Response.json({ requests, timeoutSeconds: 30 });
-      }
-      return new Promise<Response>((_resolve, reject) => {
-        options!.signal!.addEventListener('abort', () => reject(new Error('stopped')), { once: true });
-      });
-    });
+    api.list.mockResolvedValue({ data: requests, truncated: false });
+    const controller = new AbortController();
     const decide = vi.fn(async () => 'approve' as const);
     const running = provider.approvals.subscribe(decide, controller.signal, undefined, {
       ownsAgentGroup: async (id: string) => id === owned,
     });
     try {
-      await vi.waitFor(() => expect(decisions.length).toBeGreaterThanOrEqual(2));
-      await vi.waitFor(() => expect(callbacksSettled).toBe(requests.length));
-      expect(decisions.sort((a, b) => a.id.localeCompare(b.id))).toEqual([
-        { id: `${owned}-fresh`, decision: 'approve' },
-        { id: `${owned}-stale`, decision: 'deny' },
+      await vi.waitFor(() => expect(api.decide).toHaveBeenCalledTimes(2));
+      expect(api.decide.mock.calls.sort(([a], [b]) => a.localeCompare(b))).toEqual([
+        [`${owned}-fresh`, { vault: 'vault1', decision: 'approve' }],
+        [`${owned}-stale`, { vault: 'vault1', decision: 'deny' }],
       ]);
       expect(decide).toHaveBeenCalledTimes(1);
     } finally {
       controller.abort();
       await running;
-      fetchMock.mockRestore();
     }
   });
 
-  it('submits no decision if installation ownership cannot be read', async () => {
+  it('submits no decision if installation ownership cannot be read, and asks again on the next poll', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    twoGroups();
+    api.list.mockResolvedValue({ data: [approval('a1', 'ses-g1')], truncated: false });
+    const ownsAgentGroup = vi.fn().mockRejectedValueOnce(new Error('ownership unavailable')).mockResolvedValue(false);
     const controller = new AbortController();
     const decide = vi.fn(async () => 'approve' as const);
-    const running = provider.approvals.subscribe(decide, controller.signal, undefined, {
-      ownsAgentGroup: async () => {
-        throw new Error('ownership unavailable');
-      },
-    });
-    try {
-      await vi.waitFor(() => expect(sdk.manualApproval).toBeTypeOf('function'));
-      await expect(
-        sdk.manualApproval!({
-          id: 'foreign',
-          createdAt: new Date(0).toISOString(),
-          agent: { name: 'other', externalId: 'other' },
-        }),
-      ).rejects.toThrow('ownership unavailable');
-      expect(decide).not.toHaveBeenCalled();
-    } finally {
-      controller.abort();
-      await running;
-    }
+    const running = provider.approvals.subscribe(decide, controller.signal, undefined, { ownsAgentGroup });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(decide).not.toHaveBeenCalled();
+    expect(api.decide).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(ownsAgentGroup).toHaveBeenCalledTimes(2);
+    expect(api.decide).not.toHaveBeenCalled();
+    controller.abort();
+    await running;
   });
 
   it('keeps same-basename stubs separate across destinations and agents on the real filesystem', () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'onecli-stubs-'));
     try {
       const config = {
-        env: {},
+        env: { SSL_CERT_FILE: '/tmp/bundle.pem' },
         caCertificate: 'CA',
         caCertificateContainerPath: '/tmp/ca.pem',
         credentialStubs: [
@@ -210,92 +293,59 @@ describe('OneCLI gateway package', () => {
   });
 
   it('propagates approval startup failure so core can reconnect', async () => {
-    sdk.startApproval.mockImplementationOnce(() => {
-      throw new Error('gateway URL unavailable');
-    });
-    await expect(subscribe(async () => 'deny', new AbortController().signal)).rejects.toThrow(
-      'gateway URL unavailable',
-    );
-    expect(sdk.stopApproval).toHaveBeenCalled();
-  });
-
-  it('exposes the pinned SDK gateway discovery rejection through the provider subscription', async () => {
-    const { ApprovalClient } = await vi.importActual<typeof import('@onecli-sh/sdk')>('@onecli-sh/sdk');
-    const fetchMock = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response('', { status: 503 }));
-    sdk.startApproval.mockImplementationOnce((callback) =>
-      new ApprovalClient('http://localhost:1', 'fixture', null, null).start(callback),
-    );
-    try {
-      await expect(subscribe(async () => 'deny', new AbortController().signal)).rejects.toThrow(
-        'Failed to resolve gateway URL',
-      );
-      expect(fetchMock).toHaveBeenCalledWith('http://localhost:1/v1/gateway-url', expect.anything());
-    } finally {
-      fetchMock.mockRestore();
-    }
+    api.list.mockRejectedValueOnce(await apiError(403, 'forbidden'));
+    await expect(subscribe(async () => 'deny', new AbortController().signal)).rejects.toThrow('403');
   });
 
   it('owns endpoint configuration and returns a typed session contribution', async () => {
     const controller = new AbortController();
     const lease = await provider.sessions.ensure(input('s1'), controller.signal);
 
-    expect(sdk.ensureAgent).toHaveBeenCalledWith({ name: 'Group One', identifier: 'g1' });
-    expect(sdk.getContainerConfig).toHaveBeenCalledWith({ agent: 'g1' });
+    expect(api.create).toHaveBeenCalledWith({ vaultId: 'vault1', services: [], noExpiry: true, name: 'Group One' });
     expect(lease.contribution).toMatchObject({
       env: {
-        HTTPS_PROXY: 'http://host.docker.internal:15001',
+        HTTPS_PROXY: 'http://x:oc_agent_tok1@host.docker.internal:10255',
         ANTHROPIC_BASE_URL: 'https://anthropic.example.com',
         ANTHROPIC_AUTH_TOKEN: 'gateway-managed',
       },
       networkAccess: {
         endpoint: 'host.docker.internal',
-        target: { kind: 'runtime', identity: 'onecli' },
+        target: { kind: 'runtime', identity: 'onecli-gateway' },
       },
     });
+    expect(JSON.stringify(lease.contribution)).not.toContain('unused');
+    expect(readSessions().groups.g1).toEqual({
+      grants: [],
+      session: { id: 'ses1', token: 'oc_agent_tok1', vaultId: 'vault1' },
+    });
+    expect(fs.statSync(sessionsFile()).mode & 0o777).toBe(0o600);
     expect(withProviderEnv({}, '')).toEqual({});
     controller.abort();
   });
 
   it('an adopted session (no provider given) reads and writes no grants', async () => {
-    const fetchMock = vi.spyOn(globalThis, 'fetch');
+    writeSessions({ version: 1, groups: { g1: { grants: [], session: liveSession('sesG1') } } });
     const controller = new AbortController();
-    try {
-      await provider.sessions.ensure(input('s1'), controller.signal);
-      expect(fetchMock).not.toHaveBeenCalled();
-    } finally {
-      controller.abort();
-      fetchMock.mockRestore();
-    }
+    await provider.sessions.ensure(input('s1'), controller.signal);
+    expect(api.calls).toEqual(['fetch /v1/gateway/ca']);
+    controller.abort();
   });
 
   it('a new group gets only the model credential for its provider, before its container config', async () => {
     writeRecord(ADAPTER_DATA, { claude: ['sec-model'], codex: ['sec-codex'] });
-    const gateway = fakeGateway();
-    const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(gateway.fetch);
-    sdk.getContainerConfig.mockImplementationOnce(async () => {
-      gateway.calls.push('container-config');
-      return {
-        env: { HTTPS_PROXY: 'http://host.docker.internal:15001' },
-        caCertificate: 'fixture-ca',
-        caCertificateContainerPath: '/tmp/onecli-ca.pem',
-      };
-    });
+    for (const { id, name } of DEFAULT_VAULT) addService(id, name);
     const controller = new AbortController();
-    try {
-      await provider.sessions.ensure(groupInput('g1'), controller.signal);
-      expect(gateway.calls).toEqual([
-        'GET /v1/agents',
-        'GET /v1/agents/oc-g1/grants',
-        'GET /v1/secrets',
-        'PUT /v1/agents/oc-g1/grants/secrets/sec-model',
-        'done /v1/agents/oc-g1/grants/secrets/sec-model',
-        'container-config',
-      ]);
-      expect(gateway.auth).toBe('Bearer unused');
-    } finally {
-      controller.abort();
-      fetchMock.mockRestore();
-    }
+    await provider.sessions.ensure(groupInput('g1'), controller.signal);
+    expect(api.calls).toEqual([
+      'GET /v2/vaults/vault1/services',
+      'POST /v2/agent-sessions',
+      'GET /v2/agent-sessions/ses1',
+      'GET /v2/vaults/vault1/services',
+      'PUT /v2/agent-sessions/ses1/services/sec-model',
+      'fetch /v1/gateway/ca',
+    ]);
+    expect(api.sessions.get('ses1')!.services).toEqual(['sec-model']);
+    controller.abort();
   });
 
   let data: string;
@@ -304,7 +354,7 @@ describe('OneCLI gateway package', () => {
   });
   afterEach(() => fs.rmSync(data, { recursive: true, force: true }));
   const grant = (gateway: ReturnType<typeof fakeGateway>, provider = 'claude') =>
-    grantProviderCredentials('g1', provider, { baseUrl: 'http://gw.test', fetchImpl: gateway.fetch, dataDir: data });
+    grantProviderCredentials(SESSION, 'g1', provider, { client: gateway.client, dataDir: data });
   const attached = (gateway: ReturnType<typeof fakeGateway>) =>
     gateway.calls.filter((c) => c.startsWith('PUT ')).map((c) => c.split('/').at(-1));
 
@@ -313,14 +363,13 @@ describe('OneCLI gateway package', () => {
     const gateway = fakeGateway();
     await expect(grant(gateway)).resolves.toEqual(['sec-model']);
     expect(attached(gateway)).toEqual(['sec-model']);
-    expect(gateway.calls.some((c) => c.includes('/connections'))).toBe(false);
   });
 
   it('a group that switched provider gets the new provider credential and keeps the old grant', async () => {
     writeRecord(data, { claude: ['sec-model'], codex: ['sec-codex'] });
     const gateway = fakeGateway({ held: ['sec-model'] });
     await expect(grant(gateway, 'codex')).resolves.toEqual(['sec-codex']);
-    expect(gateway.calls).not.toContain('DELETE /v1/agents/oc-g1/grants/secrets/sec-model');
+    expect(gateway.held).toEqual(['sec-model', 'sec-codex']);
   });
 
   it('attaches nothing when the agent already holds its model credential', async () => {
@@ -512,16 +561,10 @@ describe('OneCLI gateway package', () => {
         { id: 'sec-recorded', name: 'Claude for work' },
         { id: 'sec-legacy', name: 'Anthropic' },
       ],
-    });
-    const fetchImpl = (async (url: string | URL | Request, init?: RequestInit) => {
-      const res = await gateway.fetch(url, init);
       // The lock holder commits its own recorded id and then dies holding the lock.
-      if (new URL(String(url)).pathname === '/v1/secrets') writeRecord(data, { claude: ['sec-recorded'] });
-      return res;
-    }) as typeof fetch;
-    await expect(
-      grantProviderCredentials('g1', 'claude', { baseUrl: 'http://gw.test', fetchImpl, dataDir: data }),
-    ).resolves.toEqual(['sec-recorded']);
+      onVaultRead: () => writeRecord(data, { claude: ['sec-recorded'] }),
+    });
+    await expect(grant(gateway)).resolves.toEqual(['sec-recorded']);
   });
 
   it('a login that records its id while this spawn reads the vault wins over the legacy match', async () => {
@@ -530,17 +573,10 @@ describe('OneCLI gateway package', () => {
         { id: 'sec-recorded', name: 'Claude for work' },
         { id: 'sec-legacy', name: 'Anthropic' },
       ],
-    });
-    const fetchImpl = (async (url: string | URL | Request, init?: RequestInit) => {
-      const res = await gateway.fetch(url, init);
       // A setup script records its id (the real writer leaves `matched` unset) mid-spawn.
-      if (new URL(String(url)).pathname === '/v1/secrets')
-        await recordProviderCredentials(data, 'claude', ['sec-recorded']);
-      return res;
-    }) as typeof fetch;
-    await expect(
-      grantProviderCredentials('g1', 'claude', { baseUrl: 'http://gw.test', fetchImpl, dataDir: data }),
-    ).resolves.toEqual(['sec-recorded']);
+      onVaultRead: () => recordProviderCredentials(data, 'claude', ['sec-recorded']),
+    });
+    await expect(grant(gateway)).resolves.toEqual(['sec-recorded']);
     expect(readRecord(data)).toEqual({ providers: { claude: ['sec-recorded'] }, matched: ['claude'] });
   });
 
@@ -559,16 +595,12 @@ describe('OneCLI gateway package', () => {
       fs.mkdirSync(path.join(data, 'onecli'), { recursive: true });
       fs.writeFileSync(path.join(data, 'onecli', 'provider-credentials.json.lock'), 'other-host 1');
     }
-    const gateway = fakeGateway({ vault: [{ id: 'sec-other', name: 'Anthropic' }] });
-    const fetchImpl = (async (url: string | URL | Request, init?: RequestInit) => {
-      const res = await gateway.fetch(url, init);
+    const gateway = fakeGateway({
+      vault: [{ id: 'sec-other', name: 'Anthropic' }],
       // This install's login saves and records sec-own after the vault list was taken.
-      if (new URL(String(url)).pathname === '/v1/secrets') writeRecord(data, { claude: ['sec-own'] }, []);
-      return res;
-    }) as typeof fetch;
-    await expect(
-      grantProviderCredentials('g1', 'claude', { baseUrl: 'http://gw.test', fetchImpl, dataDir: data }),
-    ).resolves.toEqual([]);
+      onVaultRead: () => writeRecord(data, { claude: ['sec-own'] }, []),
+    });
+    await expect(grant(gateway)).resolves.toEqual([]);
     expect(gateway.calls.some((c) => c.includes('sec-other'))).toBe(false);
     if (!held) expect(readRecord(data)).toEqual({ providers: { claude: ['sec-own'] }, matched: ['claude'] });
   });
@@ -579,15 +611,9 @@ describe('OneCLI gateway package', () => {
         { id: 'sec-a', name: 'Anthropic' },
         { id: 'sec-b', name: 'Anthropic' },
       ],
+      onVaultRead: () => recordProviderCredentials(data, 'claude', ['sec-a']),
     });
-    const fetchImpl = (async (url: string | URL | Request, init?: RequestInit) => {
-      const res = await gateway.fetch(url, init);
-      if (new URL(String(url)).pathname === '/v1/secrets') await recordProviderCredentials(data, 'claude', ['sec-a']);
-      return res;
-    }) as typeof fetch;
-    await expect(
-      grantProviderCredentials('g1', 'claude', { baseUrl: 'http://gw.test', fetchImpl, dataDir: data }),
-    ).resolves.toEqual(['sec-a']);
+    await expect(grant(gateway)).resolves.toEqual(['sec-a']);
   });
 
   it('a match another host finished meanwhile is not repeated (checked again under the lock)', async () => {
@@ -596,16 +622,10 @@ describe('OneCLI gateway package', () => {
         { id: 'sec-recorded', name: 'Claude for work' },
         { id: 'sec-legacy', name: 'Anthropic' },
       ],
-    });
-    const fetchImpl = (async (url: string | URL | Request, init?: RequestInit) => {
-      const res = await gateway.fetch(url, init);
       // Another host process records its id and finishes the match while this one reads the vault.
-      if (new URL(String(url)).pathname === '/v1/secrets') writeRecord(data, { claude: ['sec-recorded'] });
-      return res;
-    }) as typeof fetch;
-    await expect(
-      grantProviderCredentials('g1', 'claude', { baseUrl: 'http://gw.test', fetchImpl, dataDir: data }),
-    ).resolves.toEqual(['sec-recorded']);
+      onVaultRead: () => writeRecord(data, { claude: ['sec-recorded'] }),
+    });
+    await expect(grant(gateway)).resolves.toEqual(['sec-recorded']);
     expect(readRecord(data)).toEqual({ providers: { claude: ['sec-recorded'] }, matched: ['claude'] });
   });
 
@@ -636,73 +656,63 @@ describe('OneCLI gateway package', () => {
     await expect(grant(fakeGateway())).rejects.toThrow(/must hold provider names/);
   });
 
-  it('attaches nothing and records nothing on a gateway without the grants API, where agents are in all mode', async () => {
-    const gateway = fakeGateway({ grantsStatus: 404, grantsBody: UNKNOWN_ROUTE_404 });
-    await expect(
-      grantProviderCredentials('g1', 'claude', { baseUrl: 'http://gw.test/', fetchImpl: gateway.fetch, dataDir: data }),
-    ).resolves.toBeNull();
-    expect(gateway.calls).toEqual(['GET /v1/agents', 'GET /v1/agents/oc-g1/grants']);
-    expect(fs.existsSync(path.join(data, 'onecli'))).toBe(false);
-  });
-
-  it('treats any other grants 404 (agent not found) as a failure, not as a gateway without grants', async () => {
-    const gateway = fakeGateway({ grantsStatus: 404, grantsBody: AGENT_NOT_FOUND_404 });
-    await expect(grant(gateway)).rejects.toThrow(/returned 404/);
-    expect(gateway.calls).not.toContain('GET /v1/secrets');
-  });
-
   it('an interrupted first setup is repaired by the next spawn; nothing is deleted', async () => {
     writeRecord(ADAPTER_DATA, { claude: ['sec-model'] });
-    const world = statefulGateway({ vault: ['sec-model', 'sec-vercel'], failPuts: 1 });
-    sdk.ensureAgent.mockImplementation(world.ensureAgent);
-    const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(world.fetch);
+    addService('sec-model', 'sec-model');
+    addService('sec-vercel', 'sec-vercel');
+    api.addService.mockRejectedValueOnce(await apiError(503, 'unavailable'));
     const first = new AbortController();
     const second = new AbortController();
     try {
       await expect(provider.sessions.ensure(groupInput('g1'), first.signal)).rejects.toThrow(
         /could not grant the claude model credential to agent group g1.*the next spawn retries/,
       );
-      expect(world.held('g1')).toEqual([]);
-      expect(sdk.getContainerConfig).not.toHaveBeenCalled();
+      expect(api.sessions.get('ses1')!.services).toEqual([]);
+      expect(fetched('/v1/gateway/ca')).toBe(false);
       await provider.sessions.ensure(groupInput('g1'), second.signal);
-      expect(world.held('g1')).toEqual(['sec-model']);
-      expect(world.deletes).toBe(0);
+      expect(api.sessions.get('ses1')!.services).toEqual(['sec-model']);
+      expect(api.create).toHaveBeenCalledTimes(1);
     } finally {
       first.abort();
       second.abort();
-      fetchMock.mockRestore();
-      sdk.ensureAgent.mockImplementation(async (_input: { name: string; identifier: string }) => ({ created: false }));
     }
   });
 
-  it('concurrent spawns for one group share one ensureAgent and one grants check, and all wait for it', async () => {
+  it('concurrent spawns for one group share one session start and one grants check, and all wait for it', async () => {
     writeRecord(ADAPTER_DATA, { claude: ['sec-model'] });
-    const gateway = fakeGateway({ putDelayMs: 20 });
-    const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(gateway.fetch);
+    addService('sec-model', 'Anthropic');
+    const add = api.addService.getMockImplementation()!;
+    api.addService.mockImplementationOnce(async (id: string, service: string) => {
+      await new Promise((r) => setTimeout(r, 20));
+      await add(id, service);
+      api.calls.push('granted');
+    });
     const first = new AbortController();
     const second = new AbortController();
     try {
       await Promise.all([
-        provider.sessions.ensure(groupInput('g1'), first.signal).then(() => gateway.calls.push('ready 1')),
-        provider.sessions.ensure(groupInput('g1'), second.signal).then(() => gateway.calls.push('ready 2')),
+        provider.sessions.ensure(groupInput('g1'), first.signal).then(() => api.calls.push('ready 1')),
+        provider.sessions.ensure(groupInput('g1'), second.signal).then(() => api.calls.push('ready 2')),
       ]);
-      const granted = gateway.calls.indexOf('done /v1/agents/oc-g1/grants/secrets/sec-model');
+      const granted = api.calls.indexOf('granted');
       expect(granted).toBeGreaterThan(-1);
-      expect(gateway.calls.indexOf('ready 1')).toBeGreaterThan(granted);
-      expect(gateway.calls.indexOf('ready 2')).toBeGreaterThan(granted);
-      expect(sdk.ensureAgent).toHaveBeenCalledTimes(1);
-      expect(gateway.calls.filter((c) => c === 'GET /v1/agents/oc-g1/grants')).toHaveLength(1);
+      expect(api.calls.indexOf('ready 1')).toBeGreaterThan(granted);
+      expect(api.calls.indexOf('ready 2')).toBeGreaterThan(granted);
+      expect(api.create).toHaveBeenCalledTimes(1);
+      expect(api.get).toHaveBeenCalledTimes(1);
     } finally {
       first.abort();
       second.abort();
-      fetchMock.mockRestore();
     }
   });
 
   it('a failed grant fails every concurrent spawn for the group', async () => {
     writeRecord(ADAPTER_DATA, { claude: ['sec-model'] });
-    const gateway = fakeGateway({ putStatus: 500, putDelayMs: 20 });
-    const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(gateway.fetch);
+    addService('sec-model', 'Anthropic');
+    api.addService.mockImplementationOnce(async () => {
+      await new Promise((r) => setTimeout(r, 20));
+      throw await apiError(500, 'internal');
+    });
     const first = new AbortController();
     const second = new AbortController();
     try {
@@ -711,13 +721,71 @@ describe('OneCLI gateway package', () => {
         provider.sessions.ensure(groupInput('g1'), second.signal),
       ]);
       expect(results.map((r) => r.status)).toEqual(['rejected', 'rejected']);
-      expect(gateway.calls.some((c) => c.startsWith('DELETE'))).toBe(false);
-      expect(sdk.getContainerConfig).not.toHaveBeenCalled();
+      expect(fetched('/v1/gateway/ca')).toBe(false);
     } finally {
       first.abort();
       second.abort();
-      fetchMock.mockRestore();
     }
+  });
+
+  describe('Claude login placeholder', () => {
+    const secrets = (...rows: Array<Record<string, unknown>>) => {
+      fetchRoutes['/v1/secrets'] = () => Response.json(rows);
+    };
+    const key = (id: string, authMode: string, scope = 'workspace') => ({
+      id,
+      type: 'anthropic',
+      scope,
+      metadata: { authMode },
+    });
+
+    it('gives a Claude agent the placeholder of its key kind when no custom endpoint is set', async () => {
+      secrets(key('sec-api', 'api-key'));
+      await expect(claudeAuthEnv('claude', 'vault1', ADAPTER_DATA, '')).resolves.toEqual({
+        ANTHROPIC_API_KEY: 'placeholder',
+      });
+      secrets(key('sec-oauth', 'oauth'), { id: 'sec-openai', type: 'openai', metadata: { authMode: 'api-key' } });
+      await expect(claudeAuthEnv('claude', 'vault1', ADAPTER_DATA, '')).resolves.toEqual({
+        CLAUDE_CODE_OAUTH_TOKEN: 'placeholder',
+      });
+      expect(fetchMock).toHaveBeenCalledWith('http://localhost:1/v1/secrets', {
+        headers: { Authorization: 'Bearer unused', 'X-Workspace-Id': 'vault1' },
+        signal: expect.any(AbortSignal),
+      });
+    });
+
+    it('follows the key the gateway injects: recorded, then the vault one, then the lowest id', async () => {
+      secrets(key('sec-b', 'oauth'), key('sec-a', 'api-key'), key('sec-0org', 'api-key', 'organization'));
+      await expect(claudeAuthEnv('claude', 'vault1', ADAPTER_DATA, '')).resolves.toEqual({
+        ANTHROPIC_API_KEY: 'placeholder',
+      });
+      await recordProviderCredentials(ADAPTER_DATA, 'claude', ['sec-b', 'sec-0org']);
+      await expect(claudeAuthEnv('claude', 'vault1', ADAPTER_DATA, '')).resolves.toEqual({
+        CLAUDE_CODE_OAUTH_TOKEN: 'placeholder',
+      });
+    });
+
+    it('defaults to the API key placeholder for a key with no kind or a refused read, and stops on an API outage', async () => {
+      secrets({ id: 'sec-legacy', type: 'anthropic', metadata: null });
+      await expect(claudeAuthEnv('claude', 'vault1', ADAPTER_DATA, '')).resolves.toEqual({
+        ANTHROPIC_API_KEY: 'placeholder',
+      });
+      fetchRoutes['/v1/secrets'] = () => new Response('no', { status: 403 });
+      await expect(claudeAuthEnv('claude', 'vault1', ADAPTER_DATA, '')).resolves.toEqual({
+        ANTHROPIC_API_KEY: 'placeholder',
+      });
+      fetchRoutes['/v1/secrets'] = () => new Response('down', { status: 503 });
+      await expect(claudeAuthEnv('claude', 'vault1', ADAPTER_DATA, '')).rejects.toThrow('status 503');
+    });
+
+    it('leaves other agents and a custom endpoint alone, without a read', async () => {
+      await expect(claudeAuthEnv('codex', 'vault1', ADAPTER_DATA, '')).resolves.toEqual({});
+      await expect(claudeAuthEnv(undefined, 'vault1', ADAPTER_DATA, '')).resolves.toEqual({});
+      await expect(claudeAuthEnv('claude', 'vault1', ADAPTER_DATA, 'https://anthropic.example.com')).resolves.toEqual(
+        {},
+      );
+      expect(fetched('/v1/secrets')).toBe(false);
+    });
   });
 
   describe('ChatGPT login stand-in', () => {
@@ -738,13 +806,10 @@ describe('OneCLI gateway package', () => {
         account_id: 'onecli-managed',
       },
     });
-    const withStub = () =>
-      sdk.getContainerConfig.mockResolvedValueOnce({
-        env: { HTTPS_PROXY: 'http://host.docker.internal:15001' },
-        caCertificate: 'fixture-ca',
-        caCertificateContainerPath: '/tmp/onecli-ca.pem',
-        credentialStubs: [{ containerPath: '/home/node/.codex/auth.json', content: stubContent }],
-      } as never);
+    const withStub = () => {
+      fetchRoutes['/v1/credential-stubs/codex'] = () => Response.json({ content: stubContent });
+    };
+    const codexGroup = () => groupInput('g1', 'codex');
     const stagedStub = (lease: Awaited<ReturnType<typeof provider.sessions.ensure>>) =>
       JSON.parse(
         fs.readFileSync(
@@ -759,17 +824,16 @@ describe('OneCLI gateway package', () => {
 
     it('stages the stored login workspace id from OneCLI secret metadata', async () => {
       withStub();
-      const fetchMock = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      fetchRoutes['/v1/secrets'] = () =>
         Response.json([
           { type: 'anthropic', metadata: { authMode: 'oauth' } },
           { type: 'openai', metadata: { authMode: 'oauth', accountId: 'ws-real-1' } },
-        ]),
-      );
+        ]);
       const controller = new AbortController();
       try {
-        const lease = await provider.sessions.ensure(input('s1'), controller.signal);
+        const lease = await provider.sessions.ensure(codexGroup(), controller.signal);
         expect(fetchMock).toHaveBeenCalledWith('http://localhost:1/v1/secrets', {
-          headers: { Authorization: 'Bearer unused' },
+          headers: { Authorization: 'Bearer unused', 'X-Workspace-Id': 'vault1' },
           signal: expect.any(AbortSignal),
         });
         const staged = stagedStub(lease);
@@ -779,20 +843,23 @@ describe('OneCLI gateway package', () => {
         expect(authClaims(staged)).toEqual({ chatgpt_user_id: 'onecli-managed', chatgpt_account_id: 'ws-real-1' });
       } finally {
         controller.abort();
-        fetchMock.mockRestore();
       }
     });
 
-    it('stops the spawn when OneCLI cannot serve the metadata, as for container config', async () => {
+    it('stops the spawn when OneCLI cannot serve the stand-in or the metadata, as for the certificate', async () => {
+      fetchRoutes['/v1/credential-stubs/codex'] = () => new Response('', { status: 503 });
+      await expect(provider.sessions.ensure(codexGroup(), new AbortController().signal)).rejects.toThrow(
+        'OneCLI Codex login stand-in unavailable',
+      );
       withStub();
-      const fetchMock = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response('', { status: 503 }));
-      try {
-        await expect(provider.sessions.ensure(input('s1'), new AbortController().signal)).rejects.toThrow(
-          'OneCLI secret metadata unavailable',
-        );
-      } finally {
-        fetchMock.mockRestore();
-      }
+      fetchRoutes['/v1/secrets'] = () => new Response('', { status: 503 });
+      await expect(provider.sessions.ensure(codexGroup(), new AbortController().signal)).rejects.toThrow(
+        'OneCLI secret metadata unavailable',
+      );
+      fetchRoutes['/v1/gateway/ca'] = () => new Response('', { status: 503 });
+      await expect(provider.sessions.ensure(input('s1'), new AbortController().signal)).rejects.toThrow(
+        'OneCLI gateway certificate unavailable',
+      );
     });
 
     it('keeps the placeholder and warns when the metadata is refused or names no single login', async () => {
@@ -804,37 +871,35 @@ describe('OneCLI gateway package', () => {
         ]),
       ]) {
         withStub();
+        fetchRoutes['/v1/secrets'] = () => response;
         vi.mocked(log.warn).mockClear();
-        const fetchMock = vi.spyOn(globalThis, 'fetch').mockResolvedValue(response);
         const controller = new AbortController();
         try {
-          const lease = await provider.sessions.ensure(input('s1'), controller.signal);
+          const lease = await provider.sessions.ensure(codexGroup(), controller.signal);
           expect(stagedStub(lease).tokens.account_id).toBe('onecli-managed');
           expect(authClaims(stagedStub(lease))).not.toHaveProperty('chatgpt_plan_type');
           expect(log.warn).toHaveBeenCalledWith(expect.stringContaining('placeholder account id'), expect.anything());
         } finally {
           controller.abort();
-          fetchMock.mockRestore();
         }
       }
     });
 
     it('does not ask OneCLI for metadata when no stand-in needs it', async () => {
-      const fetchMock = vi.spyOn(globalThis, 'fetch');
       const controller = new AbortController();
       try {
         await provider.sessions.ensure(input('s1'), controller.signal);
-        expect(fetchMock).not.toHaveBeenCalled();
+        expect(fetched('/v1/secrets')).toBe(false);
+        expect(fetched('/v1/credential-stubs/codex')).toBe(false);
       } finally {
         controller.abort();
-        fetchMock.mockRestore();
       }
     });
   });
 
   it('shares one health monitor across live leases and reports failure to each session', async () => {
     vi.useFakeTimers();
-    const fetchMock = vi.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('offline'));
+    fetchRoutes['/v1/health'] = () => Promise.reject(new Error('offline'));
     const firstController = new AbortController();
     const secondController = new AbortController();
     const first = await provider.sessions.ensure(input('s1'), firstController.signal);
@@ -845,62 +910,227 @@ describe('OneCLI gateway package', () => {
 
     expect(vi.getTimerCount()).toBe(1);
     await vi.advanceTimersByTimeAsync(5_000);
-    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(fetchMock.mock.calls.filter(([url]) => String(url).endsWith('/v1/health'))).toHaveLength(1);
     expect(unavailable).toHaveBeenCalledTimes(2);
     expect(vi.getTimerCount()).toBe(0);
 
     firstController.abort();
     secondController.abort();
-    fetchMock.mockRestore();
   });
 
   it('translates native approvals once and stops the subscription on cancellation', async () => {
+    twoGroups();
+    const native = approval('native-1', 'ses-g1', {
+      sessionName: 'Group <@U123>',
+      request: {
+        action: null,
+        details: [],
+        host: 'api.example.test:443',
+        method: 'POST',
+        path: '/resource',
+      },
+    });
+    api.list.mockResolvedValue({
+      data: [native, approval('stale', 'ses-g1', { createdAt: new Date(0).toISOString() })],
+    });
     const decide = vi.fn(async (_request: GatewayApprovalRequest) => 'approve' as const);
     const controller = new AbortController();
     const subscription = subscribe(decide, controller.signal);
-    await vi.waitFor(() => expect(sdk.manualApproval).toBeTypeOf('function'));
-    const createdAt = new Date(Date.now() + 1_000).toISOString();
+    await vi.waitFor(() => expect(api.decide).toHaveBeenCalledTimes(2));
 
-    await expect(
-      sdk.manualApproval!({
-        id: 'native-1',
-        createdAt,
-        expiresAt: new Date(Date.now() + 30_000).toISOString(),
-        method: 'POST',
-        host: 'api.example.test',
-        path: '/resource',
-        bodyPreview: '{"safe":"preview","mention":"<@U123>"}',
-        agent: { name: 'Group <@U123>', externalId: 'g1' },
-      }),
-    ).resolves.toBe('approve');
     expect(decide).toHaveBeenCalledWith(
       expect.objectContaining({
         id: 'native-1',
         trigger: 'policy',
         destination: { host: 'api.example.test', method: 'POST' },
         agentGroupId: 'g1',
-        createdAt,
+        createdAt: native.createdAt,
         title: 'Credentials Request',
         audit: { method: 'POST', host: 'api.example.test', path: '/resource' },
       }),
     );
     expect(decide.mock.calls[0][0].question).not.toContain('<@U123>');
-
-    await expect(
-      sdk.manualApproval!({
-        id: 'stale',
-        createdAt: new Date(0).toISOString(),
-        method: 'GET',
-        host: 'api.example.test',
-        path: '/',
-        agent: { name: 'Group One', externalId: 'g1' },
-      }),
-    ).resolves.toBe('deny');
+    expect(api.decide).toHaveBeenCalledWith('native-1', { vault: 'vault1', decision: 'approve' });
+    expect(api.decide).toHaveBeenCalledWith('stale', { vault: 'vault1', decision: 'deny' });
     expect(decide).toHaveBeenCalledTimes(1);
 
     controller.abort();
     await subscription;
-    expect(sdk.stopApproval).toHaveBeenCalledOnce();
+  });
+
+  it('leaves an unavailable card unanswered and ignores a call answered elsewhere', async () => {
+    twoGroups();
+    api.list.mockResolvedValue({ data: [approval('unavailable', 'ses-g1'), approval('gone', 'ses-g1')] });
+    api.decide.mockRejectedValueOnce(await apiError(409, 'conflict'));
+    const decide = vi.fn(async (request: GatewayApprovalRequest) =>
+      request.id === 'unavailable' ? ('unavailable' as const) : ('deny' as const),
+    );
+    const controller = new AbortController();
+    const subscription = subscribe(decide, controller.signal);
+    await vi.waitFor(() => expect(api.decide).toHaveBeenCalledTimes(1));
+    expect(api.decide).toHaveBeenCalledWith('gone', { vault: 'vault1', decision: 'deny' });
+    expect(log.error).not.toHaveBeenCalled();
+    controller.abort();
+    await subscription;
+  });
+});
+
+describe('OneCLI agent sessions', () => {
+  beforeEach(() => {
+    addService('sec-model', 'Anthropic', 'anthropic');
+    addService('sec-tavily', 'Tavily');
+    writeRecord(ADAPTER_DATA, { claude: ['sec-model'] });
+  });
+
+  it('starts a new group with the services granted to it and reuses its session on later spawns', async () => {
+    writeSessions({ version: 1, groups: { g1: { grants: ['sec-tavily', 'sec-gone'] } } });
+    const controller = new AbortController();
+    await provider.sessions.ensure(groupInput('g1'), controller.signal);
+    await provider.sessions.ensure(groupInput('g1'), controller.signal);
+    controller.abort();
+    expect(api.create).toHaveBeenCalledTimes(1);
+    expect(api.create).toHaveBeenCalledWith(expect.objectContaining({ services: ['sec-tavily'] }));
+    expect(api.sessions.get('ses1')!.services).toEqual(['sec-tavily', 'sec-model']);
+    expect(api.sandbox).toHaveBeenCalledWith('oc_agent_tok1');
+  });
+
+  it('starts the group on the vault its entry names', async () => {
+    addService('sec-model2', 'Anthropic', 'anthropic', 'vault2');
+    writeRecord(ADAPTER_DATA, { claude: ['sec-model2'] });
+    writeSessions({ version: 1, groups: { g1: { vaultId: 'vault2', grants: [] } } });
+    const controller = new AbortController();
+    await provider.sessions.ensure(groupInput('g1'), controller.signal);
+    controller.abort();
+    expect(api.create).toHaveBeenCalledWith(expect.objectContaining({ vaultId: 'vault2' }));
+    expect(api.sessions.get('ses1')!.services).toEqual(['sec-model2']);
+  });
+
+  it.each([
+    [410, 'session_over'],
+    [401, 'unauthenticated'],
+    [404, 'not_found'],
+  ])('replaces a session whose token answers %s %s', async (status, code) => {
+    const old = liveSession('sesOld', ['sec-model']);
+    api.tokenErrors.set(old.token, { status, code });
+    writeSessions({ version: 1, groups: { g1: { grants: ['sec-tavily'], session: old } } });
+    const controller = new AbortController();
+    const lease = await provider.sessions.ensure(groupInput('g1'), controller.signal);
+    controller.abort();
+    expect(api.create).toHaveBeenCalledWith(expect.objectContaining({ services: ['sec-tavily'] }));
+    expect(readSessions().groups.g1).toEqual({
+      grants: ['sec-tavily'],
+      session: { id: 'ses1', token: 'oc_agent_tok1', vaultId: 'vault1' },
+    });
+    expect(lease.contribution.env!.HTTPS_PROXY).toContain('oc_agent_tok1');
+  });
+
+  it('fails the spawn for a paused or unreachable session and never starts another', async () => {
+    const old = liveSession('sesOld');
+    writeSessions({ version: 1, groups: { g1: { grants: [], session: old } } });
+    for (const [status, code] of [
+      [403, 'session_paused'],
+      [500, 'internal'],
+    ] as const) {
+      api.tokenErrors.set(old.token, { status, code });
+      await expect(provider.sessions.ensure(groupInput('g1'), new AbortController().signal)).rejects.toThrow(code);
+    }
+    expect(api.create).not.toHaveBeenCalled();
+  });
+
+  it('never starts a session for a surviving container', async () => {
+    const adopt = { ...groupInput('g1'), disposition: 'adopt' as const, provider: undefined };
+    await expect(provider.sessions.ensure(adopt, new AbortController().signal)).rejects.toThrow(
+      'no live OneCLI session to adopt',
+    );
+    const old = liveSession('sesOld');
+    api.tokenErrors.set(old.token, { status: 410, code: 'session_over' });
+    writeSessions({ version: 1, groups: { g1: { grants: [], session: old } } });
+    await expect(provider.sessions.ensure(adopt, new AbortController().signal)).rejects.toThrow(
+      'no live OneCLI session to adopt',
+    );
+    expect(api.create).not.toHaveBeenCalled();
+  });
+
+  it('gives a session the group id beside its name when a live session already has the name', async () => {
+    api.create.mockRejectedValueOnce(await apiError(409, 'conflict', [{ issue: 'name_taken' }]));
+    const controller = new AbortController();
+    await provider.sessions.ensure({ ...groupInput('g1'), groupName: 'x'.repeat(80) }, controller.signal);
+    controller.abort();
+    expect(api.create.mock.calls.map(([body]) => body.name)).toEqual([
+      'x'.repeat(64),
+      `${'x'.repeat(64 - ' (g1)'.length)} (g1)`,
+    ]);
+    api.create.mockRejectedValueOnce(await apiError(409, 'conflict', [{ issue: 'something_else' }]));
+    await expect(provider.sessions.ensure(groupInput('g2'), new AbortController().signal)).rejects.toThrow('409');
+  });
+
+  it('uses a session another spawn recorded while this one waited for the lock', async () => {
+    const old = liveSession('sesOld');
+    writeSessions({ version: 1, groups: { g1: { grants: [], session: old } } });
+    const fresh = liveSession('sesNew');
+    api.sandbox.mockImplementationOnce(async () => {
+      writeSessions({ version: 1, groups: { g1: { grants: [], session: fresh } } });
+      throw await apiError(410, 'session_over');
+    });
+    const controller = new AbortController();
+    const lease = await provider.sessions.ensure(groupInput('g1'), controller.signal);
+    controller.abort();
+    expect(api.create).not.toHaveBeenCalled();
+    expect(lease.contribution.env!.HTTPS_PROXY).toContain('oc_agent_sesNew');
+  });
+
+  it('refuses to start a second session when the record cannot be read', async () => {
+    fs.mkdirSync(path.dirname(sessionsFile()), { recursive: true });
+    fs.writeFileSync(sessionsFile(), '{"version":2}');
+    await expect(provider.sessions.ensure(groupInput('g1'), new AbortController().signal)).rejects.toThrow(
+      'must map agent group ids',
+    );
+    expect(api.create).not.toHaveBeenCalled();
+  });
+
+  it('mounts the certificate alone at NODE_EXTRA_CA_CERTS and a bundle holding it at SSL_CERT_FILE', async () => {
+    const controller = new AbortController();
+    const lease = await provider.sessions.ensure(groupInput('g1'), controller.signal);
+    controller.abort();
+    const ca = lease.contribution.mounts!.find((m) => m.containerPath === '/tmp/onecli/gateway-ca.pem')!;
+    const bundle = lease.contribution.mounts!.find((m) => m.containerPath === '/tmp/onecli/ca-bundle.pem')!;
+    expect(fs.readFileSync(ca.hostPath, 'utf8')).toBe(PEM);
+    expect(fs.readFileSync(bundle.hostPath, 'utf8')).toContain(PEM.trim());
+    expect(lease.contribution.mounts).toHaveLength(2);
+    expect(() =>
+      contributionFromConfig({ env: {}, caCertificate: PEM, caCertificateContainerPath: '/ca.pem' }, 'g1'),
+    ).toThrow('names no certificate bundle');
+  });
+
+  it.each([
+    ['localhost', true],
+    ['127.8.0.1', true],
+    ['[::1]', true],
+    ['172.17.0.1', true],
+    ['host.docker.internal', true],
+    ['172.32.0.1', false],
+    ['10.0.0.5', false],
+    ['onecli.example.com', false],
+  ])('%s is an address of this host: %s', (host, local) => {
+    expect(isHostLocalAddress(host)).toBe(local);
+  });
+
+  it('points host-local proxy and API addresses at the container alias and leaves a remote one alone', () => {
+    const env = containerEnv({ ...sessionEnv('oc_agent_abc'), https_proxy: 'http://x:t@gateway.example.com:10255' });
+    expect(env.HTTPS_PROXY).toBe('http://x:oc_agent_abc@host.docker.internal:10255');
+    expect(env.ONECLI_API_HOST).toBe('http://host.docker.internal:10256');
+    expect(env.https_proxy).toBe('http://x:t@gateway.example.com:10255');
+    expect(env.NO_PROXY).toBe('localhost,127.0.0.1');
+  });
+
+  it('warns when a remote OneCLI hands agents an address on this host, and only then', () => {
+    const env = (proxy: string) => ({ HTTPS_PROXY: `http://x:oc_agent_abc@${proxy}:10255` });
+    const warning = remoteProxyWarning('http://onecli.example.com:10256', env('127.0.0.1'));
+    expect(warning).toContain('ONECLI_AGENT_PROXY_ADDRESS=onecli.example.com:10255');
+    expect(warning).not.toContain('oc_agent_abc');
+    expect(remoteProxyWarning('http://onecli.example.com:10256', env('onecli.example.com'))).toBeUndefined();
+    expect(remoteProxyWarning('http://172.17.0.1:10256', env('172.17.0.1'))).toBeUndefined();
+    expect(remoteProxyWarning('http://onecli.example.com:10256', {})).toBeUndefined();
   });
 });
 
@@ -911,18 +1141,35 @@ const compatibilityFixtures = JSON.parse(fs.readFileSync('gateway-compat/onecli-
 }[];
 
 it.each(compatibilityFixtures)('preserves native OneCLI approval content: $name', async (fixture) => {
+  writeSessions({
+    version: 1,
+    groups: { g1: { grants: [], session: { id: 'ses-g1', token: 'oc_agent_g1', vaultId: 'vault1' } } },
+  });
+  api.list.mockResolvedValue({
+    data: [
+      {
+        id: 'native-fixture',
+        app: null,
+        createdAt: new Date(Date.now() + 1000).toISOString(),
+        expiresAt: new Date(Date.now() + 30000).toISOString(),
+        request: {
+          ...fixture.request,
+          action: fixture.summary.action,
+          details: fixture.summary.details.map(({ label, value }) => ({ label, text: value })),
+        },
+        serviceId: null,
+        sessionId: 'ses-g1',
+        sessionName: 'Nano',
+        status: 'pending',
+        tool: null,
+        vaultId: 'vault1',
+      },
+    ],
+  });
   const decide = vi.fn(async (_request: GatewayApprovalRequest) => 'deny' as const);
   const controller = new AbortController();
   const subscription = subscribe(decide, controller.signal);
-  await vi.waitFor(() => expect(sdk.manualApproval).toBeTypeOf('function'));
-  await sdk.manualApproval!({
-    id: 'native-fixture',
-    createdAt: new Date(Date.now() + 1000).toISOString(),
-    expiresAt: new Date(Date.now() + 30000).toISOString(),
-    ...fixture.request,
-    summary: fixture.summary,
-    agent: { name: 'Nano', externalId: 'g1' },
-  });
+  await vi.waitFor(() => expect(decide).toHaveBeenCalled());
   expect(decide.mock.calls[0][0].summary).toEqual({
     agent: 'Nano',
     action: fixture.summary.action,
@@ -934,15 +1181,8 @@ it.each(compatibilityFixtures)('preserves native OneCLI approval content: $name'
   await subscription;
 });
 
-const UNKNOWN_ROUTE_404 = {
-  error: {
-    message:
-      'Unrecognized request URL (GET: /v1/agents/oc-g1/grants). Please see https://onecli.sh/docs/api-reference for available endpoints.',
-    type: 'invalid_request_error',
-  },
-};
-const AGENT_NOT_FOUND_404 = { error: { message: 'Agent not found.', type: 'not_found_error' } };
-const DEFAULT_VAULT = [
+const SESSION = { id: 'ses-g1', token: 'oc_agent_g1', vaultId: 'vault1' };
+const DEFAULT_VAULT: Array<{ id: string; name: string; type?: string; hostPattern?: string }> = [
   { id: 'sec-model', name: 'Anthropic' },
   { id: 'sec-codex', name: 'Codex' },
   { id: 'sec-vercel', name: 'Vercel API Token' },
@@ -959,97 +1199,43 @@ function readRecord(dataDir: string): unknown {
   return JSON.parse(fs.readFileSync(path.join(dataDir, 'onecli', 'provider-credentials.json'), 'utf8'));
 }
 
+/** The group's session (ses-g1) on a vault, as the SDK client reads and changes them. */
 function fakeGateway(
   opts: {
-    grantsStatus?: number;
-    grantsBody?: unknown;
-    putStatus?: number;
-    putDelayMs?: number;
-    /** Secret ids the group's agent (oc-g1) already holds. */
+    /** Service ids the group's session already holds. */
     held?: string[];
     vault?: Array<{ id: string; name: string; type?: string; hostPattern?: string }>;
+    /** Runs once the vault was read, as another writer would meanwhile. */
+    onVaultRead?: () => unknown;
   } = {},
 ) {
   const calls: string[] = [];
-  let auth: string | undefined;
-  const json = (body: unknown, status = 200) =>
-    new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
-  const fetchImpl = (async (url: string | URL | Request, init?: RequestInit) => {
-    const { pathname } = new URL(String(url));
-    const method = init?.method ?? 'GET';
-    auth = (init?.headers as Record<string, string> | undefined)?.Authorization;
-    calls.push(`${method} ${pathname}`);
-    if (pathname === '/v1/agents')
-      return json([
-        { id: 'oc-default', identifier: 'default', isDefault: true },
-        { id: 'oc-g1', identifier: 'g1' },
-      ]);
-    if (pathname === '/v1/agents/oc-g1/grants')
-      return json(
-        opts.grantsBody ?? {
-          mode: 'grants',
-          connections: [],
-          secrets: (opts.held ?? []).map((secretId) => ({ secretId })),
-        },
-        opts.grantsStatus,
-      );
-    if (pathname === '/v1/secrets') return json(opts.vault ?? DEFAULT_VAULT);
-    if (method === 'PUT') {
-      if (opts.putDelayMs) await new Promise((r) => setTimeout(r, opts.putDelayMs));
-      calls.push(`done ${pathname}`);
-      return json({}, opts.putStatus);
-    }
-    return json({ error: 'unexpected' }, 500);
-  }) as typeof fetch;
-  return {
-    calls,
-    fetch: fetchImpl,
-    get auth() {
-      return auth;
+  const held = [...(opts.held ?? [])];
+  const client = {
+    services: {
+      iterate: async function* (vault: string) {
+        calls.push(`GET /v2/vaults/${vault}/services`);
+        for (const s of opts.vault ?? DEFAULT_VAULT) {
+          yield {
+            id: s.id,
+            name: s.name,
+            app: s.type && s.type !== 'generic' ? s.type : null,
+            hosts: s.hostPattern ? [s.hostPattern] : [],
+          };
+        }
+        await opts.onVaultRead?.();
+      },
+    },
+    agentSessions: {
+      get: async (id: string) => {
+        calls.push(`GET /v2/agent-sessions/${id}`);
+        return { id, services: held.map((service) => ({ id: service })) };
+      },
+      addService: async (id: string, service: string) => {
+        calls.push(`PUT /v2/agent-sessions/${id}/services/${service}`);
+        held.push(service);
+      },
     },
   };
-}
-
-/** A gateway whose agents and grants change as the adapter creates and attaches. */
-function statefulGateway(opts: { vault: string[]; failPuts?: number }) {
-  const agents = new Map<string, { id: string; identifier: string; secrets: Set<string> }>();
-  let failPuts = opts.failPuts ?? 0;
-  let deletes = 0;
-  const json = (body: unknown, status = 200) =>
-    new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
-  const fetchImpl = (async (url: string | URL | Request, init?: RequestInit) => {
-    const { pathname } = new URL(String(url));
-    const method = init?.method ?? 'GET';
-    if (method === 'DELETE') deletes += 1;
-    if (pathname === '/v1/agents' && method === 'GET')
-      return json([...agents.values()].map((a) => ({ id: a.id, identifier: a.identifier })));
-    if (pathname === '/v1/secrets') return json(opts.vault.map((id) => ({ id, name: id })));
-    const m = /^\/v1\/agents\/([^/]+)\/grants(?:\/secrets\/([^/]+))?$/.exec(pathname);
-    const agent = m ? agents.get(decodeURIComponent(m[1])) : undefined;
-    if (!agent) return json({ error: { message: 'Agent not found.', type: 'not_found_error' } }, 404);
-    if (!m![2] && method === 'GET')
-      return json({ mode: 'grants', connections: [], secrets: [...agent.secrets].map((secretId) => ({ secretId })) });
-    if (m![2] && method === 'PUT') {
-      if (failPuts > 0) {
-        failPuts -= 1;
-        return json({ error: 'unavailable' }, 503);
-      }
-      agent.secrets.add(decodeURIComponent(m![2]));
-      return json({});
-    }
-    return json({ error: 'unexpected' }, 500);
-  }) as typeof fetch;
-  return {
-    fetch: fetchImpl,
-    ensureAgent: async ({ identifier }: { identifier: string }) => {
-      const id = `oc-${identifier}`;
-      if (agents.has(id)) return { created: false };
-      agents.set(id, { identifier, id, secrets: new Set<string>() });
-      return { created: true };
-    },
-    held: (identifier: string) => [...(agents.get(`oc-${identifier}`)?.secrets ?? [])].sort(),
-    get deletes() {
-      return deletes;
-    },
-  };
+  return { calls, held, client: client as unknown as OneCLI };
 }

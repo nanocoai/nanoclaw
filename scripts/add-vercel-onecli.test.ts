@@ -3,17 +3,17 @@
 // (REMOVE.md).
 //
 // The blocks are taken out of the documents and run under `sh` against stub
-// `onecli` and `ncl` binaries that log every call, so the assertions read the
-// exact commands the skill issues. New groups get only their model credential,
-// so Vercel is opt-in per group; OneCLI 1.44+ answers `410 Gone` on the old
-// per-agent list API, and its CLI lists 20 rows unless asked for all.
+// `pnpm` (standing in for the add-onecli `onecli.ts` and `grant.ts` scripts)
+// and `ncl` binaries that log every call, so the assertions read the exact
+// commands the skill issues. New groups get only their model credential, so
+// Vercel is opt-in per group.
 
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 const SKILL_DIR = path.resolve(__dirname, '../.claude/skills/add-vercel');
 
@@ -31,11 +31,13 @@ const ATTACH = block('SKILL.md', '### Attach the secret to the groups that use V
 const DETACH = block('REMOVE.md', '## 3. Remove the OneCLI credential');
 const chosen = (groups: string) => ATTACH.replace(/^VERCEL_GROUPS=.*$/m, `VERCEL_GROUPS="${groups}"`);
 
-const MODEL = { id: 'sec-model', name: 'Anthropic', hostPattern: 'api.anthropic.com', preview: 'sk-a...PREVIEW' };
+const ONECLI = 'pnpm exec tsx .claude/skills/add-onecli/scripts/onecli.ts';
+const GRANT = 'pnpm exec tsx .claude/skills/add-onecli/scripts/grant.ts';
+const MODEL = { id: 'sec-model', name: 'Anthropic', hosts: ['api.anthropic.com'], preview: 'sk-a...PREVIEW' };
 const VERCEL = {
   id: 'sec-vercel',
   name: 'Vercel API Token',
-  hostPattern: 'api.vercel.com',
+  hosts: ['api.vercel.com'],
   createdAt: '2026-10-01T10:00:00Z',
   preview: 'vcp_...PREVIEW',
 };
@@ -43,7 +45,7 @@ const VERCEL_2 = { ...VERCEL, id: 'sec-vercel-2', name: 'Vercel work', createdAt
 
 let root: string;
 let calls: string;
-/** What `onecli secrets list` prints. */
+/** What `onecli.ts vaults services list` prints. */
 const vault = (secrets: object[] | string) =>
   fs.writeFileSync(
     path.join(root, 'secrets.json'),
@@ -58,19 +60,17 @@ beforeEach(() => {
   const bin = path.join(root, 'bin');
   fs.mkdirSync(bin);
   fs.writeFileSync(
-    path.join(bin, 'onecli'),
+    path.join(bin, 'pnpm'),
     `#!/usr/bin/env bash
-echo "onecli $*" >> "$CALLS"
-case "$1 $2" in
-  "secrets list") [ "$3 $4" = "--max 0" ] || exit 7; cat "$ROOT/secrets.json" ;;
-  "agents list") [ "$3 $4" = "--max 0" ] || exit 7; A='[{"id":"oc-default","identifier":"default","isDefault":true},{"id":"oc-sales","identifier":"ag-sales"},{"id":"oc-ops","identifier":"ag-ops"}]'; if [ -n "$BARE_AGENTS" ]; then printf '%s\\n' "$A"; else printf '{"hint":"h","data":%s}\\n' "$A"; fi ;;
-  "agents create") echo '{"hint":"h","id":"oc-new"}' ;;
-  "secrets create") p=""; f=""; for a in "$@"; do [ "$p" = --file ] && f="$a"; p="$a"; done
-    cat "$f" > "$ROOT/key-seen"; ls -ld "$(dirname "$f")" | cut -c1-10 > "$ROOT/key-dir-mode"
+echo "pnpm $*" >> "$CALLS"
+case "$3 $4 $5 $6" in
+  *onecli.ts\\ vaults\\ services\\ list) cat "$ROOT/secrets.json" ;;
+  *onecli.ts\\ vaults\\ services\\ add)
+    # The key comes on stdin, from the token file in the private directory.
+    cat > "$ROOT/key-seen"; ls -ld "$TMPDIR"/nanoclaw-vercel-token.* | head -1 | cut -c1-10 > "$ROOT/key-dir-mode"
     # A failing gateway that quotes the value back, as a worst case.
-    [ -z "$FAIL_CREATE" ] || { echo "{\"error\":\"rejected $(cat "$f")\"}" >&2; exit 1; }
+    [ -z "$FAIL_CREATE" ] || { echo "{\\"error\\":\\"rejected $(cat "$ROOT/key-seen")\\"}" >&2; exit 1; }
     echo '{"id":"sec-new"}' ;;
-  "agents secrets"|"agents set-secrets") echo '{"error":"removed","code":"GONE"}'; exit 1 ;;
   *) echo '{}' ;;
 esac
 `,
@@ -107,7 +107,7 @@ function run(script: string, shell = 'sh', tmp = root) {
     lines: fs.readFileSync(calls, 'utf8').trim().split('\n'),
   };
 }
-const attached = (lines: string[]) => lines.filter((l) => l.includes('grants attach-secret'));
+const attached = (lines: string[]) => lines.filter((l) => l.includes('grant.ts add'));
 const shells = ['sh', 'bash', 'zsh'].filter((sh) => spawnSync(sh, ['-c', 'true']).status === 0);
 
 describe('/add-vercel OneCLI steps', () => {
@@ -127,11 +127,7 @@ describe('/add-vercel OneCLI steps', () => {
   it.each(shells)('saves the token from a file in a private temp dir, never in a command (%s)', (shell) => {
     const { dir, status, lines } = saveToken(shell);
     expect(status).toBe(0);
-    expect(lines).toEqual([
-      expect.stringMatching(
-        /^onecli secrets create --name Vercel API Token --type generic --file \S+\/token --host-pattern api\.vercel\.com --header-name Authorization --value-format Bearer \{value\}$/,
-      ),
-    ]);
+    expect(lines).toEqual([`${ONECLI} vaults services add --name Vercel API Token --host api.vercel.com`]);
     expect(fs.readFileSync(path.join(root, 'key-seen'), 'utf8')).toBe(TOKEN);
     expect(fs.readFileSync(path.join(root, 'key-dir-mode'), 'utf8').trim()).toBe('drwx------');
     expect(fs.existsSync(dir)).toBe(false);
@@ -177,34 +173,23 @@ describe('/add-vercel OneCLI steps', () => {
   it('attaches the Vercel secret only to the chosen groups', () => {
     const { status, lines } = run(chosen('ag-sales'));
     expect(status).toBe(0);
-    expect(lines.filter((l) => l.includes('grants attach-secret'))).toEqual([
-      'onecli agents grants attach-secret --id oc-sales --secret-id sec-vercel',
+    expect(attached(lines)).toEqual([`${GRANT} add sec-vercel --group ag-sales`]);
+  });
+
+  it('attaches to a chosen group that has not run yet, as to any other', () => {
+    const { status, lines } = run(chosen('ag-ops,ag-new'));
+    expect(status).toBe(0);
+    expect(attached(lines)).toEqual([
+      `${GRANT} add sec-vercel --group ag-ops`,
+      `${GRANT} add sec-vercel --group ag-new`,
     ]);
   });
 
-  it('reads an agent list answered as a bare array, as the gate accepts, without creating a duplicate agent', () => {
-    vi.stubEnv('BARE_AGENTS', '1');
-    const { status, lines } = run(chosen('ag-sales'));
-    vi.unstubAllEnvs();
-    expect(status).toBe(0);
-    expect(lines.some((l) => l.startsWith('onecli agents create'))).toBe(false);
-    expect(attached(lines)).toEqual(['onecli agents grants attach-secret --id oc-sales --secret-id sec-vercel']);
-  });
-
-  it('creates the OneCLI agent for a chosen group that has not run yet, then attaches', () => {
-    const { status, lines } = run(chosen('ag-ops,ag-new'));
-    expect(status).toBe(0);
-    expect(lines).toContain('onecli agents create --name New Group --identifier ag-new');
-    expect(lines).toContain('onecli agents grants attach-secret --id oc-new --secret-id sec-vercel');
-    expect(lines).toContain('onecli agents grants attach-secret --id oc-ops --secret-id sec-vercel');
-    expect(lines.filter((l) => l.startsWith('onecli agents create'))).toHaveLength(1);
-  });
-
   it('finds the token by its host, not by a name that mentions Vercel', () => {
-    vault([MODEL, { id: 'sec-notes', name: 'vercel notes', hostPattern: 'notes.example.com' }, VERCEL]);
+    vault([MODEL, { id: 'sec-notes', name: 'vercel notes', hosts: ['notes.example.com'] }, VERCEL]);
     const { status, lines } = run(chosen('ag-sales'));
     expect(status).toBe(0);
-    expect(attached(lines)).toEqual(['onecli agents grants attach-secret --id oc-sales --secret-id sec-vercel']);
+    expect(attached(lines)).toEqual([`${GRANT} add sec-vercel --group ag-sales`]);
   });
 
   it('with two Vercel tokens, lists them without previews and attaches nothing', () => {
@@ -222,7 +207,7 @@ describe('/add-vercel OneCLI steps', () => {
     vault([MODEL, VERCEL, VERCEL_2]);
     const { status, lines } = run(chosen('ag-sales').replace(/^VERCEL_SECRET=.*$/m, 'VERCEL_SECRET="sec-vercel-2"'));
     expect(status).toBe(0);
-    expect(attached(lines)).toEqual(['onecli agents grants attach-secret --id oc-sales --secret-id sec-vercel-2']);
+    expect(attached(lines)).toEqual([`${GRANT} add sec-vercel-2 --group ag-sales`]);
   });
 
   it('refuses a VERCEL_SECRET that is not a Vercel token', () => {
@@ -264,7 +249,7 @@ describe('/add-vercel OneCLI steps', () => {
       const many = Array.from({ length: 6000 }, (_, i) => ({
         id: `sec-${i}`,
         name: `Other secret ${i}`,
-        hostPattern: `h${i}.example.com`,
+        hosts: [`h${i}.example.com`],
       }));
       vault([...many, VERCEL]);
       // GNU grep -q stops reading at its first match, closing the pipe on the writer.
@@ -272,11 +257,9 @@ describe('/add-vercel OneCLI steps', () => {
       const pipefail = shell === 'zsh' ? 'setopt pipefail' : 'set -o pipefail';
       const attach = run(`${pipefail}\n${chosen('ag-sales')}`, shell);
       expect(attach.stderr).toBe('');
-      expect(attached(attach.lines)).toEqual([
-        'onecli agents grants attach-secret --id oc-sales --secret-id sec-vercel',
-      ]);
+      expect(attached(attach.lines)).toEqual([`${GRANT} add sec-vercel --group ag-sales`]);
       const removal = run(`${pipefail}\n${DETACH}`, shell);
-      expect(removal.lines.at(-1)).toBe('onecli secrets delete --id sec-vercel');
+      expect(removal.lines.at(-1)).toBe(`${ONECLI} vaults services delete sec-vercel --yes`);
     },
   );
 
@@ -284,7 +267,7 @@ describe('/add-vercel OneCLI steps', () => {
     const { status, stderr, lines } = run(chosen('ag-nope'));
     expect(status).not.toBe(0);
     expect(stderr).toContain("unknown agent group 'ag-nope'");
-    expect(lines.some((l) => l.includes('attach-secret'))).toBe(false);
+    expect(attached(lines)).toEqual([]);
   });
 
   it('a re-run with the secret already stored still goes through group selection', () => {
@@ -294,12 +277,11 @@ describe('/add-vercel OneCLI steps', () => {
     expect(skip).not.toMatch(/Phase 4/);
   });
 
-  it('removal detaches the Vercel secret from every agent, then deletes it', () => {
-    vault([MODEL, { id: 'sec-notes', name: 'vercel notes', hostPattern: 'notes.example.com' }, VERCEL]);
+  it('removal detaches the Vercel secret from every group, then deletes it', () => {
+    vault([MODEL, { id: 'sec-notes', name: 'vercel notes', hosts: ['notes.example.com'] }, VERCEL]);
     const { lines } = run(DETACH);
-    for (const id of ['oc-default', 'oc-sales', 'oc-ops'])
-      expect(lines).toContain(`onecli agents grants detach-secret --id ${id} --secret-id sec-vercel`);
-    expect(lines.at(-1)).toBe('onecli secrets delete --id sec-vercel');
+    expect(lines).toContain(`${GRANT} remove sec-vercel --all-groups`);
+    expect(lines.at(-1)).toBe(`${ONECLI} vaults services delete sec-vercel --yes`);
     expect(lines.some((l) => l.includes('sec-notes'))).toBe(false);
   });
 
@@ -308,7 +290,7 @@ describe('/add-vercel OneCLI steps', () => {
     const { status, stdout, stderr, lines } = run(`${DETACH}\necho shell-still-open`);
     expect(status).toBe(0);
     expect(stdout).toContain('shell-still-open');
-    expect(lines.some((l) => /detach-secret|secrets delete/.test(l))).toBe(false);
+    expect(lines.some((l) => /grant\.ts remove|services delete/.test(l))).toBe(false);
     expect(stderr).toContain('sec-vercel-2  Vercel work  created 2026-10-18T09:00:00Z');
     expect(stdout + stderr).not.toContain('PREVIEW');
   });
@@ -316,15 +298,15 @@ describe('/add-vercel OneCLI steps', () => {
   it('removal with VERCEL_SECRET removes only that token', () => {
     vault([MODEL, VERCEL, VERCEL_2]);
     const { lines } = run(DETACH.replace(/^VERCEL_SECRET=.*$/m, 'VERCEL_SECRET="sec-vercel-2"'));
-    expect(lines.at(-1)).toBe('onecli secrets delete --id sec-vercel-2');
-    expect(lines.some((l) => l.endsWith('--secret-id sec-vercel'))).toBe(false);
+    expect(lines.at(-1)).toBe(`${ONECLI} vaults services delete sec-vercel-2 --yes`);
+    expect(lines.some((l) => / sec-vercel( |$)/.test(l))).toBe(false);
   });
 
   it.each([
     ['the existing-credential check', '### Check if Vercel credential already exists', 0],
     ['the check after saving', 'Once the user provides the token', 2],
   ])('%s shows Vercel tokens by host without previews', (_name, heading, skip) => {
-    vault([MODEL, { id: 'sec-notes', name: 'vercel notes', hostPattern: 'notes.example.com' }, VERCEL]);
+    vault([MODEL, { id: 'sec-notes', name: 'vercel notes', hosts: ['notes.example.com'] }, VERCEL]);
     const { stdout } = run(block('SKILL.md', heading, skip));
     expect(stdout.trim()).toBe('sec-vercel  Vercel API Token  created 2026-10-01T10:00:00Z');
   });
@@ -332,12 +314,11 @@ describe('/add-vercel OneCLI steps', () => {
   it.each([
     ['apply', chosen('ag-sales')],
     ['removal', DETACH],
-  ])('%s lists every row and never uses the per-agent list API that OneCLI 1.44+ removed', (_name, script) => {
+  ])('%s reaches OneCLI only through the add-onecli scripts', (_name, script) => {
     const { status, lines } = run(script);
     expect(status).toBe(0);
-    expect(lines.some((l) => /onecli agents (set-secrets|secrets)\b/.test(l))).toBe(false);
-    expect(lines.filter((l) => / list\b/.test(l) && l.startsWith('onecli')).every((l) => l.endsWith('--max 0'))).toBe(
-      true,
-    );
+    expect(
+      lines.every((l) => l.startsWith('ncl ') || l.startsWith('pnpm exec tsx .claude/skills/add-onecli/scripts/')),
+    ).toBe(true);
   });
 });

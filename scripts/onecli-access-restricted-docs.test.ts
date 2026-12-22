@@ -1,8 +1,8 @@
 // The OneCLI gateway answers a request it injected nothing into with the
-// upstream status (401, 403, or 400) plus a code: `access_restricted`
-// (something is stored for the request's host, but nothing this agent can
-// use), `credential_not_found` or `app_not_connected` (nothing stored matched
-// the request).
+// upstream status (401, 403, or 400) plus a code: `not_in_session` (the vault
+// has the service, but the agent group's session does not hold it),
+// `no_service` (nothing stored matched the request), and others for levels,
+// approvals and sessions.
 // Docs that explain auth errors must key on the code, never on the status.
 
 import fs from 'node:fs';
@@ -21,11 +21,12 @@ describe.each(DOCS)('%s', (file) => {
   const doc = fs.readFileSync(path.resolve(__dirname, '..', file), 'utf8');
   const paragraphs = doc.split(/\n\s*\n/);
 
-  it('never ties access_restricted to one status', () => {
-    expect(doc).toContain('access_restricted');
-    expect(doc).not.toMatch(/40[13]\s+access_restricted/);
-    expect(doc).toContain('credential_not_found');
-    expect(doc).toContain('app_not_connected');
+  it('never ties not_in_session to one status', () => {
+    expect(doc).toContain('not_in_session');
+    expect(doc).not.toMatch(/40[13]\s+not_in_session/);
+    expect(doc).toContain('no_service');
+    // The OneCLI 1.x codes are gone.
+    expect(doc).not.toMatch(/access_restricted|credential_not_found|app_not_connected/);
   });
 
   it('reads a 401 as a stale or wrong key only when it carries none of those codes', () => {
@@ -36,10 +37,8 @@ describe.each(DOCS)('%s', (file) => {
   });
 });
 
-// On 1.45 the gateway checks only the host for `access_restricted`, so on a
-// shared host another app's account is enough (Calendar with only Drive
-// connected). The agent must not call the service connected, and must ask
-// the admin to connect it when missing, not only to attach it.
+// The agent must not read not_in_session as something it can fix: only a
+// person adds a service to its session.
 const AGENT_DOCS = [
   '.claude/skills/add-onecli/payload/container/skills/onecli-gateway/SKILL.md',
   '.claude/skills/add-onecli/payload/container/skills/onecli-gateway/instructions.md',
@@ -47,26 +46,13 @@ const AGENT_DOCS = [
 
 describe.each(AGENT_DOCS)('%s', (file) => {
   const doc = fs.readFileSync(path.resolve(__dirname, '..', file), 'utf8');
-  const restricted = doc
+  const notInSession = doc
     .split(/\n\s*\n/)
-    .filter((p) => p.includes('access_restricted'))
+    .filter((p) => p.includes('not_in_session'))
     .join('\n');
 
-  it('does not read access_restricted as proof the credential is stored or connected', () => {
-    expect(restricted).not.toBe('');
-    expect(restricted).not.toMatch(/\b(?:is|are) stored\b|credentials? exists?\b/i);
-    // In each clause, "is connected" must follow a "not" or "check", or be
-    // "only <app> is connected".
-    for (const clause of restricted.split(/[.!?:;,]\s+/)) {
-      for (const m of clause.matchAll(/\b(?:is|are) connected\b/gi)) {
-        const before = clause.slice(0, m.index);
-        expect(/\b(?:not|check)\b/i.test(before) || /\bonly\s+\S+\s+$/i.test(before), clause).toBe(true);
-      }
-    }
-  });
-
-  it('covers another app on the same host and has the admin connect a missing one', () => {
-    expect(restricted).toContain('www.googleapis.com');
-    expect(restricted).toMatch(/\bconnect it if\b/);
+  it('has a person add the service to the session', () => {
+    expect(notInSession).not.toBe('');
+    expect(notInSession).toMatch(/\ba\s+person\s+adds\b/);
   });
 });

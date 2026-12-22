@@ -2,12 +2,6 @@
 use base64::Engine;
 use serde::Deserialize;
 use std::io::{self, Read};
-mod summary;
-mod cloud_summary;
-mod apps;
-mod ee_apps {
-    pub(crate) fn providers() -> &'static [crate::apps::AppProvider] { &[] }
-}
 #[derive(Deserialize)]
 struct Request { host: String, method: String, path: String, content_type: Option<String>, body: String }
 fn summarize(req: Request) -> Result<summary::ApprovalSummary, Box<dyn std::error::Error>> {

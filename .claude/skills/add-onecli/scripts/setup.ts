@@ -1,77 +1,77 @@
 /**
  * Step: onecli — Install + configure the OneCLI gateway and CLI.
  *
- * Two modes:
- *   (default) run the OneCLI installer, configure api-host, write .env.
- *   --reuse   skip the installer; reuse the onecli instance already running
- *             on the host. Required for users who have other apps bound to
- *             an existing gateway, since re-running the installer rebinds
- *             the listener and breaks those consumers.
+ * Three modes:
+ *   (default) run the OneCLI installer at the pin when no OneCLI runs here.
+ *   reuse     a OneCLI already running on the host is reused: never
+ *             reinstalled or rebound, since other apps may use it. One older
+ *             than 3.0 stops the step: docs/onecli-upgrades.md moves it.
+ *   remote    NANOCLAW_ONECLI_API_HOST (or --remote-url) names the API, and
+ *             NANOCLAW_ONECLI_API_TOKEN its key.
  *
- * Emits ONECLI_URL and polls /health so downstream steps (auth, service)
- * get a ready gateway.
+ * Then the install gets its own managing key (manage + approve) and vault,
+ * written to .env with ONECLI_URL. On a OneCLI with nobody in it, setup makes
+ * the dashboard's owner account and keeps its sign-in in
+ * data/onecli/console-login.json (0600).
  */
 import { execFileSync, execSync } from 'child_process';
+import crypto from 'crypto';
 import fs from 'fs';
 import net from 'net';
 import os from 'os';
 import path from 'path';
 import { fileURLToPath, pathToFileURL } from 'url';
 
+import type { OneCLI } from '@onecli-sh/sdk';
+
 import { log } from '../../../../src/log.js';
+import { readEnvFile } from '../../../../src/env.js';
 import { emitStatus } from '../../../../setup/status.js';
-import { REFUSED_HINT, rotateDefaultPassword, seedPassword } from './postgres-password.js';
-import { login } from './secret-input.js';
+import {
+  readProviderCredentials,
+  savedProviderCredentials,
+} from '../payload/src/gateway-providers/onecli-provider-credentials.js';
+import {
+  groupEntry,
+  readSessionRecord,
+  updateSessionRecord,
+} from '../payload/src/gateway-providers/onecli-sessions.js';
+import { agentGroups, apiError, sdk, type AgentGroupRow } from './onecli-api.js';
+import { readLegacyGrants, snapshotLegacyGrants } from './legacy-grants.js';
 
 const LOCAL_BIN = path.join(os.homedir(), '.local', 'bin');
+const ONECLI_HOME = path.join(os.homedir(), '.onecli');
+export const VAULT_NAME = 'NanoClaw';
 
 function childEnv(): NodeJS.ProcessEnv {
   const parts = [LOCAL_BIN];
   if (process.env.PATH) parts.push(process.env.PATH);
-  return { ...process.env, PATH: parts.join(path.delimiter) };
+  // The CLI stays at its pin: it never updates itself during setup.
+  return { ...process.env, PATH: parts.join(path.delimiter), ONECLI_UPDATE: 'off' };
+}
+
+export function majorOf(version: string | undefined | null): number | null {
+  const major = /^v?(\d+)\./.exec(version?.trim() ?? '')?.[1];
+  return major === undefined ? null : Number(major);
 }
 
 function onecliVersion(): string | null {
   try {
-    return execFileSync('onecli', ['version'], {
-      encoding: 'utf-8',
-      env: childEnv(),
-      stdio: ['ignore', 'pipe', 'ignore'],
-    }).trim();
-  } catch {
-    return null;
-  }
-}
-
-/**
- * Ask the installed onecli CLI for its configured api-host. Returns null if
- * onecli isn't on PATH, errors, or has no api-host configured.
- *
- * Tolerates both JSON output (onecli 1.3+) and older raw-text output.
- */
-export function getOnecliApiHost(): string | null {
-  try {
-    const out = execFileSync('onecli', ['config', 'get', 'api-host'], {
+    const out = execFileSync('onecli', ['version'], {
       encoding: 'utf-8',
       env: childEnv(),
       stdio: ['ignore', 'pipe', 'ignore'],
     }).trim();
     try {
-      const parsed = JSON.parse(out) as { data?: unknown; value?: unknown };
-      const val = parsed.data ?? parsed.value;
-      if (typeof val === 'string' && val.trim()) return val.trim();
+      const parsed = JSON.parse(out) as { version?: unknown };
+      if (typeof parsed.version === 'string') return parsed.version;
     } catch {
-      // not JSON — fall through to URL extraction
+      // not JSON
     }
-    return extractUrlFromOutput(out);
+    return /\d+\.\d+\.\d+/.exec(out)?.[0] ?? null;
   } catch {
     return null;
   }
-}
-
-function extractUrlFromOutput(output: string): string | null {
-  const match = output.match(/https?:\/\/[\w.\-]+(?::\d+)?/);
-  return match ? match[0] : null;
 }
 
 function ensureShellProfilePath(): void {
@@ -98,9 +98,11 @@ export function withEnvVar(content: string, name: string, value: string): string
   return content.trimEnd() + (content ? '\n' : '') + `${name}=${value}\n`;
 }
 
+// .env now holds a managing key, so it is written owner-only.
 function writeEnvVar(name: string, value: string, envFile = path.join(process.cwd(), '.env')): void {
   const content = fs.existsSync(envFile) ? fs.readFileSync(envFile, 'utf-8') : '';
-  fs.writeFileSync(envFile, withEnvVar(content, name, value));
+  fs.writeFileSync(envFile, withEnvVar(content, name, value), { mode: 0o600 });
+  fs.chmodSync(envFile, 0o600);
 }
 
 /**
@@ -167,79 +169,16 @@ const ONECLI_GATEWAY_VERSION = pins['onecli-gateway'];
 // The CLI binary follows the same convention: installed at its pin
 // ("onecli-cli" in versions.json), never at whatever "latest" means today.
 const ONECLI_CLI_VERSION = pins['onecli-cli'];
+const ONECLI_SDK_VERSION = pins['onecli-sdk'];
 const ONECLI_CLI_REPO = 'onecli/onecli-cli';
 
-// Remove containers in the "onecli" compose project whose service name isn't
-// in the v2 set. Pre-v2 OneCLI used service "app" (container onecli-app-1);
-// v2 uses "onecli". Compose flags the old container as an orphan but won't
-// stop it without --remove-orphans, leaving port 10254 bound and crashing
-// the new bring-up. Filed upstream; this is the downstream workaround.
-function removeLegacyOnecliContainers(): string {
-  const out: string[] = [];
-  let list = '';
-  try {
-    list = execSync(
-      `docker ps -a --filter "label=com.docker.compose.project=onecli" --format '{{.Names}}|{{.Label "com.docker.compose.service"}}'`,
-      { encoding: 'utf-8', stdio: ['ignore', 'pipe', 'pipe'] },
-    ).trim();
-  } catch {
-    return '';
-  }
-  if (!list) return '';
-  const v2Services = new Set(['onecli', 'postgres']);
-  for (const line of list.split('\n')) {
-    const [name, service] = line.split('|');
-    if (!name || !service || v2Services.has(service)) continue;
-    out.push(`Removing legacy OneCLI container: ${name} (service=${service})`);
-    try {
-      execSync(`docker rm -f ${JSON.stringify(name)}`, {
-        stdio: ['ignore', 'pipe', 'pipe'],
-      });
-    } catch (err) {
-      out.push(`  rm failed (continuing): ${(err as Error).message}`);
-    }
-  }
-  return out.join('\n');
-}
-
-export function withLinuxHostGateway(compose: string, platform = process.platform): string {
-  if (platform !== 'linux' || compose.includes('host.docker.internal:host-gateway')) {
-    return compose;
-  }
-  const marker = '    container_name: onecli\n';
-  if (!compose.includes(marker)) {
-    throw new Error('OneCLI compose file has no onecli service marker');
-  }
-  return compose.replace(marker, `${marker}    extra_hosts:\n      - "host.docker.internal:host-gateway"\n`);
-}
-
-function ensureLocalGatewayHostAccess(): void {
-  if (process.platform !== 'linux') return;
-  const composeFile = path.join(os.homedir(), '.onecli', 'docker-compose.yml');
-  const current = fs.readFileSync(composeFile, 'utf8');
-  const next = withLinuxHostGateway(current);
-  if (next === current) return;
-  fs.writeFileSync(composeFile, next);
-  execFileSync('docker', ['compose', '-f', composeFile, 'up', '-d', 'onecli'], {
-    cwd: path.dirname(composeFile),
-    stdio: 'ignore',
-  });
+/** `Dashboard:` and `API:` from the installer's success block. */
+export function installerUrls(output: string): { dashboard?: string; api?: string } {
+  const line = (label: string) => new RegExp(`^\\s*${label}:\\s*(https?://\\S+)\\s*$`, 'm').exec(output)?.[1];
+  return { dashboard: line('Dashboard'), api: line('API') };
 }
 
 function installOnecli(): { stdout: string; ok: boolean } {
-  let stdout = '';
-
-  const cleanup = removeLegacyOnecliContainers();
-  if (cleanup) stdout += cleanup + '\n';
-  // The installer and the compose calls below must use the password in ~/.onecli/.env; an exported one wins in compose.
-  delete process.env.POSTGRES_PASSWORD;
-  try {
-    if (seedPassword()) log.info('Generated a OneCLI database password in ~/.onecli/.env');
-  } catch (err) {
-    log.error('Could not write the OneCLI database password', { err });
-    return { stdout, ok: false };
-  }
-
   // Gateway install (docker-compose based, no rate-limit concerns).
   // Pipe into the system shell by absolute path. `sh` resolved through PATH can
   // be a foreign shell (exe.dev images ship /exe.dev/bin/sh first on PATH; its
@@ -250,66 +189,18 @@ function installOnecli(): { stdout: string; ok: boolean } {
   const gw = runInstall(
     `export ONECLI_VERSION=${ONECLI_GATEWAY_VERSION} && curl --proto '=https' --proto-redir '=https' -fsSL https://onecli.sh/install | /bin/sh`,
   );
-  stdout += gw.stdout;
   if (!gw.ok) {
     log.error('OneCLI gateway install failed', { stderr: gw.stderr });
-    return { stdout: stdout + (gw.stderr ?? ''), ok: false };
+    return { stdout: gw.stdout + (gw.stderr ?? ''), ok: false };
   }
+  // The installer does not save its version: without it a later bare
+  // `docker compose up` in ~/.onecli pulls `latest`.
   try {
-    const gatewayUrl = extractUrlFromOutput(gw.stdout);
-    if (!gatewayUrl) throw new Error('OneCLI installer did not report its URL');
-    const onecliEnv = path.join(os.homedir(), '.onecli', '.env');
-    writeEnvVar('ONECLI_VERSION', ONECLI_GATEWAY_VERSION, onecliEnv);
-    writeEnvVar('ONECLI_BIND_HOST', new URL(gatewayUrl).hostname, onecliEnv);
-    ensureLocalGatewayHostAccess();
+    writeEnvVar('ONECLI_VERSION', ONECLI_GATEWAY_VERSION, path.join(ONECLI_HOME, '.env'));
   } catch (err) {
-    log.error('OneCLI gateway host mapping failed', { err });
-    return { stdout, ok: false };
+    log.warn(`Could not save ONECLI_VERSION=${ONECLI_GATEWAY_VERSION} in ~/.onecli/.env; set it by hand`, { err });
   }
-
-  const cli = installOnecliCliDirect();
-  stdout += cli.stdout;
-  if (!cli.ok) {
-    log.error('OneCLI CLI install failed');
-    return { stdout, ok: false };
-  }
-  return { stdout, ok: true };
-}
-
-/**
- * Moves a local OneCLI database off the compose default password. A refusal
- * changed nothing and comes back as a hint; a failure fails the step.
- */
-function securePostgres(): { restarted?: boolean; hint?: string; error?: string } {
-  try {
-    const result = rotateDefaultPassword();
-    if (result.status === 'rotated') {
-      log.info('Moved the OneCLI database to its own password');
-      return { restarted: true };
-    }
-    if (result.status === 'stopped') {
-      return {
-        hint: "OneCLI's database is stopped, so its password was not checked. Start OneCLI and run setup again.",
-      };
-    }
-    if (result.status !== 'refused') return {};
-    log.warn('OneCLI database still uses the compose default password', { reason: result.detail });
-    return { hint: `OneCLI's database still uses the default password: ${result.detail}. ${REFUSED_HINT}` };
-  } catch (err) {
-    log.error('OneCLI database password change failed', { err });
-    return { error: (err as Error).message };
-  }
-}
-
-function postgresFailed(error: string): never {
-  emitStatus('ONECLI', {
-    INSTALLED: true,
-    STATUS: 'failed',
-    ERROR: 'postgres_password_failed',
-    HINT: error,
-    LOG: 'logs/setup.log',
-  });
-  process.exit(1);
+  return { stdout: gw.stdout, ok: true };
 }
 
 function runInstall(cmd: string): {
@@ -390,35 +281,33 @@ function installOnecliCliDirect(): { stdout: string; ok: boolean } {
   }
 }
 
-/**
- * /v1 API compatibility check. @onecli-sh/sdk 2.x requires the server's /v1
- * API; servers older than the cutover answer 404 on every SDK call (permanent,
- * but presents as transient per-spawn failures). This is detect-only — setup
- * does not migrate the gateway. The upgrade is an out-of-band action on a
- * separate component that the agent runs via docs/onecli-upgrades.md during
- * /update-nanoclaw, so this step only surfaces the condition and points there.
- */
-export async function verifyGatewayV1(url: string, deadline: number, fetchImpl: typeof fetch = fetch) {
-  return pollGatewayHealth(`${url}/v1/health`, deadline, fetchImpl);
-}
+export type ApiHealth =
+  { status: 'ok'; version: string } | { status: 'legacy'; version?: string } | { status: 'unreachable' };
 
-async function pollGatewayHealth(
+/**
+ * Poll `/v1/health` until the deadline. The API answers its version there; a
+ * gateway that answers without one, or with a major below 3, is 1.x or 2.x.
+ */
+export async function pollApiHealth(
   url: string,
   deadline: number,
-  fetchImpl: typeof fetch,
-): Promise<'ok' | 'incompatible' | 'unreachable'> {
-  let result: 'incompatible' | 'unreachable' = 'unreachable';
+  fetchImpl: typeof fetch = fetch,
+): Promise<ApiHealth> {
+  let last: ApiHealth = { status: 'unreachable' };
   for (;;) {
     const remainingMs = deadline - Date.now();
-    if (remainingMs <= 0) return result;
+    if (remainingMs <= 0) return last;
     try {
-      const res = await fetchImpl(url, {
-        signal: AbortSignal.timeout(Math.min(5000, remainingMs)),
-      });
-      // Probes need only the status; release the body before the next attempt.
-      void res.body?.cancel().catch(() => {});
-      if (res.ok) return 'ok';
-      result = 'incompatible';
+      const res = await fetchImpl(`${url}/v1/health`, { signal: AbortSignal.timeout(Math.min(5000, remainingMs)) });
+      const body = (await res.json().catch(() => null)) as { version?: unknown } | null;
+      const version = typeof body?.version === 'string' ? body.version : undefined;
+      const major = majorOf(version);
+      if (res.ok && (major ?? 0) >= 3) return { status: 'ok', version: version! };
+      // An older major answers, or has no such route. An API still starting
+      // answers 5xx: keep waiting for it.
+      const older = major !== null ? major < 3 : res.ok || res.status === 404;
+      if (older && res.ok) return { status: 'legacy', version };
+      last = older ? { status: 'legacy', version } : { status: 'unreachable' };
     } catch {
       // A failed retry must not discard an earlier HTTP response.
     }
@@ -427,223 +316,615 @@ async function pollGatewayHealth(
   }
 }
 
+/** Where a local install publishes its API, from the installer's record in ~/.onecli/.env. */
+export function localApiUrl(home = ONECLI_HOME): string {
+  const saved = readEnvFile(['ONECLI_BIND_HOST', 'ONECLI_API_PORT'], home);
+  const host = saved.ONECLI_BIND_HOST || '127.0.0.1';
+  return `http://${host.includes(':') ? `[${host}]` : host}:${saved.ONECLI_API_PORT || '10256'}`;
+}
+
+/** A 1.x install publishes one all-in-one `onecli` container; later ones split it into api, web and gateway. */
+export function legacyComposeInstalled(home = ONECLI_HOME): boolean {
+  try {
+    const compose = fs.readFileSync(path.join(home, 'docker-compose.yml'), 'utf8');
+    return /^\s*container_name:\s*onecli\s*$/m.test(compose) || /ghcr\.io\/onecli\/onecli:/.test(compose);
+  } catch {
+    return false;
+  }
+}
+
+interface Instance {
+  version?: string;
+  origins?: { external?: string; api?: string; gateway?: string };
+}
+
+async function instance(apiUrl: string, fetchImpl: typeof fetch = fetch): Promise<Instance> {
+  try {
+    const res = await fetchImpl(`${apiUrl}/v1/instance`, { signal: AbortSignal.timeout(5000) });
+    return res.ok ? ((await res.json()) as Instance) : {};
+  } catch {
+    return {};
+  }
+}
+
+/** Thrown with a status code and a hint the setup flow shows the user. */
+export class SetupStop extends Error {
+  constructor(
+    readonly code: string,
+    readonly hint: string,
+  ) {
+    super(hint);
+  }
+}
+
+async function readError(res: Response): Promise<string> {
+  const text = await res.text().catch(() => '');
+  try {
+    const body = JSON.parse(text) as { error?: { code?: string; message?: string }; code?: string; message?: string };
+    return body.error?.code ?? body.code ?? body.error?.message ?? body.message ?? `status ${res.status}`;
+  } catch {
+    return `status ${res.status}`;
+  }
+}
+
 /**
- * Detect-and-warn helper: returns a status HINT (and logs) when the gateway is
- * pre-/v1, else null. Never fails the step or auto-upgrades — the agent owns
- * the upgrade via docs/onecli-upgrades.md.
+ * Make a managing key as the install's owner: sign in with the saved login
+ * (or sign up when nobody owns the install yet), confirm the password (a key
+ * needs a sign-in confirmed in the last ten minutes), make the key, sign out.
+ * Only an install with nobody in it lets anyone sign up; any other answers
+ * SIGNUP_ONE_PERSON. A saved login that no longer signs in is tried as a
+ * sign-up, for a run that saved it but never reached OneCLI.
  */
-function gatewayV1Hint(result: 'ok' | 'incompatible' | 'unreachable'): string | null {
-  if (result !== 'incompatible') return null;
-  log.warn('OneCLI gateway lacks the /v1 API @onecli-sh/sdk 2.x requires', {
-    pin: ONECLI_GATEWAY_VERSION,
+export async function createOwnerKey(
+  apiUrl: string,
+  dashboardUrl: string,
+  login: { email: string; password: string; name: string },
+  keyName: string,
+  fetchImpl: typeof fetch = fetch,
+  saved = false,
+): Promise<string> {
+  const origin = new URL(dashboardUrl).origin;
+  const call = async (pathname: string, body: unknown, cookie?: string) =>
+    fetchImpl(`${apiUrl}${pathname}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Origin: origin, ...(cookie ? { Cookie: cookie } : {}) },
+      body: JSON.stringify(body),
+      redirect: 'error',
+      signal: AbortSignal.timeout(15_000),
+    });
+  const ownerExists = new SetupStop(
+    'onecli_owner_exists',
+    `This OneCLI already has an owner. Sign in at ${dashboardUrl}, open Settings > API keys, make a key with Manage and Approve and no expiry, then run setup again with NANOCLAW_ONECLI_API_TOKEN=<that key> in the environment.`,
+  );
+  let entered: Response | undefined;
+  if (saved) {
+    const signIn = await call('/auth/sign-in/email', { email: login.email, password: login.password });
+    if (signIn.ok) entered = signIn;
+  }
+  if (!entered) {
+    const signUp = await call('/auth/sign-up/email', login);
+    if (!signUp.ok) {
+      const reason = await readError(signUp);
+      if (/SIGNUP_ONE_PERSON|USER_ALREADY_EXISTS/.test(reason) || signUp.status === 403) throw ownerExists;
+      throw new Error(`OneCLI sign-up failed: ${reason}`);
+    }
+    entered = signUp;
+  }
+  const cookieOf = (res: Response) =>
+    res.headers
+      .getSetCookie()
+      .map((header) => header.split(';', 1)[0])
+      .join('; ');
+  let cookie = cookieOf(entered);
+  if (!cookie) throw new Error('OneCLI sign-in set no session cookie');
+  try {
+    let confirmed = await call('/v2/session/confirmation', { password: login.password }, cookie);
+    if (confirmed.status === 401) {
+      // On an install upgraded from OneCLI 1.x, the first signed-in request
+      // hands the 1.x data to this person, and that request itself answers
+      // `unauthenticated`. A new sign-in is the adopted person's.
+      await call('/auth/sign-out', {}, cookie).catch(() => undefined);
+      const again = await call('/auth/sign-in/email', { email: login.email, password: login.password });
+      if (!again.ok) throw new Error(`OneCLI sign-in failed: ${await readError(again)}`);
+      cookie = cookieOf(again);
+      if (!cookie) throw new Error('OneCLI sign-in set no session cookie');
+      confirmed = await call('/v2/session/confirmation', { password: login.password }, cookie);
+    }
+    if (confirmed.status !== 204) throw new Error(`OneCLI password confirmation failed: ${await readError(confirmed)}`);
+    const create = () =>
+      call('/v2/keys', { name: keyName, permissions: ['manage', 'approve'], expiresInDays: null }, cookie);
+    let created = await create();
+    if (created.status === 409) {
+      // This install's key from a run that stopped before saving it: nobody
+      // holds it. Revoke it and make the one this run keeps.
+      const lost = await findKeyByName(apiUrl, origin, cookie, keyName, fetchImpl);
+      if (lost) {
+        const revoked = await fetchImpl(`${apiUrl}/v2/keys/${encodeURIComponent(lost)}`, {
+          method: 'DELETE',
+          headers: { Origin: origin, Cookie: cookie },
+          redirect: 'error',
+          signal: AbortSignal.timeout(15_000),
+        });
+        if (revoked.status !== 204)
+          throw new Error(`OneCLI could not revoke the unsaved key: ${await readError(revoked)}`);
+        created = await create();
+      }
+    }
+    if (created.status !== 201) throw new Error(`OneCLI key creation failed: ${await readError(created)}`);
+    const { key } = (await created.json()) as { key?: unknown };
+    if (typeof key !== 'string' || !key.startsWith('oc_key_')) throw new Error('OneCLI answered no key');
+    return key;
+  } finally {
+    await call('/auth/sign-out', {}, cookie).catch(() => undefined);
+  }
+}
+
+/** The id of the signed-in person's key named `name`, if any. Never the key itself. */
+async function findKeyByName(
+  apiUrl: string,
+  origin: string,
+  cookie: string,
+  name: string,
+  fetchImpl: typeof fetch,
+): Promise<string | undefined> {
+  let cursor: string | undefined;
+  do {
+    const res = await fetchImpl(`${apiUrl}/v2/keys?limit=100${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ''}`, {
+      headers: { Origin: origin, Cookie: cookie },
+      redirect: 'error',
+      signal: AbortSignal.timeout(15_000),
+    });
+    if (!res.ok) throw new Error(`OneCLI could not list keys: ${await readError(res)}`);
+    const page = (await res.json()) as { data?: Array<{ id: string; name: string }>; nextCursor?: string | null };
+    const found = page.data?.find((key) => key.name === name);
+    if (found) return found.id;
+    cursor = page.nextCursor ?? undefined;
+  } while (cursor);
+  return undefined;
+}
+
+/** Whether `key` manages this API and answers held calls. A refusal says which is missing. */
+export async function checkKey(client: OneCLI): Promise<'ok' | 'unauthenticated' | 'no_manage' | 'no_approve'> {
+  try {
+    await client.vaults.list({ limit: 1 });
+  } catch (err) {
+    if (apiError(err)?.status === 401) return 'unauthenticated';
+    if (apiError(err)?.status === 403) return 'no_manage';
+    throw err;
+  }
+  try {
+    await client.approvals.list();
+  } catch (err) {
+    if (apiError(err)?.status === 403) return 'no_approve';
+    throw err;
+  }
+  return 'ok';
+}
+
+const dataDir = () => path.join(process.cwd(), 'data');
+const consoleLoginFile = () => path.join(dataDir(), 'onecli', 'console-login.json');
+
+/** One name per install: this host and this checkout, so a rerun finds its own key and never another install's. */
+export function installKeyName(host = os.hostname(), root = process.cwd()): string {
+  const tag = crypto.createHash('sha256').update(path.resolve(root)).digest('hex').slice(0, 6);
+  return `NanoClaw (${host.slice(0, 40)} ${tag})`;
+}
+
+function saveConsoleLogin(login: { dashboard: string; email: string; password: string }): string {
+  const file = consoleLoginFile();
+  fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+  fs.writeFileSync(file, `${JSON.stringify(login, null, 2)}\n`, { mode: 0o600 });
+  return file;
+}
+
+/** The owner login an earlier run saved, when it is whole. */
+export function readConsoleLogin(file = consoleLoginFile()): { email: string; password: string } | undefined {
+  try {
+    const saved = JSON.parse(fs.readFileSync(file, 'utf8')) as { email?: unknown; password?: unknown };
+    return typeof saved.email === 'string' && typeof saved.password === 'string' && saved.password
+      ? { email: saved.email, password: saved.password }
+      : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * The install's vault: the one `.env` names, else the one named NanoClaw.
+ * After an upgrade from 1.x, the vault OneCLI moved this install's model
+ * credentials into (it keeps their ids). Else a new NanoClaw vault.
+ */
+export async function resolveVault(
+  client: OneCLI,
+  opts: { configured?: string; legacyInstall: boolean; dataDir: string },
+): Promise<{ id: string; name: string; how: 'configured' | 'named' | 'upgraded' | 'created' }> {
+  if (opts.configured) {
+    try {
+      const vault = await client.vaults.get(opts.configured);
+      return { id: vault.id, name: vault.name, how: 'configured' };
+    } catch (err) {
+      if (apiError(err)?.status !== 404) throw err;
+      log.warn('The OneCLI vault in .env no longer exists; choosing another', { vault: opts.configured });
+    }
+  }
+  const vaults = [];
+  for await (const vault of client.vaults.iterate()) vaults.push(vault);
+  const named = vaults.filter((vault) => vault.name === VAULT_NAME);
+  if (named.length === 1) return { id: named[0].id, name: named[0].name, how: 'named' };
+  if (named.length > 1) {
+    throw new SetupStop(
+      'onecli_vault_ambiguous',
+      `More than one OneCLI vault is named ${VAULT_NAME}. Rename the ones this install does not use, or set ONECLI_VAULT_ID in .env, and run setup again.`,
+    );
+  }
+  if (opts.legacyInstall) {
+    const recorded = new Set(Object.values(readProviderCredentials(opts.dataDir).providers).flat());
+    const holders: Array<{ id: string; name: string; count: number }> = [];
+    for (const vault of vaults) {
+      const services: Array<{ id: string; name: string }> = [];
+      for await (const service of client.services.iterate(vault.id)) services.push(service);
+      const count = recorded.size
+        ? services.filter((service) => recorded.has(service.id)).length
+        : ['claude', 'codex', 'opencode', 'cursor'].reduce(
+            (sum, provider) => sum + savedProviderCredentials(provider, services).ids.length,
+            0,
+          );
+      if (count) holders.push({ id: vault.id, name: vault.name, count });
+    }
+    holders.sort((a, b) => b.count - a.count);
+    if (holders.length > 1) {
+      log.warn('This install’s model credentials are in more than one OneCLI vault; using the one with the most', {
+        vaults: holders.map((holder) => holder.name),
+      });
+    }
+    if (holders.length) return { id: holders[0].id, name: holders[0].name, how: 'upgraded' };
+  }
+  const created = await client.vaults.create({ name: VAULT_NAME });
+  return { id: created.id, name: created.name, how: 'created' };
+}
+
+/**
+ * After an upgrade from 1.x: give each agent group what its 1.x agent could
+ * use. The copy setup saved while 1.x ran (`legacy-grants.json`) says
+ * exactly; OneCLI keeps a secret's id as its service's id. Without it, a
+ * vault the move made for one agent alone holds what that agent had; a vault
+ * several old agents share kept no trace of who held what, so those groups
+ * get nothing beyond their model key: guessing would hand a key to a group
+ * that never had it. A group whose old agent sits in another vault keeps that
+ * vault. Returns the groups adopted and the services no group was given.
+ */
+export async function adoptUpgradedGroups(
+  client: OneCLI,
+  groups: Array<Pick<AgentGroupRow, 'id' | 'name'>>,
+  installVault: string,
+  dir: string,
+): Promise<{ adopted: number; ungranted: string[]; snapshot: boolean }> {
+  const record = readSessionRecord(dir);
+  const pending = groups.filter((group) => !record.groups[group.id]);
+  const snapshot = readLegacyGrants(dir);
+  const legacy = new Map<string, string>();
+  const perVault = new Map<string, number>();
+  const sessions = pending.length ? client.agentSessions.iterate({ status: 'ended' }) : [];
+  for await (const session of sessions) {
+    // The upgrade's sessions: started by no person or key, with no labels.
+    if (session.kind || session.runtime || session.startedBy.person || session.startedBy.keyName) continue;
+    if (!legacy.has(session.name)) legacy.set(session.name, session.vault.id);
+    perVault.set(session.vault.id, (perVault.get(session.vault.id) ?? 0) + 1);
+  }
+  const models = new Set(Object.values(readProviderCredentials(dir).providers).flat());
+  const servicesOf = new Map<string, Array<{ id: string; name: string; set: boolean }>>();
+  const services = async (vault: string) => {
+    if (!servicesOf.has(vault)) {
+      const rows: Array<{ id: string; name: string; set: boolean }> = [];
+      for await (const service of client.services.iterate(vault)) {
+        rows.push({ id: service.id, name: service.name, set: !!service.permissionSummary.service });
+      }
+      servicesOf.set(vault, rows);
+    }
+    return servicesOf.get(vault)!;
+  };
+  const plan: Array<{ id: string; vaultId: string; grants: string[] }> = [];
+  for (const group of pending) {
+    const vaultId = legacy.get(group.name) ?? installVault;
+    let grants: string[];
+    if (snapshot) {
+      const held = new Set(snapshot.groups[group.id]?.serviceIds ?? []);
+      grants = (await services(vaultId)).filter((s) => held.has(s.id) && !models.has(s.id)).map((s) => s.id);
+    } else if (legacy.has(group.name) && perVault.get(vaultId) === 1) {
+      // A vault the move made for this agent alone: what it gives is what the agent had.
+      grants = (await services(vaultId)).filter((s) => s.set && !models.has(s.id)).map((s) => s.id);
+    } else {
+      // A vault several old agents share: the move kept no trace of who held what.
+      if (vaultId === installVault) continue;
+      grants = [];
+    }
+    plan.push({ id: group.id, vaultId, grants });
+  }
+  await updateSessionRecord(dir, (current) => {
+    for (const { id, vaultId, grants } of plan) {
+      if (current.groups[id]) continue;
+      const entry = groupEntry(current, id);
+      if (vaultId !== installVault) entry.vaultId = vaultId;
+      entry.grants = grants;
+    }
   });
-  return 'OneCLI gateway lacks the /v1 API @onecli-sh/sdk 2.x requires — upgrade it: docs/onecli-upgrades.md';
+  // What the install's vault holds that no group (and no model) uses now.
+  const given = new Set(Object.values(readSessionRecord(dir).groups).flatMap((entry) => entry.grants));
+  const ungranted = (await services(installVault))
+    .filter((s) => !models.has(s.id) && !given.has(s.id))
+    .map((s) => s.name);
+  return { adopted: plan.length, ungranted, snapshot: !!snapshot };
 }
 
-export function gatewayReadinessError(result: 'ok' | 'incompatible' | 'unreachable'): string | null {
-  if (result === 'ok') return null;
-  return result === 'incompatible'
-    ? 'OneCLI gateway lacks the /v1 API required by the installed SDK'
-    : 'OneCLI gateway /v1 API is unreachable';
+/**
+ * After an upgrade: keys must reach agents with no approval on every call, as
+ * on 1.x, where a key could not ask. The move sets a key several old agents
+ * did not share to ask, and leaves one no agent held unset. At ask or unset,
+ * the model keys NanoClaw recorded change, and so do the keys (not apps) that
+ * `legacy-grants.json` shows a group held: each group got back only what it
+ * held, so no group gains access. App tools could ask on 1.x, so apps stay as
+ * the move left them. Tool levels are kept.
+ */
+export async function allowModelKeys(client: OneCLI, vaultId: string, dir: string): Promise<string[]> {
+  const models = new Set(Object.values(readProviderCredentials(dir).providers).flat());
+  const held = new Set(Object.values(readLegacyGrants(dir)?.groups ?? {}).flatMap((group) => group.serviceIds));
+  const changed: string[] = [];
+  for await (const service of client.services.iterate(vaultId)) {
+    const key = models.has(service.id) || (service.kind !== 'app' && held.has(service.id));
+    // A key a person set to never stays never.
+    if (!key || service.permissionSummary.service === 'allow') continue;
+    if (service.permissionSummary.service === 'never') continue;
+    const current = await client.services.getPermissions(service.id);
+    await client.services.setPermissions(service.id, {
+      service: 'allow',
+      tools: current.tools.filter((t) => t.level).map(({ tool, level }) => ({ tool, level: level! })),
+    });
+    changed.push(service.name);
+  }
+  return changed;
 }
 
-export async function pollHealth(url: string, deadline: number, fetchImpl: typeof fetch = fetch): Promise<boolean> {
-  // `/api/health` matches the path probe.sh uses — keep them aligned.
-  return (await pollGatewayHealth(`${url}/api/health`, deadline, fetchImpl)) === 'ok';
+/** The services of the vault whose every call waits for a person. */
+async function askingServices(client: OneCLI, vaultId: string): Promise<string[]> {
+  const names: string[] = [];
+  for await (const service of client.services.iterate(vaultId)) {
+    if (service.permissionSummary.service === 'ask') names.push(service.name);
+  }
+  return names;
 }
 
-export async function pollGatewayReadiness(url: string, timeoutMs: number, fetchImpl: typeof fetch = fetch) {
-  const deadline = Date.now() + timeoutMs;
-  // Run together: an auth-gated /api/health must not consume /v1's whole budget.
-  const [healthy, v1Status] = await Promise.all([
-    pollHealth(url, deadline, fetchImpl),
-    verifyGatewayV1(url, deadline, fetchImpl),
-  ]);
-  return { healthy, v1Status };
+/**
+ * OneCLI's upgrade from 1.x drops which agent held which key: keep NanoClaw's
+ * own copy while 1.x still answers. Says where it is, or that none could be read.
+ */
+async function legacySnapshot(): Promise<string> {
+  try {
+    return path.relative(process.cwd(), await snapshotLegacyGrants());
+  } catch (err) {
+    log.warn('Could not read the OneCLI 1.x grants', { err });
+    return readLegacyGrants(dataDir()) ? 'kept from an earlier run' : 'none';
+  }
+}
+
+function failed(fields: Record<string, string | boolean>): never {
+  emitStatus('ONECLI', { STATUS: 'failed', LOG: 'logs/setup.log', ...fields });
+  process.exit(1);
+}
+
+/** Installs the CLI at its pin when the host has none, or one older than 3.0 (it lacks `vaults`). */
+function ensureCli(): string | undefined {
+  if ((majorOf(onecliVersion()) ?? 0) >= 3) return undefined;
+  const res = installOnecliCliDirect();
+  if (!res.ok || (majorOf(onecliVersion()) ?? 0) < 3) {
+    log.error('OneCLI CLI install failed', { output: res.stdout });
+    return 'CLI binary install failed: skills that add keys need it. Make sure curl is installed and ~/.local/bin is writable, then run setup again.';
+  }
+  return undefined;
 }
 
 export async function run(args: string[]): Promise<void> {
   const requestedRemote = process.env.NANOCLAW_ONECLI_API_HOST?.trim();
   if (requestedRemote && !args.includes('--remote-url')) args = [...args, '--remote-url', requestedRemote];
-  const reuse = args.includes('--reuse') || (!requestedRemote && !!onecliVersion() && !!getOnecliApiHost());
   const remoteUrlIdx = args.indexOf('--remote-url');
-  const remoteUrl = remoteUrlIdx !== -1 ? args[remoteUrlIdx + 1] : null;
+  const remoteUrl = remoteUrlIdx !== -1 ? args[remoteUrlIdx + 1]?.replace(/\/+$/, '') : null;
+  const previous = readEnvFile(['ONECLI_URL', 'ONECLI_API_KEY', 'ONECLI_VAULT_ID']);
+  // A 1.x install's .env names the gateway but no vault.
+  const legacyInstall = !!previous.ONECLI_URL && !previous.ONECLI_VAULT_ID;
   ensureShellProfilePath();
-
-  if (remoteUrl) {
-    // Remote-mode: install only the CLI, point it at the remote gateway, and
-    // record the URL in .env. No local gateway is started.
-    log.info('Installing OneCLI CLI for remote gateway', { remoteUrl });
-    const res = installOnecliCliDirect();
-    if (!res.ok || !onecliVersion()) {
-      emitStatus('ONECLI', {
-        INSTALLED: false,
-        STATUS: 'failed',
-        ERROR: 'cli_install_failed',
-        HINT: 'CLI binary install failed. Make sure curl is installed and ~/.local/bin is writable.',
-        LOG: 'logs/setup.log',
-      });
-      process.exit(1);
-    }
-    try {
-      execFileSync('onecli', ['config', 'set', 'api-host', remoteUrl], {
-        stdio: 'ignore',
-        env: childEnv(),
-      });
-    } catch (err) {
-      log.warn('onecli config set api-host failed', { err });
-    }
-    writeEnvOnecliUrl(remoteUrl);
-    log.info('Wrote ONECLI_URL to .env', { url: remoteUrl });
-    const remoteToken = process.env.NANOCLAW_ONECLI_API_TOKEN?.trim();
-    if (remoteToken) {
-      // Two auth surfaces: `onecli auth login` persists the key for CLI
-      // calls during setup itself (e.g. detecting an existing Anthropic
-      // secret via `onecli secrets list`), and ONECLI_API_KEY in .env is
-      // read by the runtime SDK at request time. Both are needed.
-      try {
-        login(remoteToken, childEnv());
-      } catch (err) {
-        log.warn('onecli auth login failed', { err });
-      }
-      writeEnvVar('ONECLI_API_KEY', remoteToken);
-      log.info('Wrote ONECLI_API_KEY to .env');
-    }
-    const { healthy, v1Status } = await pollGatewayReadiness(remoteUrl, 5000);
-    const v1Hint = gatewayV1Hint(v1Status);
-    const readinessError = gatewayReadinessError(v1Status);
-    emitStatus('ONECLI', {
-      INSTALLED: true,
-      REMOTE: true,
-      ONECLI_URL: remoteUrl,
-      HEALTHY: healthy,
-      STATUS: readinessError ? 'failed' : 'success',
-      ...(readinessError ? { ERROR: 'gateway_not_ready', HINT: readinessError } : {}),
-      ...(v1Hint ? { GATEWAY_HINT: v1Hint } : {}),
-      LOG: 'logs/setup.log',
-    });
-    if (readinessError) throw new Error(readinessError);
-    return;
-  }
-
-  if (reuse) {
-    // Reuse-mode: don't reinstall or rebind the running gateway. Verify it
-    // exists, read its api-host, write ONECLI_URL to .env, and move a local
-    // database off the default password (a one-time restart).
-    const version = onecliVersion();
-    if (!version) {
-      emitStatus('ONECLI', {
-        INSTALLED: false,
-        STATUS: 'failed',
-        ERROR: 'onecli_not_found_for_reuse',
-        HINT: 'onecli not on PATH. Re-run setup and choose "install fresh".',
-        LOG: 'logs/setup.log',
-      });
-      process.exit(1);
-    }
-    const url = getOnecliApiHost();
-    if (!url) {
-      emitStatus('ONECLI', {
-        INSTALLED: true,
-        STATUS: 'failed',
-        ERROR: 'onecli_api_host_not_configured',
-        HINT: 'Existing onecli has no api-host set. Run `onecli config set api-host <url>` or re-run setup with install-fresh.',
-        LOG: 'logs/setup.log',
-      });
-      process.exit(1);
-    }
-    writeEnvOnecliUrl(url);
-    log.info('Reusing existing OneCLI', { url });
-    const pg = securePostgres();
-    if (pg.error) postgresFailed(pg.error);
-    const { healthy, v1Status } = await pollGatewayReadiness(url, pg.restarted ? 60000 : 5000);
-    const v1Hint = gatewayV1Hint(v1Status);
-    const readinessError = gatewayReadinessError(v1Status);
-    emitStatus('ONECLI', {
-      INSTALLED: true,
-      REUSED: true,
-      ONECLI_URL: url,
-      HEALTHY: healthy,
-      STATUS: readinessError ? 'failed' : 'success',
-      ...(readinessError ? { ERROR: 'gateway_not_ready', HINT: readinessError } : {}),
-      ...(v1Hint ? { GATEWAY_HINT: v1Hint } : {}),
-      ...(pg.hint ? { POSTGRES_HINT: pg.hint } : {}),
-      LOG: 'logs/setup.log',
-    });
-    if (readinessError) throw new Error(readinessError);
-    return;
-  }
-
-  log.info('Installing OneCLI gateway and CLI');
-  const res = installOnecli();
-  if (!res.ok) {
-    emitStatus('ONECLI', {
-      INSTALLED: false,
-      STATUS: 'failed',
-      ERROR: 'install_failed',
-      LOG: 'logs/setup.log',
-    });
-    process.exit(1);
-  }
-  if (!onecliVersion()) {
-    emitStatus('ONECLI', {
-      INSTALLED: false,
-      STATUS: 'failed',
-      ERROR: 'onecli_not_on_path_after_install',
-      HINT: 'Open a new shell or run `export PATH="$HOME/.local/bin:$PATH"` and retry.',
-      LOG: 'logs/setup.log',
-    });
-    process.exit(1);
-  }
-
-  const pg = securePostgres();
-  if (pg.error) postgresFailed(pg.error);
-
-  const url = extractUrlFromOutput(res.stdout);
-  if (!url) {
-    emitStatus('ONECLI', {
-      INSTALLED: true,
-      STATUS: 'failed',
-      ERROR: 'could_not_resolve_api_host',
-      HINT: 'Inspect logs/setup.log for the install output.',
-      LOG: 'logs/setup.log',
-    });
-    process.exit(1);
-  }
-
+  // Every later step needs the SDK: stop before installing or signing up anything.
   try {
-    execFileSync('onecli', ['config', 'set', 'api-host', url], {
-      stdio: 'ignore',
-      env: childEnv(),
+    sdk();
+  } catch {
+    failed({
+      INSTALLED: false,
+      ERROR: 'sdk_missing',
+      HINT: `The OneCLI SDK is not installed. Run \`pnpm add @onecli-sh/sdk@${ONECLI_SDK_VERSION}\` (the skill's dependency step), then run setup again.`,
     });
-  } catch (err) {
-    log.warn('onecli config set api-host failed', { err });
   }
 
-  writeEnvOnecliUrl(url);
-  log.info('Wrote ONECLI_URL to .env', { url });
+  let url: string;
+  let installed = false;
+  let installOutput = '';
+  if (remoteUrl) {
+    url = remoteUrl;
+  } else {
+    // Reuse-mode: a OneCLI already answering here is never reinstalled or
+    // rebound. One older than 3.0 stops the step; the agent moves it with
+    // docs/onecli-upgrades.md.
+    url = localApiUrl();
+    const found = await pollApiHealth(url, Date.now() + 3000);
+    const legacyUrl = previous.ONECLI_URL?.replace(/\/+$/, '');
+    const legacy =
+      found.status === 'legacy' ||
+      legacyComposeInstalled() ||
+      (found.status === 'unreachable' &&
+        !!legacyUrl &&
+        legacyUrl !== url &&
+        (await pollApiHealth(legacyUrl, Date.now() + 2000)).status === 'legacy');
+    if (found.status !== 'ok' && legacy) {
+      failed({
+        INSTALLED: true,
+        ERROR: 'gateway_upgrade_required',
+        LEGACY_GRANTS: await legacySnapshot(),
+        HINT: `This host runs OneCLI 1.x or 2.x; NanoClaw needs OneCLI ${ONECLI_GATEWAY_VERSION}. Follow docs/onecli-upgrades.md, section 2 (Upgrading from OneCLI 1.x or 2.x), then run setup again.`,
+      });
+    }
+    if (found.status === 'unreachable' && fs.existsSync(path.join(ONECLI_HOME, 'docker-compose.yml'))) {
+      failed({
+        INSTALLED: true,
+        ERROR: 'gateway_not_running',
+        HINT: `OneCLI is installed in ~/.onecli but its API does not answer at ${url}. Start it with \`docker compose -p onecli -f ~/.onecli/docker-compose.yml up -d\` (check that ~/.onecli/.env has ONECLI_VERSION=${ONECLI_GATEWAY_VERSION} first) and run setup again.`,
+      });
+    }
+    if (found.status === 'unreachable') {
+      log.info('Installing OneCLI gateway', { version: ONECLI_GATEWAY_VERSION });
+      const res = installOnecli();
+      installOutput = res.stdout;
+      if (!res.ok) failed({ INSTALLED: false, ERROR: 'install_failed' });
+      url = installerUrls(res.stdout).api?.replace(/\/+$/, '') ?? localApiUrl();
+      installed = true;
+    }
+  }
 
-  const { healthy, v1Status } = await pollGatewayReadiness(url, pg.restarted ? 60000 : 15000);
-  const v1Hint = gatewayV1Hint(v1Status);
-  const readinessError = gatewayReadinessError(v1Status);
+  const health = await pollApiHealth(url, Date.now() + (installed ? 60_000 : 5000));
+  if (health.status !== 'ok') {
+    failed({
+      INSTALLED: !remoteUrl,
+      ERROR: health.status === 'legacy' ? 'gateway_upgrade_required' : 'gateway_not_ready',
+      ...(health.status === 'legacy' ? { LEGACY_GRANTS: await legacySnapshot() } : {}),
+      HINT:
+        health.status === 'legacy'
+          ? `The OneCLI at ${url} is older than 3.0. Follow docs/onecli-upgrades.md, then run setup again.`
+          : `The OneCLI API at ${url} does not answer.`,
+    });
+  }
+  // An install moved from 1.x keeps `ONECLI_VERSION=1.x` in ~/.onecli/.env,
+  // which its new compose file would pull on the next `docker compose up`.
+  if (!remoteUrl && /^\d+\.\d+\.\d+$/.test(health.version)) {
+    const onecliEnv = path.join(ONECLI_HOME, '.env');
+    const saved = readEnvFile(['ONECLI_VERSION'], ONECLI_HOME).ONECLI_VERSION;
+    const major = majorOf(saved);
+    if (major !== null && major < 3) {
+      try {
+        writeEnvVar('ONECLI_VERSION', health.version, onecliEnv);
+        log.info('Saved the running OneCLI version in ~/.onecli/.env', { was: saved, now: health.version });
+      } catch (err) {
+        log.warn(`Could not save ONECLI_VERSION=${health.version} in ~/.onecli/.env; set it by hand`, { err });
+      }
+    }
+  }
+  const origins = (await instance(url)).origins ?? {};
+  const dashboard = (installerUrls(installOutput).dashboard ?? origins.external ?? url).replace(/\/+$/, '');
+
+  // The managing key: one given, the one setup saved before, or a new owner's.
+  const given = process.env.NANOCLAW_ONECLI_API_TOKEN?.trim();
+  let apiKey = given || (previous.ONECLI_API_KEY?.startsWith('oc_key_') ? previous.ONECLI_API_KEY : undefined);
+  let consoleLogin: string | undefined;
+  if (!apiKey) {
+    if (remoteUrl) {
+      failed({
+        INSTALLED: true,
+        REMOTE: true,
+        ERROR: 'api_key_required',
+        HINT: `Make a key with Manage and Approve in the OneCLI dashboard (${dashboard}), then run setup again with NANOCLAW_ONECLI_API_TOKEN=<that key>.`,
+      });
+    }
+    const saved = readConsoleLogin();
+    const login = {
+      email: saved?.email || process.env.NANOCLAW_ONECLI_OWNER_EMAIL?.trim() || 'admin@nanoclaw.local',
+      password: saved?.password || crypto.randomBytes(24).toString('base64url'),
+      name: 'NanoClaw admin',
+    };
+    // Saved before OneCLI hears of it: a run that stops after the sign-up
+    // still leaves the owner's way in, and the next run signs in with it.
+    consoleLogin = saveConsoleLogin({ dashboard, email: login.email, password: login.password });
+    try {
+      apiKey = await createOwnerKey(url, dashboard, login, installKeyName(), fetch, !!saved);
+    } catch (err) {
+      if (err instanceof SetupStop) {
+        // Someone else owns this OneCLI: the login is not theirs, and not a way in.
+        if (!saved) fs.rmSync(consoleLogin, { force: true });
+        failed({ INSTALLED: true, ERROR: err.code, HINT: err.hint });
+      }
+      throw err;
+    }
+    // A key is shown once: keep it before anything else can stop this run.
+    writeEnvVar('ONECLI_API_KEY', apiKey);
+  }
+  const client = new (sdk().OneCLI)({ key: apiKey, url });
+  const keyState = await checkKey(client);
+  if (keyState !== 'ok') {
+    failed({
+      INSTALLED: true,
+      ERROR: `api_key_${keyState}`,
+      HINT:
+        keyState === 'unauthenticated'
+          ? `OneCLI refused the key (revoked or expired). Make a new one with Manage and Approve at ${dashboard} and run setup again with NANOCLAW_ONECLI_API_TOKEN=<key>.`
+          : `The OneCLI key lacks the ${keyState === 'no_manage' ? 'Manage' : 'Approve'} permission. Make one with Manage and Approve at ${dashboard} and run setup again with NANOCLAW_ONECLI_API_TOKEN=<key>.`,
+    });
+  }
+
+  let vault: Awaited<ReturnType<typeof resolveVault>>;
+  try {
+    vault = await resolveVault(client, { configured: previous.ONECLI_VAULT_ID, legacyInstall, dataDir: dataDir() });
+  } catch (err) {
+    if (err instanceof SetupStop) failed({ INSTALLED: true, ERROR: err.code, HINT: err.hint });
+    throw err;
+  }
+  writeEnvOnecliUrl(url);
+  writeEnvVar('ONECLI_CONSOLE_URL', dashboard);
+  writeEnvVar('ONECLI_API_KEY', apiKey);
+  writeEnvVar('ONECLI_VAULT_ID', vault.id);
+  log.info('Wrote the OneCLI settings to .env', { url, vault: vault.id });
+
+  const upgrade =
+    vault.how === 'upgraded'
+      ? {
+          ...(await adoptUpgradedGroups(client, await agentGroups(), vault.id, dataDir())),
+          allowed: await allowModelKeys(client, vault.id, dataDir()),
+        }
+      : undefined;
+  const asking = upgrade ? await askingServices(client, vault.id) : [];
+  const cliHint = ensureCli();
 
   emitStatus('ONECLI', {
     INSTALLED: true,
+    ...(remoteUrl ? { REMOTE: true } : {}),
+    ...(installed ? {} : { REUSED: true }),
     ONECLI_URL: url,
-    HEALTHY: healthy,
-    STATUS: readinessError ? 'failed' : 'success',
-    ...(readinessError ? { ERROR: 'gateway_not_ready', HINT: readinessError } : {}),
-    ...(v1Hint ? { GATEWAY_HINT: v1Hint } : {}),
-    ...(pg.hint ? { POSTGRES_HINT: pg.hint } : {}),
-    ...(healthy
-      ? {}
-      : {
-          HEALTH_HINT:
-            'Health poll returned non-ok within 15s — likely auth-gated. Proceed to the auth step; it will surface a real outage.',
-        }),
+    ONECLI_VERSION: health.version,
+    DASHBOARD: dashboard,
+    VAULT: `${vault.name} (${vault.id})`,
+    ...(upgrade
+      ? {
+          UPGRADED_GROUPS: upgrade.adopted,
+          LEGACY_GRANTS: upgrade.snapshot ? 'used' : 'none',
+          ...(upgrade.allowed.length ? { KEYS_SET_TO_ALLOW: upgrade.allowed.join(', ') } : {}),
+          ...(upgrade.ungranted.length
+            ? {
+                UNGRANTED_SERVICES: upgrade.ungranted.join(', '),
+                UNGRANTED_HINT:
+                  'No agent group has these yet. Give each to the groups that should use it: pnpm exec tsx .claude/skills/add-onecli/scripts/grant.ts set <service> --group <agent-group-id> (grant.ts list shows the groups).',
+              }
+            : {}),
+          ...(asking.length
+            ? {
+                ASK_SERVICES: asking.join(', '),
+                ASK_HINT:
+                  'OneCLI asks a person before each call with these (the move from 1.x sets an app or key several agents did not share to ask). To let agents use one freely: pnpm exec tsx .claude/skills/add-onecli/scripts/grant.ts level <service> allow',
+              }
+            : {}),
+        }
+      : {}),
+    ...(consoleLogin
+      ? {
+          CONSOLE_LOGIN_HINT: `Sign in to the OneCLI dashboard at ${dashboard} with the email and password in ${path.relative(process.cwd(), consoleLogin)}.`,
+        }
+      : {}),
+    ...(cliHint ? { CLI_HINT: cliHint } : {}),
+    STATUS: 'success',
     LOG: 'logs/setup.log',
   });
-  if (readinessError) throw new Error(readinessError);
 }
 
 if (

@@ -81,6 +81,7 @@ ncl roles list
 
 Then delete what the migration added with the matching `ncl ... delete` /
 `ncl roles revoke` / `ncl members remove` verbs. Remove migrated channel tokens
-from `.env`, and remove vault secrets with `onecli secrets delete` (list them
-with `onecli secrets list`). There is no automatic rollback — delete only the
+from `.env`, and remove vault secrets with
+`pnpm exec tsx .claude/skills/add-onecli/scripts/onecli.ts vaults services delete <id> --yes`
+(list them with `... onecli.ts vaults services list`). There is no automatic rollback — delete only the
 entities you recognize as migration output.

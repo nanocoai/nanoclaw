@@ -228,14 +228,3 @@ export async function hasProviderCredential(
   const after = await updateProviderCredentials(dataDir, (r) => adoptSavedProviderCredentials(r, provider, secrets));
   return after.providers[provider]?.some((id) => live.has(id)) ?? false;
 }
-
-/** Pulls the secret id out of `onecli secrets create` output (JSON, possibly with a `hint` key). */
-export function createdSecretId(output: string): string | null {
-  try {
-    const parsed = JSON.parse(output) as { id?: unknown; data?: { id?: unknown } };
-    const id = parsed.id ?? parsed.data?.id;
-    return typeof id === 'string' && id ? id : null;
-  } catch {
-    return null;
-  }
-}

@@ -1,8 +1,9 @@
 // Behavior tests for the Tavily paid-key upgrade the agent walks the user
-// through (upgrade-instructions.md, written per group by Phase 5). On OneCLI
-// 1.44+ a new secret reaches no agent until it is attached, so the user must
-// attach the saved key to their group before the keyless header is dropped.
-// The attach block runs under `sh` against a stub `onecli` that logs calls.
+// through (upgrade-instructions.md, written per group by Phase 5). A new key
+// reaches no agent group until it is attached, so the user must attach the
+// saved key to their group before the keyless header is dropped. The attach
+// block runs under `sh` against a stub `pnpm` (standing in for the add-onecli
+// `onecli.ts` and `grant.ts` scripts) that logs calls.
 
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
@@ -15,7 +16,17 @@ const SKILL_DIR = path.resolve(__dirname, '../.claude/skills/add-tavily-tool');
 const doc = fs.readFileSync(path.join(SKILL_DIR, 'upgrade-instructions.md'), 'utf8');
 const skill = fs.readFileSync(path.join(SKILL_DIR, 'SKILL.md'), 'utf8');
 const blocks = [...doc.matchAll(/```bash\n([\s\S]*?)```/g)].map((m) => m[1]);
-const ATTACH = blocks.find((b) => b.includes('grants attach-secret')) ?? '';
+const ATTACH = blocks.find((b) => b.includes('grant.ts add')) ?? '';
+const GRANT = 'pnpm exec tsx .claude/skills/add-onecli/scripts/grant.ts';
+/** A stub `pnpm` whose `onecli.ts vaults services list` prints `list`. */
+const stub = (list: string, attachExit = 0) =>
+  `#!/usr/bin/env bash
+echo "pnpm $*" >> "$CALLS"
+case "$3 $4 $5 $6" in
+  *onecli.ts\\ vaults\\ services\\ list) echo '${list}' ;;
+  *grant.ts\\ add\\ *) exit ${attachExit} ;;
+esac
+`;
 
 let root: string;
 let calls: string;
@@ -27,17 +38,13 @@ beforeEach(() => {
 });
 afterEach(() => fs.rmSync(root, { recursive: true, force: true }));
 
-function run(secretName: string, attachExit = 0, extraSecret = '', grantsUnknown = false) {
+function run(secretName: string, attachExit = 0, extraSecret = '') {
   fs.writeFileSync(
-    path.join(root, 'bin', 'onecli'),
-    `#!/usr/bin/env bash
-echo "onecli $*" >> "$CALLS"
-case "$1 $2" in
-  "secrets list") [ "$3 $4" = "--max 0" ] || exit 7; echo '{"hint":"h","data":[{"id":"sec-model","name":"Anthropic","hostPattern":"api.anthropic.com"},{"id":"sec-tavily","name":"${secretName}","hostPattern":"mcp.tavily.com","createdAt":"2026-10-19T18:00:00Z","preview":"tvly-...abcd"}${extraSecret}]}' ;;
-  "agents list") [ "$3 $4" = "--max 0" ] || exit 7; echo '{"hint":"h","data":[{"id":"oc-other","identifier":"ag-other"},{"id":"oc-research","identifier":"ag-research"}]}' ;;
-  "agents grants") ${grantsUnknown ? 'echo "unexpected argument grants" >&2; exit 80' : `exit ${attachExit}`} ;;
-esac
-`,
+    path.join(root, 'bin', 'pnpm'),
+    stub(
+      `{"data":[{"id":"sec-model","name":"Anthropic","hosts":["api.anthropic.com"]},{"id":"sec-tavily","name":"${secretName}","hosts":["mcp.tavily.com"],"createdAt":"2026-10-19T18:00:00Z","preview":"tvly-...abcd"}${extraSecret}]}`,
+      attachExit,
+    ),
     { mode: 0o755 },
   );
   const r = spawnSync(
@@ -62,9 +69,7 @@ describe('Tavily paid-key upgrade on OneCLI grants', () => {
       fs.writeFileSync(calls, '');
       const { status, lines } = run(name);
       expect(status).toBe(0);
-      expect(lines.filter((l) => l.includes('attach-secret'))).toEqual([
-        'onecli agents grants attach-secret --id oc-research --secret-id sec-tavily',
-      ]);
+      expect(lines.filter((l) => l.includes('grant.ts'))).toEqual([`${GRANT} add sec-tavily --group ag-research`]);
     }
   });
 
@@ -76,16 +81,16 @@ describe('Tavily paid-key upgrade on OneCLI grants', () => {
     const { status, stderr, lines } = run(
       'Tavily',
       0,
-      ',{"id":"sec-other-group","name":"Tavily","hostPattern":"mcp.tavily.com"}',
+      ',{"id":"sec-other-group","name":"Tavily","hosts":["mcp.tavily.com"]}',
     );
     expect(status).not.toBe(0);
     expect(stderr).toContain('sec-tavily');
     expect(stderr).toContain('sec-other-group');
-    expect(lines.some((l) => l.includes('attach-secret'))).toBe(false);
+    expect(lines.some((l) => l.includes('grant.ts'))).toBe(false);
   });
 
-  it('stops on a CLI without the grants commands, and never tells the agent to go on without the attach', () => {
-    expect(run('Tavily', 0, '', true).status).not.toBe(0);
+  it('stops when the attach fails on an older OneCLI, and never tells the agent to go on without the attach', () => {
+    expect(run('Tavily', 80).status).not.toBe(0);
     expect(doc).not.toMatch(/already injects the key/);
     expect(doc).toMatch(/docs\/onecli-upgrades\.md/);
   });
@@ -100,9 +105,7 @@ describe('Tavily paid-key upgrade on OneCLI grants', () => {
         encoding: 'utf8',
       });
       expect(r.status).toBe(0);
-      expect(fs.readFileSync(calls, 'utf8')).toContain(
-        'onecli agents grants attach-secret --id oc-research --secret-id sec-tavily',
-      );
+      expect(fs.readFileSync(calls, 'utf8')).toContain(`${GRANT} add sec-tavily --group ag-research`);
     },
   );
 
@@ -112,23 +115,23 @@ describe('Tavily paid-key upgrade on OneCLI grants', () => {
     expect(run('Tavily', 1).stdout).toContain('still-here');
   });
 
-  it('with two keys, lists each with its creation time (never its preview) and names this group agent', () => {
+  it('with two keys, lists each with its creation time (never its preview) and names this group', () => {
     const { stderr } = run(
       'Tavily',
       0,
-      ',{"id":"sec-other-group","name":"Tavily","hostPattern":"mcp.tavily.com","createdAt":"2026-10-01T09:00:00Z","preview":"tvly-...wxyz"}',
+      ',{"id":"sec-other-group","name":"Tavily","hosts":["mcp.tavily.com"],"createdAt":"2026-10-01T09:00:00Z","preview":"tvly-...wxyz"}',
     );
     expect(stderr).toContain('2026-10-19T18:00:00Z');
     expect(stderr).toContain('2026-10-01T09:00:00Z');
     expect(stderr).not.toContain('tvly-');
-    expect(stderr).toContain('--id oc-research');
+    expect(stderr).toContain('--group ag-research');
     expect(stderr).not.toMatch(/newest/);
   });
 
-  it('reads an agent list answered as a bare array, as the gate accepts', () => {
+  it('reads a service list answered as a bare array', () => {
     fs.writeFileSync(
-      path.join(root, 'bin', 'onecli'),
-      `#!/usr/bin/env bash\necho "onecli $*" >> "$CALLS"\ncase "$1 $2" in "secrets list") echo '{"data":[{"id":"sec-tavily","name":"Tavily","hostPattern":"mcp.tavily.com"}]}' ;; "agents list") echo '[{"id":"oc-research","identifier":"ag-research"}]' ;; esac\n`,
+      path.join(root, 'bin', 'pnpm'),
+      stub('[{"id":"sec-tavily","name":"Tavily","hosts":["mcp.tavily.com"]}]'),
       { mode: 0o755 },
     );
     const r = spawnSync('sh', ['-c', ATTACH.replaceAll('{{AGENT_GROUP_ID}}', 'ag-research')], {
@@ -136,19 +139,13 @@ describe('Tavily paid-key upgrade on OneCLI grants', () => {
       encoding: 'utf8',
     });
     expect(r.status).toBe(0);
-    expect(fs.readFileSync(calls, 'utf8')).toContain(
-      'agents grants attach-secret --id oc-research --secret-id sec-tavily',
-    );
+    expect(fs.readFileSync(calls, 'utf8')).toContain('grant.ts add sec-tavily --group ag-research');
   });
 
   it('with no key yet, says to save it through the link first', () => {
-    fs.writeFileSync(
-      path.join(root, 'bin', 'onecli'),
-      `#!/usr/bin/env bash\ncase "$1 $2" in "secrets list") echo '{"data":[]}' ;; "agents list") echo '{"data":[{"id":"oc-research","identifier":"ag-research"}]}' ;; esac\n`,
-      { mode: 0o755 },
-    );
+    fs.writeFileSync(path.join(root, 'bin', 'pnpm'), stub('{"data":[]}'), { mode: 0o755 });
     const r = spawnSync('sh', ['-c', ATTACH.replaceAll('{{AGENT_GROUP_ID}}', 'ag-research')], {
-      env: { ...process.env, PATH: `${path.join(root, 'bin')}:${process.env.PATH}` },
+      env: { ...process.env, PATH: `${path.join(root, 'bin')}:${process.env.PATH}`, CALLS: calls },
       encoding: 'utf8',
     });
     expect(r.status).not.toBe(0);
@@ -169,7 +166,9 @@ describe('Tavily paid-key upgrade on OneCLI grants', () => {
   });
 
   it('Phase 5 fills in each group id, and the keyless section names the attach', () => {
-    expect(skill).toMatch(/Substitute `\{\{ONECLI_DASHBOARD_URL\}\}` and `\{\{AGENT_GROUP_ID\}\}`/);
+    expect(skill).toMatch(
+      /Substitute `\{\{ONECLI_DASHBOARD_URL\}\}`, `\{\{ONECLI_VAULT_ID\}\}` and `\{\{AGENT_GROUP_ID\}\}`/,
+    );
     expect(skill.slice(skill.indexOf('## Keyless limit'))).toContain('attach');
   });
 });

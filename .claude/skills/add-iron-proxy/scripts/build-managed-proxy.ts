@@ -12,7 +12,15 @@ const summaryPin = JSON.parse(fs.readFileSync(path.join(compatibility, 'upstream
 const onecliPin = JSON.parse(fs.readFileSync(path.join(skill, '../add-onecli/versions.json'), 'utf8'));
 if (summaryPin.version !== onecliPin['onecli-gateway'])
   throw new Error('Approval compatibility must match the pinned OneCLI gateway');
-const compatibilityInputs = ['Cargo.toml', 'Cargo.lock', 'src/main.rs', 'prepare.py', 'upstream.json'];
+const compatibilityInputs = [
+  'Cargo.toml',
+  'Cargo.lock',
+  'crates/apps/Cargo.toml',
+  'crates/summary/Cargo.toml',
+  'src/main.rs',
+  'prepare.py',
+  'upstream.json',
+];
 export const frontProxyHash = createHash('sha256')
   .update(
     compatibilityInputs
@@ -73,8 +81,8 @@ export async function buildManagedProxy(): Promise<string> {
     fs.cpSync(path.join(skill, 'front-proxy'), path.join(source, '_front-proxy'), { recursive: true });
     fs.copyFileSync(path.join(skill, 'assets/entrypoint.sh'), path.join(source, '_entrypoint.sh'));
     const summarySource = path.join(source, '_approval-summary');
-    fs.mkdirSync(path.join(summarySource, 'src'), { recursive: true });
     for (const file of [...compatibilityInputs, 'LICENSE.onecli']) {
+      fs.mkdirSync(path.dirname(path.join(summarySource, file)), { recursive: true });
       fs.copyFileSync(path.join(compatibility, file), path.join(summarySource, file));
     }
     await installCommand('python3', [path.join(summarySource, 'prepare.py')], {
