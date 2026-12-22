@@ -11,7 +11,7 @@ Thanks to the community contributors whose fixes are in this beta: @slambert, @p
 ### ⚠️ Before you update
 
 - [BREAKING] **Custom gateway certificates must be marked as a certificate authority.** Affected: installs that gave agents their own trusted certificate; OneCLI's and Iron Proxy's own certificates already pass. Detect: `openssl x509 -in <your-cert.pem> -noout -ext basicConstraints` does not print `CA:TRUE`. Why: Claude Code 2.1.347 and later refuse a trusted certificate that is not a CA, and Claude agents then cannot reach the model. Fix: issue the certificate again with basic constraints `CA:TRUE` before you update. ([#4727](https://github.com/nanocoai/nanoclaw/pull/4727))
-- **`/update-nanoclaw` stops on a `package.json` conflict on most installs.** Affected: installs with a credential gateway (OneCLI is the default), a channel, or Cursor. Their own dependency lines sit next to lines this release changes. Keep the new versions plus your own lines, in `package.json` and, for Cursor, `container/agent-runner/package.json`, then resume; the lockfiles are rebuilt. ([#4727](https://github.com/nanocoai/nanoclaw/pull/4727))
+- [BREAKING] **Recurring tasks whose schedule lists the same value twice stop repeating.** Affected: tasks with a repeated value in one cron field, most often Sunday written as both `0` and `7` (`0 9 * * 0,7`, `0 9 * * 0-6,7`). Detect: before you update, run `ncl tasks list --all` and read each `recurrence`. Why: `cron-parser` 5.10.7 refuses these schedules. The task runs once more, then is not scheduled again; only the host log says so (`Failed to compute next recurrence`). Fix, before you update: `ncl tasks update --id <series-id> --recurrence "0 9 * * 0"`. A task that already stopped must be created again. ([#4644](https://github.com/nanocoai/nanoclaw/pull/4644))
 
 ### ✨ New
 
@@ -23,7 +23,8 @@ Thanks to the community contributors whose fixes are in this beta: @slambert, @p
 ### 🛠️ Fixes
 
 - **A message sent to an agent idle for about 30 minutes no longer goes unanswered.** The idle stop waits for it, and the message is retried if its container stops first. ([#4572](https://github.com/nanocoai/nanoclaw/pull/4572))
-- **A scheduled task set for a fixed time no longer skips the day the clocks go forward.** A daily 09:00 task missed that one day in time zones with daylight saving. `cron-parser` moves to 5.10.7. ([#4644](https://github.com/nanocoai/nanoclaw/pull/4644))
+- **A scheduled task set for a fixed time no longer skips the day the clocks go forward.** A daily 09:00 task missed that one day in time zones with daylight saving. ([#4644](https://github.com/nanocoai/nanoclaw/pull/4644))
+- **`/update-nanoclaw` no longer stops on a `package.json` conflict when your install only added dependencies** next to ones the update bumped, as every OneCLI, Iron Proxy, channel and Cursor install does. It merges the file itself and rebuilds the lockfiles. ([#4732](https://github.com/nanocoai/nanoclaw/pull/4732))
 - **An agent that ends a chat turn without answering is asked once to reply,** unless a newer message is already waiting for it. ([#4568](https://github.com/nanocoai/nanoclaw/pull/4568))
 - **Threaded chats stay in the right thread after `/clear`**, and after a message that arrives while the agent is working. ([#4159](https://github.com/nanocoai/nanoclaw/pull/4159))
 - **In chats where the agent only stores unaddressed messages, `/clear` and `/upload-trace` no longer make it answer them**, and a non-admin's unaddressed `/clear` no longer gets a public "Permission denied" reply. ([#4289](https://github.com/nanocoai/nanoclaw/pull/4289), [#4655](https://github.com/nanocoai/nanoclaw/pull/4655))
@@ -38,6 +39,7 @@ Thanks to the community contributors whose fixes are in this beta: @slambert, @p
 
 ### 🔒 Security
 
+- **`cron-parser` moves to 5.10.7 (GHSA-r9w7-75q6-r884):** a crafted task schedule could exhaust the host's memory. ([#4644](https://github.com/nanocoai/nanoclaw/pull/4644))
 - **`cross-spawn` moves to 7.1.2 (CVE-2026-137199)** in the host and agent-runner lockfiles. ([#4630](https://github.com/nanocoai/nanoclaw/pull/4630))
 - **Crafted model output can no longer stall a reply for seconds** while NanoClaw strips trailing internal tags from it. ([#4726](https://github.com/nanocoai/nanoclaw/pull/4726))
 
