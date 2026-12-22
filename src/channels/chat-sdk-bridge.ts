@@ -1636,8 +1636,10 @@ async function handleForwardedEvent(
       const user =
         ((interaction.member as Record<string, unknown>)?.user as Record<string, string> | undefined) ??
         (interaction.user as Record<string, string> | undefined);
-      const interactionId = interaction.id as string;
-      const interactionToken = interaction.token as string;
+      // Each becomes one path segment of a Discord API URL.
+      const interactionId = encodeURIComponent(interaction.id as string);
+      const interactionToken = encodeURIComponent(interaction.token as string);
+      const applicationId = encodeURIComponent(interaction.application_id as string);
       /** Set while the ack is on its way: the interaction's webhook works only after it. */
       let acking: Promise<void> | undefined;
       /** Answers within Discord's 3 s; a failed ack must never drop the decision dispatched with it. */
@@ -1663,7 +1665,7 @@ async function handleForwardedEvent(
         if (acking) await acking;
         try {
           const result = await fetch(
-            `https://discord.com/api/v10/webhooks/${interaction.application_id as string}/${interactionToken}${path}`,
+            `https://discord.com/api/v10/webhooks/${applicationId}/${interactionToken}${path}`,
             {
               method,
               headers: { 'Content-Type': 'application/json' },

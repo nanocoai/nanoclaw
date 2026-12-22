@@ -88,6 +88,18 @@ describe('stripHarnessTagArtifacts', () => {
   it('leaves text without any tags unchanged', () => {
     expect(stripHarnessTagArtifacts('a perfectly normal reply')).toBe('a perfectly normal reply');
   });
+
+  it('allows whitespace before the closing bracket', () => {
+    expect(stripHarnessTagArtifacts('ok\n<invoke name="Bash" >\n</parameter\n>')).toBe('ok');
+  });
+
+  // About 150 characters of this once stalled a delivery for seconds.
+  it.each([' ', '  '])('does not backtrack exponentially on crafted output (%j)', (gap) => {
+    const text = `<invoke${gap}` + `${gap}><invoke${gap}`.repeat(200);
+    const started = performance.now();
+    expect(stripHarnessTagArtifacts(text)).toBe(text);
+    expect(performance.now() - started).toBeLessThan(1000);
+  });
 });
 
 // Delivery boundaries exercised through the real processQuery path:
