@@ -6,7 +6,6 @@ import path from 'path';
 import {
   type AppServer,
   CODEX_APP_SERVER_ARGS,
-  CODEX_DEFAULT_MODEL,
   attachCodexAutoApproval,
   buildCodexConfigPlan,
   buildCodexProcessEnv,
@@ -128,13 +127,11 @@ describe('Codex config TOML', () => {
     expect(rendered).not.toContain('ultrafast');
   });
 
-  it('falls back to the pinned default model only when none is set', () => {
-    expect(codexInferenceSection({}).model).toBe(CODEX_DEFAULT_MODEL);
-    expect(codexInferenceSection({ model: '' }).model).toBe(CODEX_DEFAULT_MODEL);
+  it('names no model when none is set, leaving the choice to Codex', () => {
+    expect(codexInferenceSection({}).model).toBeUndefined();
+    expect(codexInferenceSection({ model: '' }).model).toBeUndefined();
+    expect(renderCodexConfigToml(buildCodexConfigPlan({}, codexInferenceSection({})))).not.toMatch(/^model = /m);
     expect(codexInferenceSection({ model: 'gpt-6.3-astra' }).model).toBe('gpt-6.3-astra');
-    expect(renderCodexConfigToml(buildCodexConfigPlan({}, codexInferenceSection({})))).toContain(
-      `model = "${CODEX_DEFAULT_MODEL}"`,
-    );
   });
 
   it('escapes basic strings', () => {
