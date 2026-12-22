@@ -101,6 +101,19 @@ describe('renderMemorySection', () => {
     expect(definition.startsWith(`${MEMORY_TRUNCATION_MARKER} only the start of this 300,000-char file`)).toBe(true);
   });
 
+  it('keeps the definition notice or placeholder at the minimum budget when unavailable or whitespace-prefixed', () => {
+    fs.mkdirSync(path.join(BASE, 'memory'), { recursive: true });
+    fs.writeFileSync(path.join(BASE, 'memory', 'index.md'), 'i'.repeat(10_000));
+    const missing = renderMemorySection(BASE, { budgetChars: MEMORY_HOOK_MIN_BUDGET_CHARS });
+    expect(missing.length).toBeLessThanOrEqual(MEMORY_HOOK_MIN_BUDGET_CHARS);
+    expect(sections(missing).definition).toBe('(unavailable during this hook invocation)');
+
+    writeMemoryTree('i'.repeat(10_000), ' '.repeat(270_000) + '# Definition');
+    const whitespace = renderMemorySection(BASE, { budgetChars: MEMORY_HOOK_MIN_BUDGET_CHARS });
+    expect(whitespace.length).toBeLessThanOrEqual(MEMORY_HOOK_MIN_BUDGET_CHARS);
+    expect(sections(whitespace).definition).toContain('definition.md in full from disk');
+  });
+
   it('never splits a surrogate pair, wherever the cut lands', () => {
     // Two offsets, so one of them puts the cut inside a pair.
     for (const prefix of ['', 'x']) {

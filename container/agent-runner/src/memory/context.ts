@@ -60,8 +60,10 @@ export function renderMemorySection(baseDir = '/workspace/agent', options: Memor
     ].join('\n');
 
   const room = budget - compose('', '').length;
-  // Whatever the index takes, leave the definition its pointer to disk.
-  const definitionFloor = Math.min(definition.text.length, definition.notice.length);
+  // Whatever the index takes, leave the definition its placeholder or pointer to disk.
+  const definitionFloor = definition.complete
+    ? Math.min(definition.text.length, definition.notice.length || definition.text.length)
+    : definition.notice.length;
   const indexText = fitToRoom(index, Math.min(MEMORY_INDEX_CAP_CHARS, room - definitionFloor));
   return compose(indexText, fitToRoom(definition, room - indexText.length));
 }
