@@ -127,6 +127,13 @@ describe('Codex config TOML', () => {
     expect(rendered).not.toContain('ultrafast');
   });
 
+  it('names no model when none is set, leaving the choice to Codex', () => {
+    expect(codexInferenceSection({}).model).toBeUndefined();
+    expect(codexInferenceSection({ model: '' }).model).toBeUndefined();
+    expect(renderCodexConfigToml(buildCodexConfigPlan({}, codexInferenceSection({})))).not.toMatch(/^model = /m);
+    expect(codexInferenceSection({ model: 'gpt-6.3-astra' }).model).toBe('gpt-6.3-astra');
+  });
+
   it('escapes basic strings', () => {
     expect(tomlBasicString('a "quoted" \\\\ value')).toBe('"a \\"quoted\\" \\\\\\\\ value"');
   });

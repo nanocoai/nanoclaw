@@ -463,7 +463,7 @@ export function codexInferenceSection(input: {
   speed?: string;
 }): CodexConfigPlan['inference'] {
   return {
-    model: input.model,
+    model: input.model || undefined,
     effort: normalizeCodexEffort(input.effort),
     fastMode: input.speed === 'fast' || undefined,
   };

@@ -21,8 +21,8 @@ importers:
         specifier: 4.41.1
         version: 4.41.1
       cron-parser:
-        specifier: 5.5.0
-        version: 5.5.0
+        specifier: 5.10.7
+        version: 5.10.7
       kleur:
         specifier: ^4.1.5
         version: 4.1.5
@@ -648,8 +648,8 @@ packages:
   concat-map@0.0.1:
     resolution: {integrity: sha512-/Srv4dswyQNBfohGpz9o6Yb3Gz3SrUDqBH5rTuhGR7ahtlbYKnVxw2bCFMRljaA7EXHaXZ8wsHdodFvbkhKmqg==}
 
-  cron-parser@5.5.0:
-    resolution: {integrity: sha512-oML4lKUXxizYswqmxuOCpgFS8BNUJpIu6k/2HVHyaL8Ynnf3wdf9tkns0yRdJLSIjkJ+b0DXHMZEHGpMwjnPww==}
+  cron-parser@5.10.7:
+    resolution: {integrity: sha512-ST6Y7vq40qyah/5sGTKpj2DpABiRL9khy8xC+amICUXbwAWXzzzWs11wxyV/hG+SVQHMLyUKRxBZpqElsJo8+Q==}
     engines: {node: '>=18'}
 
   cross-spawn@7.1.2:
@@ -1876,7 +1876,7 @@ snapshots:
 
   concat-map@0.0.1: {}
 
-  cron-parser@5.5.0:
+  cron-parser@5.10.7:
     dependencies:
       luxon: 3.7.2
 

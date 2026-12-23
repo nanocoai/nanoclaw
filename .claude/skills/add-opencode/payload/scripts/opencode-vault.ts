@@ -43,7 +43,7 @@ export function createOpenCodeVault(target: OpenCodeSecret, root = process.cwd()
   };
 }
 
-// Matches the native OpenAI plugin in the skill-pinned OpenCode 1.18.25.
+// Matches the native OpenAI plugin in the skill-pinned OpenCode 1.19.6.
 export const CHATGPT_SECRET: OpenCodeSecret = {
   name: 'OpenCode ChatGPT',
   kind: 'oauth',

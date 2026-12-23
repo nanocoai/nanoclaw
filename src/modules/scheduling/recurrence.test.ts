@@ -159,6 +159,73 @@ describe('handleRecurrence', () => {
   });
 });
 
+describe('handleRecurrence — a schedule that cannot be read', () => {
+  function seedCompleted(db: ReturnType<typeof freshDb>, recurrence: string) {
+    insertTaskRow(db, {
+      id: 'task-bad',
+      seriesId: 'task-bad',
+      processAfter: '2020-01-01T00:00:00.000Z',
+      recurrence,
+      content: JSON.stringify({ prompt: 'weekly' }),
+    });
+    db.prepare(`UPDATE messages_in SET status='completed' WHERE id='task-bad'`).run();
+  }
+  const rows = (db: ReturnType<typeof freshDb>) =>
+    db.prepare(`SELECT id, status, recurrence, series_id FROM messages_in ORDER BY seq`).all() as Array<{
+      id: string;
+      status: string;
+      recurrence: string | null;
+      series_id: string;
+    }>;
+
+  it('pauses the series, keeps its schedule, and leaves a note saying how to repair it', async () => {
+    const db = freshDb();
+    seedCompleted(db, '0 9 * * 0,7');
+    await handleRecurrence(wrapSqliteInbound(db), fakeSession());
+
+    const [original, next] = rows(db);
+    expect(original.recurrence).toBeNull();
+    expect(next).toMatchObject({ status: 'paused', recurrence: '0 9 * * 0,7', series_id: 'task-bad' });
+    const note = fs.readFileSync(path.join(TEST_DIR, 'groups', 'g-test', 'tasks', 'task-bad.md'), 'utf8');
+    expect(note).toContain('cannot be read');
+    expect(note).toContain('ncl tasks update --id task-bad --recurrence');
+    expect(note).toContain('ncl tasks resume task-bad');
+  });
+
+  it('pauses a failed occurrence the same way', async () => {
+    const db = freshDb();
+    seedCompleted(db, '0 9 * * 0,7');
+    db.prepare(`UPDATE messages_in SET status='failed' WHERE id='task-bad'`).run();
+    await handleRecurrence(wrapSqliteInbound(db), fakeSession());
+    expect(rows(db)[1]).toMatchObject({ status: 'paused', recurrence: '0 9 * * 0,7' });
+  });
+
+  it('does not act on the series again on later sweeps', async () => {
+    const db = freshDb();
+    seedCompleted(db, 'not a cron');
+    await handleRecurrence(wrapSqliteInbound(db), fakeSession());
+    await handleRecurrence(wrapSqliteInbound(db), fakeSession());
+    expect(rows(db)).toHaveLength(2);
+  });
+
+  it('still re-arms the other series in the same sweep', async () => {
+    const db = freshDb();
+    seedCompleted(db, '0 9 * * 0,7');
+    insertTaskRow(db, {
+      id: 'task-ok',
+      seriesId: 'task-ok',
+      processAfter: '2020-01-01T00:00:00.000Z',
+      recurrence: '0 9 * * *',
+      content: JSON.stringify({ prompt: 'daily' }),
+    });
+    db.prepare(`UPDATE messages_in SET status='completed' WHERE id='task-ok'`).run();
+    await handleRecurrence(wrapSqliteInbound(db), fakeSession());
+
+    const armed = rows(db).filter((r) => r.series_id === 'task-ok' && r.id !== 'task-ok');
+    expect(armed).toMatchObject([{ status: 'pending', recurrence: '0 9 * * *' }]);
+  });
+});
+
 describe('handleRecurrence — script-failure backoff (streak derived from failed runs)', () => {
   // A series whose last `fails` occurrences all landed as FAILED (script-skip:error
   // runs, as synced by syncProcessingAcks). Only the newest row keeps recurrence —

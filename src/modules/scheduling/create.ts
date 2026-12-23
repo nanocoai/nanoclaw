@@ -74,6 +74,10 @@ export function validateRecurrence(value: string | null | undefined, tz: string 
   }
 }
 
+export function nextCronRun(recurrence: string, tz: string = TIMEZONE): string {
+  return CronExpressionParser.parse(recurrence, { tz }).next().toDate().toISOString();
+}
+
 export function enforceRecurrenceLimit(
   recurrence: string | null,
   override: boolean,
