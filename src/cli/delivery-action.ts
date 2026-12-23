@@ -63,7 +63,8 @@ registerDeliveryAction(
 /**
  * The thread of the chat message the agent is answering. Never the container's
  * word: the thread of the named inbound chat row, which the host wrote, and only
- * when that row is from the session's chat. With no such row to read, the
+ * when that row is from the session's chat. With no such row to read, or one from
+ * no chat (a host note such as an approval result, another agent's message), the
  * session's own thread (a per-thread session's).
  */
 async function callerThreadId(session: Session, inReplyTo: string | null): Promise<string | null> {
@@ -73,7 +74,7 @@ async function callerThreadId(session: Session, inReplyTo: string | null): Promi
         mailbox.getInboundRoute?.(inReplyTo),
       )
     : undefined;
-  if (!route) return session.thread_id;
+  if (!route || route.channelType === 'agent') return session.thread_id;
   const chat = await getMessagingGroup(session.messaging_group_id);
   return chat && route.channelType === chat.channel_type && route.platformId === chat.platform_id
     ? route.threadId
