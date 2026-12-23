@@ -59,9 +59,40 @@ export async function handleRecurrence(inDb: InboundMailbox, session: Session): 
       const tz =
         parseTaskContent(msg.content).scheduleTimezone ??
         (groupTimezone ??= await resolveGroupTimezone(session.agent_group_id));
-      const interval = CronExpressionParser.parse(msg.recurrence, { tz });
-      const cronNext = interval.next().toDate();
+      // Interpret the cron expression in the schedule's or group's timezone. v1 did this
+      // (src/v1/task-scheduler.ts:20-49); without it, a task written "0 9 * * *"
+      // by an agent running in a user's local TZ fires at 09:00 UTC instead of
+      // 09:00 user-local.
       const newId = `task-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+      let cronNext: Date;
+      try {
+        cronNext = CronExpressionParser.parse(msg.recurrence, { tz }).next().toDate();
+      } catch (err) {
+        // A schedule that cannot produce a next run would fail again on every
+        // sweep. Re-arm PAUSED so the series stays listed and
+        // `ncl tasks update --recurrence` can repair it in place.
+        await inDb.armNextTask(msg.id, {
+          id: newId,
+          seriesId: msg.seriesId,
+          processAfter: new Date().toISOString(),
+          recurrence: msg.recurrence,
+          content: msg.content,
+          status: 'paused',
+        });
+        const reason = err instanceof Error ? err.message : String(err);
+        await appendHostTaskNote(
+          session.agent_group_id,
+          msg.seriesId,
+          `auto-paused: the schedule \`${msg.recurrence}\` cannot be read (${reason}) (host); fix it with \`ncl tasks update --id ${msg.seriesId} --recurrence "<cron>"\`, then \`ncl tasks resume ${msg.seriesId}\``,
+        );
+        log.error('Task series auto-paused: schedule cannot be read', {
+          seriesId: msg.seriesId,
+          recurrence: msg.recurrence,
+          sessionId: session.id,
+          err,
+        });
+        continue;
+      }
 
       const scriptFails = inDb.trailingFailedRuns(msg.seriesId);
 

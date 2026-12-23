@@ -405,9 +405,11 @@ async function updateTaskCommand(args: Record<string, unknown>, ctx: CallerConte
       changes.recurrence = recurrence;
     }
     const cron = recurrence === undefined ? row.recurrence : recurrence;
+    const recurrenceChanged = recurrence !== undefined && recurrence !== row.recurrence;
+    const timezoneChanged = args.timezone !== undefined && timezone !== currentZone;
     if (args.process_after !== undefined) {
       changes.processAfter = parseProcessAfter(args.process_after, timezone);
-    } else if (cron && args.timezone !== undefined && timezone !== currentZone) {
+    } else if (cron && (recurrenceChanged || timezoneChanged)) {
       changes.processAfter = nextCronRun(cron, timezone);
     }
 

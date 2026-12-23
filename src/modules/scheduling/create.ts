@@ -74,6 +74,12 @@ export function validateRecurrence(value: string | null | undefined, tz: string 
   }
 }
 
+export function nextCronRun(recurrence: string, tz: string = TIMEZONE): string {
+  const next = CronExpressionParser.parse(recurrence, { tz }).next().toISOString();
+  if (!next) throw new Error(`--recurrence has no upcoming run: ${recurrence}`);
+  return next;
+}
+
 export function enforceRecurrenceLimit(
   recurrence: string | null,
   override: boolean,
@@ -92,12 +98,6 @@ export function enforceRecurrenceLimit(
     fires++;
   }
   if (fires > MAX_DAILY_FIRES) throw new Error(RECURRENCE_LIMIT_WARNING);
-}
-
-export function nextCronRun(recurrence: string, tz: string): string {
-  const next = CronExpressionParser.parse(recurrence, { tz }).next().toISOString();
-  if (!next) throw new Error(`--recurrence has no upcoming run: ${recurrence}`);
-  return next;
 }
 
 /** Validate the schedule and derive its first run in the effective timezone. */
