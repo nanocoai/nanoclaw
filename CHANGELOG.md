@@ -4,6 +4,52 @@ All notable changes to NanoClaw will be documented in this file.
 
 ## [Unreleased]
 
+NanoClaw 2026.12.0-beta.1 is the first beta of 2026.12.0: an early test build, so expect rough edges. Installs on the `beta` channel get it; `stable` stays on 2026.11.0. To follow betas, ask `/update-nanoclaw` to switch channels (it runs `set-channel --channel beta`). Since 2026.11.0: a message to an agent that sat idle for about 30 minutes is answered again, scheduled tasks answer in the thread they were asked from, and locally built agent images run Claude Code 2.1.352, with Codex 0.179.0, OpenCode 1.19.6 and Cursor SDK 1.6.1 for those providers.
+
+Thanks to the community contributors whose fixes are in this beta: @slambert, @poisdahl, @musashinm, @cixiangtao and @arsalankhan786777.
+
+### ⚠️ Before you update
+
+- [BREAKING] **Custom gateway certificates must be marked as a certificate authority.** Affected: installs that gave agents their own trusted certificate; OneCLI's and Iron Proxy's own certificates already pass. Detect: `openssl x509 -in <your-cert.pem> -noout -ext basicConstraints` does not print `CA:TRUE`. Why: Claude Code 2.1.347 and later refuse a trusted certificate that is not a CA, and Claude agents then cannot reach the model. Fix: issue the certificate again with basic constraints `CA:TRUE` before you update. ([#4727](https://github.com/nanocoai/nanoclaw/pull/4727))
+- [BREAKING] **Recurring tasks whose schedule lists `0` twice in one field are paused after the update.** Affected: tasks that write Sunday as both `0` and `7` (`0 9 * * 0,7`, `0 9 * * 0-6,7`), and any other field that lists 0 twice, such as minute `0,*/15` or hour `0,*/6`. Detect: before you update, run `ncl tasks list --all` and read the `SCHEDULE` column. Why: `cron-parser` 5.10.7 refuses these schedules. The task runs once more, then shows as `paused` with a note in its run log; nothing is sent to the chat. Fix, before or after you update: drop the extra 0, `ncl tasks update --id <series-id> --recurrence "0 9 * * 0"` (for `0-6,7` use `0 9 * * *`; for `0,*/15` use `*/15`), then `ncl tasks resume --id <series-id>` if the update paused it. ([#4644](https://github.com/nanocoai/nanoclaw/pull/4644), [#4738](https://github.com/nanocoai/nanoclaw/pull/4738))
+- **`/update-nanoclaw` stops on a `package.json` conflict on most installs.** Affected: installs with a credential gateway (OneCLI is the default), a channel, or Cursor. Their own dependency lines sit next to lines this release changes. Keep the new versions plus your own lines, in `package.json` and, for Cursor, `container/agent-runner/package.json`, then resume; the lockfiles are rebuilt. ([#4727](https://github.com/nanocoai/nanoclaw/pull/4727))
+
+### ✨ New
+
+- **Scheduled tasks answer in the thread they were asked from.** On Slack and Teams, if that thread was deleted, the reply goes once to the top level with a short note. Add `--top-level` to `ncl tasks create` to post outside the thread. ([#4703](https://github.com/nanocoai/nanoclaw/pull/4703), [#4711](https://github.com/nanocoai/nanoclaw/pull/4711), [#4704](https://github.com/nanocoai/nanoclaw/pull/4704))
+- **Newer agent runtimes.** Locally built agent images run Claude Code 2.1.352; `/add-codex` pins Codex 0.179.0, `/add-opencode` pins OpenCode 1.19.6 and `/add-cursor` pins Cursor SDK 1.6.1. `/update-nanoclaw` refreshes the ones you have installed. ([#4727](https://github.com/nanocoai/nanoclaw/pull/4727))
+- **Codex groups signed in with ChatGPT can use GPT-6.3 Astra.** `ncl groups config update --id <group-id> --model gpt-6.3-astra`, then `ncl groups restart --id <group-id>`. ([#4670](https://github.com/nanocoai/nanoclaw/pull/4670))
+- **A Codex group with no model set still runs the model Codex picks, as in 2026.11.0.** With Codex 0.179.0 and an API key that was GPT-6.3 Astra in our test; a conversation already open keeps its model. To choose one, set the group's model or `NANOCLAW_DEFAULT_MODEL`. ([#4733](https://github.com/nanocoai/nanoclaw/pull/4733))
+- **`ncl groups config add-mount --rw` creates a read-write mount.** Before, `--ro` did nothing and every CLI mount was read-only. Thanks to @slambert. ([#3742](https://github.com/nanocoai/nanoclaw/pull/3742))
+
+### 🛠️ Fixes
+
+- **A message sent to an agent idle for about 30 minutes no longer goes unanswered.** The idle stop waits for it, and the message is retried if its container stops first. ([#4572](https://github.com/nanocoai/nanoclaw/pull/4572))
+- **A scheduled task set for a fixed time no longer skips the day the clocks go forward.** A daily 09:00 task missed that one day in time zones with daylight saving. ([#4644](https://github.com/nanocoai/nanoclaw/pull/4644))
+- **Changing a task's schedule with `ncl tasks update --recurrence` moves its next run onto the new schedule, unless you also pass `--process-after`.** Before, the task still ran once at the time the old schedule had set. ([#4738](https://github.com/nanocoai/nanoclaw/pull/4738))
+- **An agent that ends a chat turn without answering is asked once to reply,** unless a newer message is already waiting for it. ([#4568](https://github.com/nanocoai/nanoclaw/pull/4568))
+- **Threaded chats stay in the right thread after `/clear`**, and after a message that arrives while the agent is working. ([#4159](https://github.com/nanocoai/nanoclaw/pull/4159))
+- **In chats where the agent only stores unaddressed messages, `/clear` and `/upload-trace` no longer make it answer them**, and a non-admin's unaddressed `/clear` no longer gets a public "Permission denied" reply. ([#4289](https://github.com/nanocoai/nanoclaw/pull/4289), [#4655](https://github.com/nanocoai/nanoclaw/pull/4655))
+- **A Claude agent that hits a safety refusal says so and keeps working**, with no `/clear` needed. ([#4660](https://github.com/nanocoai/nanoclaw/pull/4660))
+- **Codex: sub-agents no longer end the turn early or take the main chat's messages, and a brief connection drop no longer fails the reply.** Thanks to @poisdahl. ([#4165](https://github.com/nanocoai/nanoclaw/pull/4165), [#4166](https://github.com/nanocoai/nanoclaw/pull/4166))
+- **`/update-nanoclaw` is safer.** It checks disk space for its snapshot before stopping NanoClaw, a retry or second rollback after a failed update keeps your newer messages, it works with `tag.gpgsign` on, and it explains a detached HEAD. ([#4484](https://github.com/nanocoai/nanoclaw/pull/4484), [#4683](https://github.com/nanocoai/nanoclaw/pull/4683), [#4567](https://github.com/nanocoai/nanoclaw/pull/4567), [#4527](https://github.com/nanocoai/nanoclaw/pull/4527))
+- **OpenCode: the first message in a new container is no longer lost to the startup plugin install**, and the provider installs at umask 002. Thanks to @musashinm. ([#4628](https://github.com/nanocoai/nanoclaw/pull/4628), [#4688](https://github.com/nanocoai/nanoclaw/pull/4688))
+- **Cursor: memory reaches the model once on the new SDK**, and an oversized project document loses whole sections instead of being cut mid-text. ([#4727](https://github.com/nanocoai/nanoclaw/pull/4727))
+- **Setup:** verify counts a webhook-mode Slack ([#4288](https://github.com/nanocoai/nanoclaw/pull/4288)); OneCLI setup fails when the gateway check fails, thanks to @cixiangtao ([#4434](https://github.com/nanocoai/nanoclaw/pull/4434)); the product-email question defaults to No ([#4376](https://github.com/nanocoai/nanoclaw/pull/4376)); no false "Could not reconcile derived agent-group images" error, thanks to @arsalankhan786777 ([#4589](https://github.com/nanocoai/nanoclaw/pull/4589)); Codex sign-in no longer keeps an old login home by mistake ([#4723](https://github.com/nanocoai/nanoclaw/pull/4723)).
+- **Also fixed:** unaddressed chatter in unwired channels no longer writes user rows ([#4652](https://github.com/nanocoai/nanoclaw/pull/4652)); live cross-session echoes carry the platform message id ([#4653](https://github.com/nanocoai/nanoclaw/pull/4653)).
+- **Channels:** Telegram voice notes are marked as voice notes. ([#4518](https://github.com/nanocoai/nanoclaw/pull/4518))
+
+### 🔒 Security
+
+- **`cron-parser` moves to 5.10.7 (GHSA-r9w7-75q6-r884):** a crafted task schedule could exhaust the host's memory. ([#4644](https://github.com/nanocoai/nanoclaw/pull/4644))
+- **`cross-spawn` moves to 7.1.2 (CVE-2026-137199)** in the host and agent-runner lockfiles. ([#4630](https://github.com/nanocoai/nanoclaw/pull/4630))
+- **Crafted model output can no longer stall a reply for seconds** while NanoClaw strips trailing internal tags from it. ([#4726](https://github.com/nanocoai/nanoclaw/pull/4726))
+
+### 🔧 For custom installations
+
+- **Modules can register a restrict-only engagement gate** (`registerEngagementGate` in `src/router.ts`) for per-wiring limits. ([#4654](https://github.com/nanocoai/nanoclaw/pull/4654))
+- **Locally built agent images move to Agent SDK 0.3.352 and `@anthropic-ai/sdk` 1.7.0**; the host moves to better-sqlite3 13.2.0, TypeScript 6, `@clack/prompts` 1.9 and `yaml` 2.9.1. ([#4727](https://github.com/nanocoai/nanoclaw/pull/4727), [#4545](https://github.com/nanocoai/nanoclaw/pull/4545), [#4546](https://github.com/nanocoai/nanoclaw/pull/4546), [#4547](https://github.com/nanocoai/nanoclaw/pull/4547), [#4284](https://github.com/nanocoai/nanoclaw/pull/4284), [#4557](https://github.com/nanocoai/nanoclaw/pull/4557), [#4311](https://github.com/nanocoai/nanoclaw/pull/4311))
+
 ## [2026.11.0] - 2026-11-20
 
 NanoClaw 2026.11.0 is the new stable release, so `/update-nanoclaw` on the default `stable` channel now offers it. 🦐 It covers everything since 2026.10.0 and was tested on the `beta` channel through nine pre-releases. Five changes you'll notice first:

@@ -137,7 +137,7 @@ describe('offerCodexFailureAssist', () => {
       fs.mkdirSync(path.join(home, '.codex'));
       fs.writeFileSync(path.join(home, '.codex', 'auth.json'), '{}');
       vi.stubEnv('HOME', home);
-      mockSpawnSync.mockReturnValue({ status: 0, stdout: 'codex-cli 0.169.0' });
+      mockSpawnSync.mockReturnValue({ status: 0, stdout: 'codex-cli 0.179.0' });
       mockConfirm.mockResolvedValue(true);
       mockSpawn.mockImplementation(() => {
         const child = new EventEmitter();
@@ -522,10 +522,16 @@ describe('runCodexLoginAuth', () => {
 
   /**
    * Plays Linux's /proc for the sweep: `other`'s environment read fails with
-   * `code`, and it started at `ticks` (undefined: unknown). Every other
-   * environment reads as one without an id. `boot` is this boot's id.
+   * `code`, and it started at `ticks` (undefined: unknown; 'gone': it exited
+   * before its start was read, with ENOENT or ESRCH). Every other environment
+   * reads as one without an id. `boot` is this boot's id.
    */
-  function fakeProc(other: number, code: string, ticks: number | undefined, boot: string | undefined): () => void {
+  function fakeProc(
+    other: number,
+    code: string,
+    ticks: number | 'gone' | 'gone mid-read' | undefined,
+    boot: string | undefined,
+  ): () => void {
     const platform = Object.getOwnPropertyDescriptor(process, 'platform')!;
     const read = fs.readFileSync;
     Object.defineProperty(process, 'platform', { ...platform, value: 'linux' });
@@ -537,8 +543,12 @@ describe('runCodexLoginAuth', () => {
       if (file === '/proc/self/stat') return '1 (node) S 1 1 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 9000 0 0';
       if (file === `/proc/${other}/environ`) throw Object.assign(new Error(`${code}: ${file}`), { code });
       // A command name with a space and a ')' in it.
-      if (file === `/proc/${other}/stat` && ticks !== undefined) {
+      if (file === `/proc/${other}/stat` && typeof ticks === 'number') {
         return `${other} (a) b) S 1 1 1 0 -1 4194304 0 0 0 0 0 0 0 0 20 0 1 0 ${ticks} 0 0`;
+      }
+      if (file === `/proc/${other}/stat` && ticks === undefined) return `${other} (a) b) S`;
+      if (file === `/proc/${other}/stat` && ticks === 'gone mid-read') {
+        throw Object.assign(new Error(`ESRCH: ${file}`), { code: 'ESRCH' });
       }
       if (file.endsWith('/environ')) return '';
       throw Object.assign(new Error(`ENOENT: ${file}`), { code: 'ENOENT' });
@@ -549,8 +559,9 @@ describe('runCodexLoginAuth', () => {
   // On Linux the sweep reads each listed process's environment from /proc. One
   // it can't read (the user's systemd manager, say) may be a login's, unless it
   // started before the setup that made that login's home; one that has exited
-  // isn't, nor is one from an earlier boot. The home records its boot and that
-  // setup's start (5000 here) in clock ticks since boot.
+  // isn't, even between the two reads, nor is one from an earlier boot. The
+  // home records its boot and that setup's start (5000 here) in clock ticks
+  // since boot.
   const BOOT = '0b0e0f00-0000-4000-8000-000000000001';
   it.each([
     { code: 'EACCES', ticks: 5001, kept: true },
@@ -558,6 +569,9 @@ describe('runCodexLoginAuth', () => {
     { code: 'EACCES', ticks: 5000, kept: true },
     { code: 'EACCES', ticks: 4999, kept: false },
     { code: 'EACCES', ticks: undefined, kept: true },
+    // It exited after its environment was read: any short-lived process may.
+    { code: 'EACCES', ticks: 'gone' as const, kept: false },
+    { code: 'EACCES', ticks: 'gone mid-read' as const, kept: false },
     { code: 'EACCES', ticks: 5001, made: 'none', kept: true },
     { code: 'EACCES', ticks: 5001, made: 'earlier boot', kept: false },
     // A record that isn't one: no boot it names can clear the home.

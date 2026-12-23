@@ -77,6 +77,7 @@ const PROBE_MODEL = 'nanoclaw-gateway-probe-model';
 const CURSOR_HOSTS = new Set(['api2.cursor.sh:443', 'api.cursor.com:443']);
 const SERVER_CONFIG_PATH = '/aiserver.v1.ServerConfigService/GetServerConfig';
 const PRIVACY_MODE_PATH = '/aiserver.v1.DashboardService/GetUserPrivacyMode';
+const AVAILABLE_MODELS_PATH = '/aiserver.v1.AiService/AvailableModels';
 // aiserver.v1.GetServerConfigResponse field 7 `http2_config` (enum, varint):
 // tag 0x38, value 2 = HTTP2_CONFIG_FORCE_ALL_ENABLED.
 const FORCE_HTTP2_PROTO = new Uint8Array([0x38, 0x02]);
@@ -104,8 +105,8 @@ interface ProbeSummary {
 /**
  * `refuse-rpcs`: every Connect RPC is 401 — the SDK re-exchanges once and then
  * fails closed, which ends the child quickly and shows the placeholder on a
- * second exchange. `force-http2`: the two RPCs the SDK makes before building
- * its agent transport succeed, and the server config forces HTTP/2.
+ * second exchange. `force-http2`: the RPCs the SDK makes before building its
+ * agent transport succeed, and the server config forces HTTP/2.
  */
 let originMode: 'refuse-rpcs' | 'force-http2' = 'refuse-rpcs';
 
@@ -210,11 +211,13 @@ beforeAll(async () => {
         return Response.json({ accessToken: EXCHANGED_TOKEN });
       }
       if (url.pathname === '/v1/models') {
-        // The SDK validates the requested model against this list before it
-        // builds the agent transport; the probe's model must be on it.
+        // The catalog `Cursor.models.list()` reads. A local run asks the
+        // agent backend for its models instead (AVAILABLE_MODELS_PATH).
         return Response.json({ items: [{ id: PROBE_MODEL }] });
       }
       if (originMode === 'force-http2') {
+        // An empty model list: the SDK then sends the requested model as given.
+        if (url.pathname === AVAILABLE_MODELS_PATH) return connectResponse(request, new Uint8Array(), {});
         if (url.pathname === PRIVACY_MODE_PATH) return connectResponse(request, new Uint8Array(), {});
         if (url.pathname === SERVER_CONFIG_PATH) return connectResponse(request, FORCE_HTTP2_PROTO, FORCE_HTTP2_JSON);
       }

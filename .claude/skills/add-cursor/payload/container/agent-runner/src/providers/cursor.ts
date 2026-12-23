@@ -849,10 +849,10 @@ export class CursorProvider implements AgentProvider {
     const withSystemInstructions = (prompt: string): string => {
       const parts: string[] = [];
       if (input.systemContext?.instructions) parts.push(input.systemContext.instructions);
-      // Cursor's sessionStart hook is documented as fire-and-forget; live runs
-      // confirm additional_context does not land in the model. Prepend the
-      // shared memory index on the first send of a new session. Resumes already
-      // have that context, and follow-up pushes skip it.
+      // Prepend the shared memory index on the first send of a new session.
+      // The sessionStart hook cannot carry it: it also fires on a resume, and
+      // it reports no source to tell the two apart. Resumes already have that
+      // context, and follow-up pushes skip it.
       if (!injectedMemory) {
         const memory = memoryContextForSessionStart(input.continuation ? 'resume' : 'startup', input.cwd);
         if (memory) parts.push(memory);

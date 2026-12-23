@@ -181,19 +181,21 @@ export interface RoutingContext {
 
 /**
  * Extract routing context from a batch of messages.
- * Uses the first non-echo message's routing fields — a cross-session echo
- * row must never decide where the reply goes (its routing is NULL by
- * contract, but even a malformed row with routing set is skipped). Falls
- * back to the plain first row if the batch is somehow all echo (shouldn't
- * happen — echo rows never trigger). A batch that opens with a failure
+ * Uses the routing fields of the first non-echo message that woke the turn:
+ * accumulated context (trigger=0) rides along but never routes, and a
+ * cross-session echo row must never decide where the reply goes (its routing
+ * is NULL by contract, but even a malformed row with routing set is skipped).
+ * Falls back to the first non-echo row, then the plain first row, if nothing
+ * in the batch woke the turn. A batch that opens with a failure
  * notice routes by its first real waking message instead, so a failure
  * answers the requester, not the agent that failed.
  */
 export function extractRouting(messages: MessageInRow[]): RoutingContext {
   const nonEcho = messages.filter((m) => !isSessionEcho(m));
   const waking = nonEcho.filter((m) => m.trigger !== 0);
-  const preferred = nonEcho[0] && isFailureNotice(nonEcho[0]) ? waking.find((m) => !isFailureNotice(m)) : undefined;
-  const first = preferred ?? nonEcho[0] ?? messages[0];
+  // Reply where the turn was woken: accumulated context rides along but
+  // never routes, and a failure notice yields to a real message.
+  const first = waking.find((m) => !isFailureNotice(m)) ?? waking[0] ?? nonEcho[0] ?? messages[0];
   return {
     platformId: first?.platform_id ?? null,
     channelType: first?.channel_type ?? null,

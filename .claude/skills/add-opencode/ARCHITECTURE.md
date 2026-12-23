@@ -1,7 +1,7 @@
 # OpenCode provider execution and setup
 
 The provider targets NanoClaw's host contract seam version 1 and pins the native
-OpenCode CLI and SDK together at 1.18.25. The skill owns its runtime, host, setup,
+OpenCode CLI and SDK together at 1.19.6. The skill owns its runtime, host, setup,
 and authentication adapters. The core supplies provider contracts, delivery
 wording, the memory renderer, resolved MCP configuration, and container policy.
 
@@ -38,7 +38,7 @@ wording to one file under writable XDG data. The write happens under the existin
 turn lock. The file is listed in native `instructions` next to the group's
 `CLAUDE.md` and `CLAUDE.local.md`.
 
-OpenCode 1.18.25 rereads those files on each model step, including native
+OpenCode 1.19.6 rereads those files on each model step, including native
 continuation after compaction. Task children use the same global configuration
 and inherit the current turn's file. No plugin, native memory hooks, parent walk,
 or per-session snapshot store is needed.
@@ -53,16 +53,29 @@ routing, without retaining a previous turn's stale memory.
 
 The container supplies generated configuration and disables `.opencode` project
 configuration with `OPENCODE_DISABLE_PROJECT_CONFIG`. It declares no plugin and
-uses normal writable native config locations; there is no managed config tree,
+uses normal native config locations; there is no managed config tree,
 managed `XDG_CONFIG_HOME` override, or config symlink. The host still supplies
 per-session `XDG_DATA_HOME` for persisted native state and the rendered memory
 file. Host-native configuration remains separate.
 
-Pinned OpenCode may attempt its own background authoring-dependency install in
-a writable config directory. With no declared plugin, server startup does not
-wait for it. Offline native tests establish that model turns, compaction and
-Task children work without a package-registry response. Existing containers must
-be recreated after refresh to discard config symlinks from the earlier payload.
+Pinned OpenCode may try to install its own plugin package in the global config
+folder, `<config home>/opencode`. The install blocks OpenCode's event loop for
+about a minute in a new container; one install that reaches the registry
+through a TLS-intercepting gateway measured 6 to 7 minutes. Turns that run
+during that time stall, and the runner's 60 s silence watchdog can kill the
+first one. OpenCode skips the install when it cannot write to that
+folder. Before it starts the server, the provider tries to create a missing
+folder read-only, and leaves a folder another process created first alone. This
+only suppresses the install in the default folder, and only when the folder was
+created and the write check fails. A writable existing folder, a process with
+`CAP_DAC_OVERRIDE`, or a writable `OPENCODE_CONFIG_DIR` can still trigger the
+install. The standard container runs unprivileged. The skip is a rule inside
+pinned OpenCode, not a documented option: after any change to the OpenCode pin,
+send a first prompt to a new container and check that the turn completes with
+no registry request for `@opencode-ai/plugin`. Offline native tests
+establish that model turns, compaction and Task children work without a
+package-registry response. Existing containers must be recreated after refresh
+to discard config symlinks from the earlier payload.
 
 ## MCP timing
 

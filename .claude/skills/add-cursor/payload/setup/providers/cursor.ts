@@ -43,7 +43,7 @@ export const CURSOR_CREDENTIAL_PLACEHOLDER = 'cursor_placeholder_nanoclaw';
 
 const BEARER = { headerName: 'Authorization', valueFormat: 'Bearer {value}' };
 
-// Not public SDK API: the @cursor/sdk 1.0.28 key-exchange and model-catalog
+// Not public SDK API: the @cursor/sdk 1.6.1 key-exchange and model-catalog
 // routes. Re-verify both when bumping CURSOR_SDK_VERSION. The exchange is
 // path-scoped because the SDK's RPCs to the same host carry the short-lived
 // token it returns, which a host-wide entry would overwrite.
@@ -75,7 +75,7 @@ export interface CursorAuthOptions {
 
 const CURSOR_LOGIN_HELPER = path.join('container', 'agent-runner', 'src', 'providers', 'cursor-auth.ts');
 const CURSOR_LOGIN_TIMEOUT_MS = 10 * 60 * 1000;
-const CURSOR_SDK_VERSION = '1.0.28';
+const CURSOR_SDK_VERSION = '1.6.1';
 
 export async function cursorCredentialConnections(root = process.cwd()): Promise<GatewayCredentialConnection[]> {
   const store = await getCredentialStore(root);

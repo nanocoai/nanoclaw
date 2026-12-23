@@ -634,7 +634,7 @@ function makeLoginHome(root: string, id: string): string {
   fs.mkdirSync(home, { mode: 0o700 });
   const boot = bootId();
   const ticks = startTicks('self');
-  if (boot && ticks !== undefined) {
+  if (boot && typeof ticks === 'number') {
     try {
       fs.writeFileSync(path.join(home, MADE_FILE), `${boot} ${ticks}\n`, { mode: 0o600 });
     } catch {
@@ -663,14 +663,18 @@ function removeUnused(base: string, names: string[]): void {
     const live = listing.filter((proc) => !proc.zombie);
     // Once per process: on Linux each is a read from /proc.
     const envs = live.map(environment);
-    const unread = live.filter((_, i) => envs[i] === 'unreadable').map((proc) => startTicks(proc.pid));
+    // One that exited before its start could be read uses nothing either.
+    const unread = live
+      .filter((_, i) => envs[i] === 'unreadable')
+      .map((proc) => startTicks(proc.pid))
+      .filter((ticks) => ticks !== undefined);
     names = names.filter((name) => {
       const marker = `${LOGIN_ID_VAR}=${name.slice('login-'.length)}`;
       if (envs.some((env) => Array.isArray(env) && carries(env, marker))) return false;
       const home = made.get(name);
       if (home && boot && home.boot !== boot) return true;
       // Unknown either way: it counts.
-      return !unread.some((ticks) => ticks === undefined || !home || !boot || ticks >= home.ticks);
+      return !unread.some((ticks) => ticks === 'unknown' || !home || !boot || ticks >= home.ticks);
     });
   }
   for (const name of names) {
@@ -704,16 +708,21 @@ function bootId(): string | undefined {
   }
 }
 
-/** When a Linux process started, in clock ticks since boot; undefined if unknown. */
-function startTicks(pid: number | 'self'): number | undefined {
-  if (process.platform !== 'linux') return undefined;
+/**
+ * When a Linux process started, in clock ticks since boot: undefined once it
+ * has exited, 'unknown' if that can't be told.
+ */
+function startTicks(pid: number | 'self'): number | 'unknown' | undefined {
+  if (process.platform !== 'linux') return 'unknown';
   try {
     const stat = fs.readFileSync(`/proc/${pid}/stat`, 'latin1');
     // After the command name, which may hold spaces or ')': field 22.
     const ticks = stat.slice(stat.lastIndexOf(')') + 2).split(' ')[19] ?? '';
-    return /^\d+$/.test(ticks) ? Number(ticks) : undefined;
-  } catch {
-    return undefined;
+    return /^\d+$/.test(ticks) ? Number(ticks) : 'unknown';
+  } catch (err) {
+    // ESRCH: it exited while being read.
+    const { code } = err as NodeJS.ErrnoException;
+    return code === 'ENOENT' || code === 'ESRCH' ? undefined : 'unknown';
   }
 }
 

@@ -86,7 +86,7 @@ import './cursor.js';
 The container talks to Cursor through `@cursor/sdk`, not a CLI binary. Pin the exact version in the agent-runner tree (Bun, not the host pnpm workspace — `@cursor/sdk` must not enter the host lockfile). Do not add a Cursor CLI to `container/cli-tools.json`.
 
 ```nc:dep manager:bun cwd:container/agent-runner when:cursor_core_ready=yes
-@cursor/sdk@1.0.28
+@cursor/sdk@1.6.1
 ```
 
 ### 4. Build and test
