@@ -5,19 +5,19 @@ import {
   MEMORY_DEFINITION_FILE,
   MEMORY_HOOK_BUDGET_CHARS,
   MEMORY_HOOK_MIN_BUDGET_CHARS,
-  MEMORY_INDEX_CAP_CHARS,
   MEMORY_INDEX_FILE,
+  MEMORY_INDEX_SHARE,
   MEMORY_SECTION_OVERHEAD_CHARS,
   readContextFile,
   type ContextFile,
 } from './context-files.js';
 
-export { MEMORY_HOOK_BUDGET_CHARS, MEMORY_HOOK_MIN_BUDGET_CHARS, MEMORY_INDEX_CAP_CHARS };
+export { MEMORY_HOOK_BUDGET_CHARS, MEMORY_HOOK_MIN_BUDGET_CHARS };
 
 export const MEMORY_TRUNCATION_MARKER = '[TRUNCATED:';
 
 export interface MemorySectionOptions {
-  /** Total output ceiling, for a CLI whose hook limit differs from Claude's. At least `MEMORY_HOOK_MIN_BUDGET_CHARS`. */
+  /** Total output ceiling, for a CLI without the default's hook cap. At least `MEMORY_HOOK_MIN_BUDGET_CHARS`. */
   budgetChars?: number;
 }
 
@@ -41,7 +41,10 @@ export function renderMemorySection(baseDir = '/workspace/agent', options: Memor
     : definition.notice.length;
   // Never cap index prematurely when definition leaves extra room inside the shared budget.
   const definitionNeeded = definition.complete ? definition.text.length : Infinity;
-  const indexBudget = Math.min(Math.max(MEMORY_INDEX_CAP_CHARS, room - definitionNeeded), room - definitionFloor);
+  const indexBudget = Math.min(
+    Math.max(Math.round(budget * MEMORY_INDEX_SHARE), room - definitionNeeded),
+    room - definitionFloor,
+  );
   const indexText = fitToRoom(index, indexBudget);
   return composeMemorySection(indexText, fitToRoom(definition, room - indexText.length));
 }
@@ -56,13 +59,12 @@ interface MemoryText {
 function memoryText(filePath: string, file: ContextFile | undefined, budget: number): MemoryText {
   if (!file) return { text: '(unavailable during this hook invocation)', complete: true, notice: '' };
   return {
-    text: file.content.trim(),
+    text: file.content,
     complete: file.complete,
     notice:
       `${MEMORY_TRUNCATION_MARKER} Combined startup memory exceeded the ${budget.toLocaleString('en-US')}-char hook limit, ` +
       `so this ${file.chars.toLocaleString('en-US')}-char file was cut here to keep the rest of startup memory intact. ` +
-      `Read ${filePath} in full from disk so you do not miss context, then reorganize detail into linked memory files ` +
-      `to bring startup memory back under the limit.]`,
+      `Read ${filePath} in full from disk so you do not miss context.]`,
   };
 }
 

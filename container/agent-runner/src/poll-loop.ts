@@ -15,7 +15,6 @@ import {
   clearContinuation,
   getContinuation,
   clearCurrentReplyRoute,
-  contextSizeStore,
   migrateLegacyContinuation,
   setContinuation,
   setCurrentReplyRoute,
@@ -33,7 +32,7 @@ import {
   type RoutingContext,
 } from './formatter.js';
 import { stripHarnessTagArtifacts } from './harness-tag-strip.js';
-import { ContextSizeWatchdog, withContextSizeNudge } from './memory/size-watchdog.js';
+import { takeContextSizeNote } from './memory/context-size.js';
 import { isUploadTraceCommand, uploadTrace } from './upload-trace.js';
 import type { AgentProvider, AgentQuery, ProviderEvent, ProviderExchange } from './providers/types.js';
 import type { ProviderRuntimeContract } from './provider-contracts/registry.js';
@@ -55,7 +54,7 @@ function generateId(): string {
 export interface PollLoopConfig {
   provider: AgentProvider;
   /** Declared provider runtime behavior. Contractless providers keep legacy defaults. */
-  providerContract?: Pick<ProviderRuntimeContract, 'textDelivery' | 'commands'>;
+  providerContract?: Pick<ProviderRuntimeContract, 'textDelivery' | 'commands' | 'memoryBudgetChars'>;
   /**
    * Name of the provider (e.g. "claude", "codex", "opencode"). Used to key
    * the stored continuation per-provider so flipping providers doesn't
@@ -124,8 +123,6 @@ export async function runPollLoop(config: PollLoopConfig): Promise<void> {
   clearStaleProcessingAcks();
   // Same for the reply stamp a killed container left behind (see session-state.ts).
   clearCurrentReplyRoute();
-
-  const contextSizeWatchdog = new ContextSizeWatchdog(config.cwd, contextSizeStore(config.providerName));
 
   let pollCount = 0;
   let isFirstPoll = true;
@@ -256,15 +253,11 @@ export async function runPollLoop(config: PollLoopConfig): Promise<void> {
 
     log(`Processing ${keep.length} message(s), kinds: ${[...new Set(keep.map((m) => m.kind))].join(',')}`);
 
-    // No continuation means a new context window, which reloads these files
-    // via the session-start hook; skip appending a prompt nudge on Turn 1.
-    if (!continuation) contextSizeWatchdog.reset();
     const query = config.provider.query({
-      prompt: continuation ? withContextSizeNudge(prompt, contextSizeWatchdog) : prompt,
+      prompt,
       continuation,
       cwd: config.cwd,
       systemContext: config.systemContext,
-      contextSizeWatchdog,
     });
     // Process the query while concurrently polling for new messages
     const skippedSet = new Set(skipped.map((s) => s.id));
@@ -295,7 +288,7 @@ export async function runPollLoop(config: PollLoopConfig): Promise<void> {
         continuation,
         midTurnCompleteDelivery,
         config.signal,
-        contextSizeWatchdog,
+        () => takeContextSizeNote(config.cwd, config.providerContract?.memoryBudgetChars),
       );
       if (result.continuation && result.continuation !== continuation) {
         continuation = result.continuation;
@@ -400,7 +393,8 @@ export async function processQuery(
    */
   midTurnCompleteDelivery = false,
   signal?: AbortSignal,
-  contextSizeWatchdog?: ContextSizeWatchdog,
+  /** Asked after a chat turn: a note to send the agent as a turn of its own (memory/context-size.ts). */
+  takeUpkeepNote?: () => string | undefined,
 ): Promise<QueryResult> {
   // adoptTurn mutates routing in place; keep the caller's batch route intact.
   routing = { ...routing };
@@ -581,7 +575,7 @@ export async function processQuery(
         const keptIds = keep.map((m) => m.id);
         const prompt = formatMessages(keep);
         log(`Pushing ${keep.length} follow-up message(s) into active query`);
-        query.push(withContextSizeNudge(prompt, contextSizeWatchdog));
+        query.push(prompt);
         archivePrompts.push(prompt);
         const next: QueuedTurn = {
           routing: extractRouting(keep),
@@ -671,6 +665,13 @@ export async function processQuery(
         if (folded > 0) {
           log(`Result answered ${folded} queued turn(s) folded into this one`);
           archivePrompts.splice(0, folded + 1, archivePrompts.slice(0, folded + 1).join('\n\n'));
+        }
+        // A real message folded into a turn nobody was waiting on makes it one
+        // somebody is: its answer gets the usual nudges and failure notice.
+        const asked = foldedTurns.find((turn) => !turn.routing.failureNoticeWake);
+        if (routing.failureNoticeWake && asked) {
+          routing.failureNoticeWake = false;
+          unwrappedNudged = asked.unwrappedNudged;
         }
         const resultText = event.text ?? '';
         const failed = event.isError === true;
@@ -809,6 +810,22 @@ export async function processQuery(
         nudgedWindow = undefined;
         queuedTurns.splice(0, folded);
         noticedFailure = [];
+        // The chat has its answer and nothing else is waiting: the moment for
+        // upkeep. Its turn gets no nudge and no failure notice, as nobody
+        // asked for it. Task runs and agent-to-agent turns have no user to ask.
+        const chatIsIdle =
+          !failed && queuedTurns.length === 0 && !query.closed && !routing.taskRun && routing.channelType !== 'agent';
+        const upkeepNote = chatIsIdle ? takeUpkeepNote?.() : undefined;
+        if (upkeepNote) {
+          log('Upkeep note pushed: an always-loaded file is over its budget');
+          query.push(upkeepNote);
+          archivePrompts.push(upkeepNote);
+          queuedTurns.push({
+            routing: { ...routing, failureNoticeWake: true },
+            unwrappedNudged: true,
+            taskBlockNudged: true,
+          });
+        }
         const next = queuedTurns.shift();
         if (next) adoptTurn(next);
         else answering = false;

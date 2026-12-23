@@ -171,7 +171,7 @@ Crash recovery: on container startup, stale `processing` entries get cleared. Ho
 
 ### 4.3 `session_state`
 
-Persistent container-owned KV store. Main consumer is the Chat SDK session ID — storing it here lets the agent's conversation resume across container restarts. Cleared by `/clear`. It also holds what the context size watchdog last saw and sent, per provider (`context_sizes:<provider>`, [memory.md](memory.md#size-targets-and-the-watchdog)).
+Persistent container-owned KV store. Main consumer is the Chat SDK session ID — storing it here lets the agent's conversation resume across container restarts. Cleared by `/clear`.
 
 ```sql
 CREATE TABLE session_state (

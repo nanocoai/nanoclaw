@@ -51,52 +51,50 @@ the group runs, so every provider gets the same behavior. For Claude it is
 wired through the Agent SDK; other providers wire it through their own
 session-start mechanism.
 
-Only those two files are injected, under minimal Markdown headings, sharing a
-single budget of 9,800 characters. Claude Code replaces a hook output over
-10,000 characters with a short preview, so going over would lose most of both
-files. As long as both files fit together inside the budget, neither is cut.
-When their combined size exceeds the budget, `index.md` gets priority (at least
-5,500 characters, or more if `definition.md` is small) and `definition.md` gets
-the rest; any cut file opens with a truncation notice telling the agent why it
-was cut, to read the full file from disk, and to reorganize detail into linked
-files. A provider whose CLI has a different limit can pass its own budget:
-`renderMemorySection(baseDir, { budgetChars })`, or the second argument of the
-`memory/hook.ts` command. A budget under 2,000 characters is raised to 2,000,
-the least that holds the headings and both notices.
+Only those two files are injected, under minimal Markdown headings, sharing one
+budget. The default is 9,800 characters, because Claude Code replaces a hook
+output over 10,000 with a short preview and most of both files would be lost.
+While both files fit together, neither is cut. When they do not, `index.md` gets
+at least 55% of the budget (more if `definition.md` is small) and
+`definition.md` gets the rest. A cut file opens with a notice that says why and
+where to read it in full.
+
+A provider whose CLI takes more declares `memoryBudgetChars` in its runtime
+contract. Codex, OpenCode and Cursor declare 32,000. A budget under 2,000 is
+raised to 2,000, the least that holds the headings and both notices.
 
 A symlink or anything else that is not a regular file is never read: it shows as
-unavailable in the injected section and gets no size notices.
+unavailable in the injected section and does not count toward the size.
 
 For anything deeper, the agent follows links from the index and reads the files
 directly. This keeps the always-loaded footprint small no matter how large
 memory grows.
 
-## Size targets and the watchdog
+## When a file outgrows its budget
 
-Two agent-writable context budgets are watched in the runner:
+| Files | Budget | Agent is asked to tidy |
+|-------|--------|------------------------|
+| `memory/index.md` + `memory/system/definition.md` | the provider's memory budget | at most every 30 minutes |
+| `instructions.prepend.md` | 12,000 characters | at most once a day |
 
-| Budget | Limit | First nudge (85%, once) | Over limit (100%+, every check) |
-|--------|-------|-------------------------|---------------------------------|
-| Always-loaded memory (`memory/index.md` + `memory/system/definition.md` + headings) | 9,800 chars | 8,330 | 9,800 |
-| Standing instructions (`instructions.prepend.md`) | 12,000 chars | 10,200 | 12,000 |
+The runner looks at the sizes after a chat reply is delivered and nothing else
+is waiting. If a budget is exceeded, it sends the agent a note as a turn of its
+own, so the user's answer never waits for upkeep. Task runs and agent-to-agent
+turns are skipped.
 
-- **At 85%.** When growth crosses 85%, the agent gets one nudge explaining the
-  limit and current per-file sizes. Shrinking below 85% re-arms it, and so does
-  a new context window.
-- **At 100%+.** While a budget stays at or over 100%, the agent is nudged on
-  every check until it brings the files back under the limit. For memory, it
-  reorganizes and prunes clearly stale content autonomously, asking the user
-  only before permanently dropping important information that may still matter.
-  For `instructions.prepend.md` (persona, role, and standing instructions), it
-  only removes high-confidence out-of-place content on its own and syncs with
-  the user with suggested edits for everything else.
-- **Delivery and persistence.** On Claude, the nudge arrives right after tool
-  calls (`PostToolUse`, main thread only); for providers without a mid-turn
-  hook, the poll loop attaches any pending nudge to the next prompt. Both share
-  one watchdog backed by `session_state`, so a restarted container that resumes
-  the session neither drops a pending nudge nor repeats a sent 85% nudge.
+- **Memory.** The agent moves detail into linked files and keeps every rule in
+  Core Memory. It asks the user only before dropping something that may still
+  matter or moving one of their rules out of Core Memory.
+- **`instructions.prepend.md`.** This is never cut. The agent moves out
+  misplaced facts and exact repeats, and suggests anything else to the person
+  who manages it.
 
-The code is `size-watchdog.ts` and `context-files.ts` in
+All sessions of an agent share these files, so they also share the interval: the
+time of the last note is the modified time of a file in
+`/workspace/agent/.context-size/`. Delete that folder to allow the next note
+right away.
+
+The code is `context-size.ts` and `context-files.ts` in
 `container/agent-runner/src/memory/`.
 
 ## Portable format (OKF)
@@ -142,5 +140,4 @@ them, and migration preserves their contents.
   `container/agent-runner/src/memory/templates/`, mirroring the generated
   memory tree. NanoClaw copies a template only when that memory file is missing.
   It never overwrites an existing memory file, so groups created with an older,
-  longer `definition.md` keep it and see the session-start line until it is
-  slimmed.
+  longer `definition.md` keep it.

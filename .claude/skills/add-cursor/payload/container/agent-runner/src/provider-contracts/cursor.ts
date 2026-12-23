@@ -1,3 +1,4 @@
+import { CURSOR_MEMORY_BUDGET_CHARS } from '../providers/cursor-hook.js';
 import {
   archiveCursorExchange,
   cursorExecutionPolicySection,
@@ -51,6 +52,7 @@ export const cursorRuntimeContract: ProviderRuntimeContract = {
   // Assistant text streams mid-turn from `run.stream()`, so complete message
   // blocks are delivered as they close, the way the Claude provider does.
   textDelivery: 'mid-turn-complete',
+  memoryBudgetChars: CURSOR_MEMORY_BUDGET_CHARS,
   commands: { formatting: 'xml' },
 };
 

@@ -5,16 +5,16 @@ export const MEMORY_DEFINITION_FILE = 'memory/system/definition.md';
 export const INSTRUCTIONS_PREPEND_FILE = 'instructions.prepend.md';
 
 /**
- * Ceiling for the whole rendered memory section. Claude Code replaces a
- * SessionStart hook output over 10,000 chars with a 2 KB preview, which would
- * lose most of the index and the entire definition.
+ * Default ceiling for the whole rendered memory section. Claude Code replaces a
+ * SessionStart hook output over 10,000 chars with a 2 KB preview. A provider
+ * whose CLI takes more declares `memoryBudgetChars` in its runtime contract.
  */
 export const MEMORY_HOOK_BUDGET_CHARS = 9_800;
 /** Room for the headings and both truncation notices; a smaller override is raised to this. */
 export const MEMORY_HOOK_MIN_BUDGET_CHARS = 2_000;
-/** When both files exceed the budget, index gets priority up to this before the definition takes the rest. */
-export const MEMORY_INDEX_CAP_CHARS = 5_500;
-/** Budget for agent-editable standing instructions injected on every turn. */
+/** When the files do not both fit, the share of the budget the index gets before the definition takes the rest. */
+export const MEMORY_INDEX_SHARE = 0.55;
+/** Budget for the agent-editable standing instructions, which load into every conversation. Never cut, only noted. */
 export const INSTRUCTIONS_BUDGET_CHARS = 12_000;
 
 /** Minimal headings-only wrapper so the full startup hook budget goes to the memory files themselves. */
@@ -39,6 +39,7 @@ export const MEMORY_SECTION_OVERHEAD_CHARS = composeMemorySection('', '').length
 const MAX_READ_BYTES = 256 * 1024;
 
 export interface ContextFile {
+  /** Trimmed, as it is shown to the agent. */
   readonly content: string;
   /** Exact for a complete read; scaled up from the part that was read otherwise. */
   readonly chars: number;
@@ -62,9 +63,10 @@ export function readContextFile(filePath: string): ContextFile | undefined {
       if (read === 0) break;
       bytes += read;
     }
-    const content = buffer.toString('utf-8', 0, bytes);
+    const raw = buffer.toString('utf-8', 0, bytes);
+    const content = raw.trim();
     const complete = stat.size <= MAX_READ_BYTES;
-    const chars = complete ? content.length : bytes === 0 ? 0 : Math.round((content.length * stat.size) / bytes);
+    const chars = complete ? content.length : bytes === 0 ? 0 : Math.round((raw.length * stat.size) / bytes);
     return { content, chars, complete };
   } catch {
     return undefined;

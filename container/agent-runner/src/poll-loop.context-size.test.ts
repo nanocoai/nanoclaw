@@ -1,68 +1,44 @@
 /**
- * The context-size nudge through the real poll loop: Claude delivers it from
- * PostToolUse, other providers get it on the next prompt, 85% goes out once,
- * and 100%+ repeats until brought back under the limit.
+ * The upkeep note through the real poll loop: it follows the answer as a turn
+ * of its own, and nothing about that turn reaches the user by accident.
  */
-import { afterEach, beforeEach, expect, it, mock } from 'bun:test';
+import { afterEach, beforeEach, expect, it } from 'bun:test';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
 
-import type { HookCallback, Options, PostToolUseHookInput } from '@anthropic-ai/claude-agent-sdk';
+import { getUndeliveredMessages } from './db/messages-out.js';
+import { closeSessionDb, getInboundDb, initTestSessionDb } from './mailbox/sqlite/connection.js';
+import { runPollLoop } from './poll-loop.js';
+import type { AgentProvider, ProviderEvent } from './providers/types.js';
 
-type SdkQuery = (args: { prompt: AsyncIterable<{ message: { content: string } }>; options: Options }) => unknown;
-let sdkQuery: SdkQuery;
-mock.module('@anthropic-ai/claude-agent-sdk', () => ({ query: ((args) => sdkQuery(args)) satisfies SdkQuery }));
-
-await import('./providers/index.js');
-await import('./provider-contracts/index.js');
-const { createProvider } = await import('./providers/factory.js');
-const { MEMORY_SESSION_HOOK } = await import('./memory/session-hook.js');
-const { closeSessionDb, getInboundDb, initTestSessionDb } = await import('./mailbox/sqlite/connection.js');
-const { runPollLoop } = await import('./poll-loop.js');
-type AgentProvider = import('./providers/types.js').AgentProvider;
-type ProviderExchange = import('./providers/types.js').ProviderExchange;
-
-const SOFT_NUDGE = 'is approaching its startup context limit';
-const LIMIT_NUDGE = 'has exceeded its startup context limit';
-const REPLY = '<message to="main">ok</message>';
+const NOTE = 'It is time for you to look after your own memory';
 
 let base: string;
-let prevHome: string | undefined;
-let controller: AbortController;
 
 beforeEach(() => {
   base = fs.mkdtempSync(path.join(os.tmpdir(), 'nanoclaw-context-size-loop-'));
-  prevHome = process.env.HOME;
-  process.env.HOME = base;
   fs.mkdirSync(path.join(base, 'memory'));
-  growIndex(1_000);
-  controller = new AbortController();
+  fs.writeFileSync(path.join(base, 'memory', 'index.md'), 'x'.repeat(12_000));
   initTestSessionDb();
   getInboundDb().exec(
-    `INSERT INTO destinations (name, display_name, type, channel_type, platform_id)
-     VALUES ('main', 'Main', 'channel', 'slack', 'channel-1')`,
+    `INSERT INTO destinations (name, display_name, type, channel_type, platform_id, agent_group_id)
+     VALUES ('main', 'Main', 'channel', 'slack', 'channel-1', NULL), ('peer', 'Peer', 'agent', NULL, NULL, 'ag-peer')`,
   );
 });
 
 afterEach(() => {
   closeSessionDb();
-  if (prevHome === undefined) delete process.env.HOME;
-  else process.env.HOME = prevHome;
   fs.rmSync(base, { recursive: true, force: true });
 });
 
-function growIndex(chars: number): void {
-  fs.writeFileSync(path.join(base, 'memory', 'index.md'), 'x'.repeat(chars));
-}
-
-function insertMessage(id: string): void {
+function insertMessage(id: string, { kind = 'chat', channel = 'slack', platform = 'channel-1' } = {}): void {
   getInboundDb()
     .prepare(
       `INSERT INTO messages_in (id, kind, timestamp, status, trigger, platform_id, channel_type, thread_id, content)
-       VALUES (?, 'chat', ?, 'pending', 1, 'channel-1', 'slack', NULL, ?)`,
+       VALUES (?, ?, ?, 'pending', 1, ?, ?, NULL, ?)`,
     )
-    .run(id, new Date().toISOString(), JSON.stringify({ sender: 'A', text: id }));
+    .run(id, kind, new Date().toISOString(), platform, channel, JSON.stringify({ sender: 'A', text: id, prompt: id }));
 }
 
 async function waitFor(check: () => boolean): Promise<void> {
@@ -73,177 +49,114 @@ async function waitFor(check: () => boolean): Promise<void> {
   }
 }
 
-function run(provider: AgentProvider, providerName: string): Promise<void> {
-  return runPollLoop({
+/** One container, one open query; returns what was pushed into it. */
+async function run(
+  events: (pushes: string[]) => AsyncGenerator<ProviderEvent>,
+  memoryBudgetChars?: number,
+): Promise<string[]> {
+  const controller = new AbortController();
+  const pushes: string[] = [];
+  const provider: AgentProvider = {
+    registerMemorySessionHook: () => {},
+    isSessionInvalid: () => false,
+    query: () => ({
+      events: (async function* () {
+        yield { type: 'init' as const, continuation: 'session-1' };
+        yield* events(pushes);
+        controller.abort();
+      })(),
+      push: (prompt) => void pushes.push(prompt),
+      end: () => {},
+      abort: () => {},
+    }),
+  };
+  await runPollLoop({
     provider,
-    providerContract: { textDelivery: 'mid-turn-complete', commands: { formatting: 'xml' } },
-    providerName,
+    providerContract: { textDelivery: 'mid-turn-complete', commands: { formatting: 'xml' }, memoryBudgetChars },
+    providerName: 'mock',
     cwd: base,
     signal: controller.signal,
   });
+  return pushes;
 }
 
-it('puts a pending nudge on the next prompt for a provider without a tool hook', async () => {
-  const prompts: string[] = [];
-  const exchanges: ProviderExchange[] = [];
-  let queries = 0;
+function* answer(text: string, answeredInputs?: number): Generator<ProviderEvent> {
+  yield { type: 'text', text };
+  yield { type: 'result', text, answeredInputs };
+}
+
+const sent = (): string[] =>
+  getUndeliveredMessages()
+    .filter((row) => row.kind === 'chat')
+    .map((row) => JSON.parse(row.content).text);
+
+it('sends the note once, after the answer, and keeps loose text from that turn away from the user', async () => {
   insertMessage('one');
-  await run(
-    {
-      registerMemorySessionHook: () => {},
-      isSessionInvalid: () => false,
-      onExchangeComplete: (exchange) => void exchanges.push(exchange),
-      query: (input) => {
-        prompts.push(input.prompt);
-        const first = queries++ === 0;
-        return {
-          push: (prompt) => void prompts.push(prompt),
-          end: () => {},
-          abort: () => {},
-          events: (async function* () {
-            yield { type: 'init' as const, continuation: 'session-1' };
-            if (first) {
-              growIndex(8_500);
-              yield { type: 'text' as const, text: REPLY };
-              yield { type: 'result' as const, text: REPLY };
-              // A follow-up into the open query carries the 85% nudge once...
-              insertMessage('two');
-              await waitFor(() => prompts.length === 2);
-              yield { type: 'text' as const, text: REPLY };
-              yield { type: 'result' as const, text: REPLY };
-              growIndex(10_200);
-              insertMessage('three');
-              return;
-            }
-            // ...and crossing 100% carries the limit nudge on the next query.
-            yield { type: 'text' as const, text: REPLY };
-            yield { type: 'result' as const, text: REPLY };
-            controller.abort();
-          })(),
-        };
-      },
-    },
-    'mock',
-  );
+  const pushes = await run(async function* (pushes) {
+    expect(pushes).toEqual([]);
+    yield* answer('<message to="main">The answer</message>');
+    // The upkeep turn ends in unwrapped text, then an unrelated turn follows.
+    yield* answer('Tidied up, 12,000 down to 3,000.');
+    insertMessage('two');
+    await waitFor(() => pushes.length === 2);
+    yield* answer('<message to="main">Second answer</message>');
+  });
 
-  expect(prompts.map((p) => [p.includes(SOFT_NUDGE), p.includes(LIMIT_NUDGE)])).toEqual([
-    [false, false],
-    [true, false],
-    [false, true],
-  ]);
-  // The archive keeps what the user said, not the runner's note.
-  expect(exchanges).toHaveLength(3);
-  expect(exchanges.some((exchange) => exchange.prompt.includes('startup context limit'))).toBe(false);
-}, 15_000);
+  expect(pushes.map((p) => p.includes(NOTE))).toEqual([true, false]);
+  expect(sent()).toEqual(['The answer', 'Second answer']);
+});
 
-it('carries a pending 85% nudge into a restarted container, and does not repeat it in the next one', async () => {
-  const prompts: string[] = [];
-  // One container: answers one message, grows the index after its last check, idles out.
-  const runContainer = (id: string, growTo: number) => {
-    controller = new AbortController();
-    insertMessage(id);
-    return run(
-      {
-        registerMemorySessionHook: () => {},
-        isSessionInvalid: () => false,
-        query: (input) => {
-          prompts.push(input.prompt);
-          return {
-            push: () => {},
-            end: () => {},
-            abort: () => {},
-            events: (async function* () {
-              yield { type: 'init' as const, continuation: 'session-1' };
-              yield { type: 'text' as const, text: REPLY };
-              yield { type: 'result' as const, text: REPLY };
-              growIndex(growTo);
-              controller.abort();
-            })(),
-          };
-        },
-      },
-      'mock',
-    );
-  };
-
-  await runContainer('one', 8_500);
-  await runContainer('two', 8_700);
-  await runContainer('three', 8_700);
-
-  expect(prompts.map((p) => p.includes(SOFT_NUDGE))).toEqual([false, true, false]);
-}, 15_000);
-
-it("delivers from Claude's PostToolUse to the main agent: once at 85%, every tool call at 100%+", async () => {
-  const prompts: string[] = [];
-  const hookContexts: Array<string | undefined> = [];
-
-  sdkQuery = ({ prompt, options }) => {
-    const input = prompt[Symbol.asyncIterator]();
-    const callTool = async (agentId?: string) => {
-      const hookInput: PostToolUseHookInput = {
-        hook_event_name: 'PostToolUse',
-        session_id: 'session-1',
-        transcript_path: '',
-        cwd: base,
-        tool_name: 'Write',
-        tool_input: {},
-        tool_response: {},
-        tool_use_id: 'tool-1',
-        ...(agentId ? { agent_id: agentId } : {}),
-      };
-      const hooks: HookCallback[] = (options.hooks?.PostToolUse ?? []).flatMap((matcher) => matcher.hooks);
-      const outputs = await Promise.all(hooks.map((h) => h(hookInput, 'tool-1', { signal: controller.signal })));
-      expect(outputs.every((output) => 'continue' in output && output.continue)).toBe(true);
-      const contexts = outputs.flatMap((output) =>
-        'hookSpecificOutput' in output && output.hookSpecificOutput?.hookEventName === 'PostToolUse'
-          ? [output.hookSpecificOutput.additionalContext]
-          : [],
-      );
-      hookContexts.push(contexts[0]);
-    };
-    const nextPrompt = async () => prompts.push((await input.next()).value!.message.content);
-    const assistant = { type: 'assistant', message: { content: [{ type: 'text', text: REPLY }] } };
-    const result = { type: 'result', subtype: 'success', result: REPLY };
-
-    return (async function* () {
-      await nextPrompt();
-      yield { type: 'system', subtype: 'init', session_id: 'session-1' };
-      await callTool();
-      growIndex(8_500);
-      await callTool('subagent-1');
-      await callTool();
-      await callTool();
-      yield assistant;
-      yield result;
-
-      insertMessage('two');
-      await nextPrompt();
-      // A compacted context lost the 85% nudge, so further growth earns a new one.
-      yield { type: 'system', subtype: 'compact_boundary', compact_metadata: {} };
-      growIndex(8_700);
-      await callTool();
-      // Past 100%, every main-thread tool call nudges until shrunk back below 100%.
-      growIndex(10_200);
-      await callTool();
-      await callTool();
-      growIndex(9_000);
-      await callTool();
-      yield assistant;
-      yield result;
-      controller.abort();
-    })();
-  };
-
-  const provider = createProvider('claude');
-  provider.registerMemorySessionHook(MEMORY_SESSION_HOOK);
+it('still sends what the agent addresses to the user from the upkeep turn', async () => {
   insertMessage('one');
-  await run(provider, 'claude');
+  await run(async function* () {
+    yield* answer('<message to="main">The answer</message>');
+    yield* answer('<message to="main">May I drop the 2024 notes?</message>');
+  });
 
-  expect(
-    hookContexts.map((context) =>
-      context?.includes(LIMIT_NUDGE) ? 'limit' : context?.includes(SOFT_NUDGE) ? 'soft' : 'none',
-    ),
-  ).toEqual(['none', 'none', 'soft', 'none', 'soft', 'limit', 'limit', 'none']);
-  expect(prompts).toHaveLength(2);
-  expect(prompts.some((p) => p.includes('startup context limit'))).toBe(false);
-}, 15_000);
+  expect(sent()).toEqual(['The answer', 'May I drop the 2024 notes?']);
+});
+
+it('does not announce a failed upkeep turn', async () => {
+  insertMessage('one');
+  await run(async function* () {
+    yield* answer('<message to="main">The answer</message>');
+    yield { type: 'result', text: null, isError: true, error: 'Overloaded' };
+  });
+
+  expect(sent()).toEqual(['The answer']);
+});
+
+it('treats a message folded into the upkeep turn like any other: a lost answer is asked for again', async () => {
+  insertMessage('one');
+  const pushes = await run(async function* (pushes) {
+    yield* answer('<message to="main">The answer</message>');
+    insertMessage('two');
+    await waitFor(() => pushes.length === 2);
+    yield* answer('Answer to two, without the wrapper', 2);
+    yield* answer('<message to="main">Answer to two</message>');
+  });
+
+  expect(pushes[2]).toContain('Your response was not delivered');
+  expect(sent()).toEqual(['The answer', 'Answer to two']);
+});
+
+it.each([
+  ['a scheduled task', { kind: 'task' }],
+  ['another agent', { channel: 'agent', platform: 'ag-peer' }],
+])('leaves a turn started by %s alone', async (_label, from) => {
+  insertMessage('one', from);
+  const pushes = await run(async function* () {
+    yield* answer('<internal>done</internal>');
+  });
+
+  expect(pushes.some((p) => p.includes(NOTE))).toBe(false);
+});
+
+it('uses the memory budget the provider declares', async () => {
+  insertMessage('one');
+  const pushes = await run(async function* () {
+    yield* answer('<message to="main">The answer</message>');
+  }, 32_000);
+
+  expect(pushes).toEqual([]);
+});

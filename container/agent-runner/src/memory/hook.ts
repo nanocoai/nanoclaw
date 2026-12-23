@@ -17,7 +17,7 @@ function readSource(): MemorySessionStartSource | undefined {
   return undefined;
 }
 
-/** Optional second argument: the output ceiling of a CLI whose hook limit is not Claude's. */
+/** Optional second argument: the output ceiling of a CLI without the default's hook cap. */
 function readBudget(): number | undefined {
   const budget = Number(process.argv[3]);
   return Number.isInteger(budget) && budget > 0 ? budget : undefined;

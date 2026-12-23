@@ -37,7 +37,6 @@ import {
   saveRefusalRecovery,
   type PendingRefusalRecovery,
 } from './claude-refusal.js';
-import { createContextSizeHook } from './claude-context-size-hook.js';
 import { registerProvider } from './provider-registry.js';
 import type { AgentProvider, AgentQuery, ProviderEvent, ProviderOptions, QueryInput } from './types.js';
 
@@ -337,7 +336,6 @@ export class ClaudeProvider implements AgentProvider {
       } else {
         log(`Safeguard refusal recovery: starting a fresh session (${plan.reason})`);
         resume = undefined;
-        input.contextSizeWatchdog?.reset();
       }
     }
 
@@ -380,7 +378,7 @@ export class ClaudeProvider implements AgentProvider {
         mcpServers: this.mcp.mcpServers,
         hooks: {
           PreToolUse: [{ hooks: [preToolUseHook] }],
-          PostToolUse: [{ hooks: [postToolUseHook, createContextSizeHook(input.contextSizeWatchdog)] }],
+          PostToolUse: [{ hooks: [postToolUseHook] }],
           PostToolUseFailure: [{ hooks: [postToolUseHook] }],
           PreCompact: [{ hooks: [createPreCompactHook(this.assistantName)] }],
         },
@@ -634,7 +632,6 @@ export class ClaudeProvider implements AgentProvider {
           // re-send" nudge and the agent duplicates its previous message.
           // Compaction is bookkeeping: log it, count it as activity only.
           log(`Context compacted${detail}.`);
-          input.contextSizeWatchdog?.reset();
           yield { type: 'activity' };
         } else if (message.type === 'system' && (message as { subtype?: string }).subtype === 'task_notification') {
           const tn = message as { summary?: string };

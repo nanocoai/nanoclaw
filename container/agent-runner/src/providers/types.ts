@@ -1,5 +1,4 @@
 import type { MemorySessionHookRegistration } from '../memory/session-hook.js';
-import type { ContextSizeWatchdog } from '../memory/size-watchdog.js';
 
 /**
  * A speed tier name. The vocabulary is provider-declared (the host validates
@@ -115,13 +114,6 @@ export interface QueryInput {
   systemContext?: {
     instructions?: string;
   };
-
-  /**
-   * The session's size watchdog for agent-writable context files. A provider
-   * that can add context mid-turn checks it after tool calls; for the rest the
-   * poll-loop puts the same instance's nudge on the next prompt.
-   */
-  contextSizeWatchdog?: ContextSizeWatchdog;
 }
 
 export type McpServerConfig =

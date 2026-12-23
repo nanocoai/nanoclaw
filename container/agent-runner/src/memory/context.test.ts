@@ -5,10 +5,10 @@ import path from 'path';
 import {
   MEMORY_HOOK_BUDGET_CHARS,
   MEMORY_HOOK_MIN_BUDGET_CHARS,
-  MEMORY_INDEX_CAP_CHARS,
   MEMORY_TRUNCATION_MARKER,
   renderMemorySection,
 } from './context.js';
+import { MEMORY_INDEX_SHARE } from './context-files.js';
 
 const BASE = '/tmp/nanoclaw-memory-context-test';
 
@@ -58,7 +58,7 @@ describe('renderMemorySection', () => {
       const { index, definition } = sections(rendered);
 
       expect(rendered.length).toBeLessThanOrEqual(MEMORY_HOOK_BUDGET_CHARS);
-      expect(index).toHaveLength(MEMORY_INDEX_CAP_CHARS);
+      expect(index).toHaveLength(MEMORY_HOOK_BUDGET_CHARS * MEMORY_INDEX_SHARE);
       expect(definition.length).toBeGreaterThan(3_500);
       expect(index.startsWith(MEMORY_TRUNCATION_MARKER)).toBe(true);
       expect(index.split('\n')[0]).toContain('9,800-char hook limit');
@@ -75,7 +75,7 @@ describe('renderMemorySection', () => {
     expect(sections(rendered)).toEqual({ index: 'i'.repeat(2_500), definition: 'd'.repeat(6_500) });
     expect(rendered.length).toBeLessThanOrEqual(MEMORY_HOOK_BUDGET_CHARS);
 
-    // Even when index exceeds MEMORY_INDEX_CAP_CHARS, a compact definition lets both fit uncut.
+    // Even when the index is over its share, a compact definition lets both fit uncut.
     writeMemoryTree('i'.repeat(6_200), 'd'.repeat(3_200));
     rendered = renderMemorySection(BASE);
     expect(sections(rendered)).toEqual({ index: 'i'.repeat(6_200), definition: 'd'.repeat(3_200) });

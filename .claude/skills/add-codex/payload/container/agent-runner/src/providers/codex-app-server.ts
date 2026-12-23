@@ -580,7 +580,9 @@ export function reconcileCodexHooksJson(
     .filter((entry) => entry !== undefined);
   nextSessionStart.push({
     matcher: memorySessionHook.sources.join('|'),
-    hooks: [{ type: 'command', command: memorySessionHook.command, timeout: 10 }],
+    // Codex shortens hook output over 2,500 tokens by default. 0 lifts that: the
+    // memory renderer already keeps to the contract's memoryBudgetChars.
+    hooks: [{ type: 'command', command: memorySessionHook.command, timeout: 10, additionalContextLimit: 0 }],
   });
   hooks.SessionStart = nextSessionStart;
   return JSON.stringify(hooksConfig, null, 2) + '\n';
@@ -611,8 +613,11 @@ function arrayProperty(parent: Record<string, unknown>, key: string): unknown[] 
 function removeNanoClawMemoryHooks(value: unknown, commands: ReadonlySet<string>): unknown {
   if (!isRecord(value) || !Array.isArray(value.hooks)) return value;
   const remaining = value.hooks.filter((hook) => {
-    if (!isRecord(hook)) return true;
-    return typeof hook.command !== 'string' || !commands.has(hook.command);
+    if (!isRecord(hook) || typeof hook.command !== 'string') return true;
+    // Arguments may follow the command, and an entry written with an older
+    // memory budget is still ours to replace.
+    const command = hook.command;
+    return ![...commands].some((ours) => command === ours || command.startsWith(`${ours} `));
   });
   return remaining.length > 0 ? { ...value, hooks: remaining } : undefined;
 }
