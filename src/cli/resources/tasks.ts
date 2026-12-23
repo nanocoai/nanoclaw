@@ -18,6 +18,7 @@ import {
   enforceRecurrenceLimit,
   makeTaskId,
   MAX_DAILY_FIRES,
+  nextCronRun,
   parseProcessAfter,
   prepareScheduledTask,
   type ScheduledTaskRow,
@@ -334,12 +335,14 @@ async function updateTaskCommand(args: Record<string, unknown>, ctx: CallerConte
   // recurrence-limit check.
   let ownerGroup: string | undefined;
   let currentScript: string | null = null;
+  let currentRecurrence: string | null = null;
   if (args.process_after !== undefined || recurrence !== undefined) {
     for (const session of await selectedSessions(args, ctx)) {
       const row = await withInbound(session, (db) => selectTask(db, id));
       if (row) {
         ownerGroup = session.agent_group_id;
         currentScript = parseTaskContent(row.content).script;
+        currentRecurrence = row.recurrence;
         break;
       }
     }
@@ -354,6 +357,11 @@ async function updateTaskCommand(args: Record<string, unknown>, ctx: CallerConte
     const scriptAfter: string | null = script !== undefined ? script : currentScript;
     enforceRecurrenceLimit(recurrence, bool(args.dangerously_override_recurrence_limit), scriptAfter != null, tz);
     update.recurrence = recurrence;
+    // A changed schedule moves the next run onto its own grid; without this
+    // the task would still fire at the time the old schedule had set.
+    if (recurrence && recurrence !== currentRecurrence && args.process_after === undefined) {
+      update.processAfter = nextCronRun(recurrence, tz);
+    }
   }
   if (script !== undefined) update.script = script;
   const fields = Object.keys(update);
