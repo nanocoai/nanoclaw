@@ -12,6 +12,7 @@ import type { AgentProvider, AgentQuery, ProviderEvent, ProviderOptions, QueryIn
 import {
   buildOpenCodeConfig,
   buildOpenCodeServerEnv,
+  preventOpenCodePluginInstall,
   resolveOpenCodeInference,
   resolveOpenCodePromptModel,
 } from './opencode-config.js';
@@ -72,11 +73,13 @@ export function spawnOpencodeServer(
     initializeOpenCodeAuth(process.env.XDG_DATA_HOME ?? '/opencode-xdg', process.env.OPENCODE_AUTH_MODE);
     const hostname = '127.0.0.1';
     const port = 4096;
+    const serverEnv = buildOpenCodeServerEnv(config);
+    preventOpenCodePluginInstall(serverEnv, AGENT_DIR);
     const proc = spawn('opencode', ['serve', `--hostname=${hostname}`, `--port=${port}`], {
       // `opencode serve` has no directory flag. Its cwd is the project root
       // used by native document discovery and built-in filesystem tools.
       cwd: AGENT_DIR,
-      env: buildOpenCodeServerEnv(config),
+      env: serverEnv,
       detached: true,
     });
 
@@ -137,7 +140,7 @@ type OpenCodeEvent = { type: string; properties: Record<string, unknown> };
 /**
  * The subset of the SDK's SSE options this module drives. `subscribe` spreads
  * them through `get.sse` → `beforeRequest` → `createSseClient` (verified in
- * @opencode-ai/sdk 1.18.25 dist/gen). Without a `signal`, that client swallows
+ * @opencode-ai/sdk 1.19.6 dist/gen). Without a `signal`, that client swallows
  * a closed socket and reconnects forever with backoff, so a killed server
  * never ends the stream and an in-flight turn never learns it died.
  */
@@ -242,7 +245,7 @@ async function ensureSharedRuntime(
     // server socket and prevents reconnection, waking a parked next() so an
     // active turn can report stream termination.
     const streamAbort = new AbortController();
-    // SDK 1.18.25's abort handler does not handle reader.cancel() rejection.
+    // SDK 1.19.6's abort handler does not handle reader.cancel() rejection.
     // Cancel the fetch only after its reader listener is gone. A separate
     // signal wakes retry backoff immediately when teardown was requested.
     const releaseAbort = new AbortController();
