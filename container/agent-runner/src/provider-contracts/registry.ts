@@ -112,8 +112,8 @@ export interface ProviderRuntimeContract {
   textDelivery: 'mid-turn-complete' | 'result';
   /**
    * How much startup memory this CLI takes, when it does not share the default
-   * hook cap (`MEMORY_HOOK_BUDGET_CHARS`). Core passes it to the memory hook and
-   * to the note that asks the agent to tidy.
+   * hook cap (`MEMORY_HOOK_BUDGET_CHARS`). Core cuts the memory section to it and
+   * asks the agent to tidy when the files outgrow it.
    */
   memoryBudgetChars?: number;
   commands: {

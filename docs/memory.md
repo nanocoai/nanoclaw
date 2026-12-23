@@ -76,24 +76,24 @@ memory grows.
 | `memory/index.md` + `memory/system/definition.md` | the provider's memory budget |
 | `instructions.prepend.md` | 12,000 characters |
 
-Two minutes after a chat goes quiet, the runner looks at the sizes. If a budget
-is exceeded, it sends the agent a note as a turn of its own, so upkeep never
-holds up a reply. A message that arrives meanwhile is answered in its own
-thread; on OpenCode and Cursor it waits for the upkeep turn to end. Task runs
-and agent-to-agent turns do not start upkeep.
+After every answer the runner looks at the sizes. If a budget is exceeded, it
+creates a one-off [scheduled task](scheduled-tasks.md) that asks the agent to
+look after the file. The task runs in a session of its own, so no chat waits for
+it, and it sends nothing unless the agent has something to ask.
 
-- **Memory.** The agent moves detail into linked files and keeps every rule in
-  Core Memory. Anything it would have to drop stays in place until the person
-  who manages it agrees.
-- **`instructions.prepend.md`.** This is never cut. The agent moves out
-  misplaced facts and exact repeats, and suggests anything else to the person
-  who manages it.
+- **Memory** (`tidy-memory`). The agent moves detail into linked files and keeps
+  every rule in Core Memory. Anything it would have to drop stays in place until
+  the person who manages it agrees.
+- **`instructions.prepend.md`** (`review-instructions`). This file is never cut.
+  The agent moves out misplaced facts and exact repeats, and suggests anything
+  else to the person who manages it.
 
-All sessions of an agent share these files, so each note goes to one session a
-day. The record is a file in `/workspace/agent/.context-size/`, and it is cleared
-once the files fit again.
+All sessions of an agent share these files, so each task is created at most once
+a day. The record is a file in `/workspace/agent/.upkeep/`, and it is cleared
+once the files fit again. An agent without `ncl` access (`cli_scope: disabled`)
+cannot create the task; it still sees the notice on a cut file.
 
-The code is `context-size.ts` and `context-files.ts` in
+The code is `upkeep.ts` and `context-files.ts` in
 `container/agent-runner/src/memory/`.
 
 ## Portable format (OKF)

@@ -1,0 +1,220 @@
+import { afterEach, beforeEach, describe, expect, it, setSystemTime } from 'bun:test';
+import fs from 'fs';
+import os from 'os';
+import path from 'path';
+
+import { closeSessionDb, getInboundDb, initTestSessionDb } from '../mailbox/sqlite/connection.js';
+import { runPollLoop } from '../poll-loop.js';
+import { runBun } from '../test-utils/run-bun.js';
+import {
+  INSTRUCTIONS_BUDGET_CHARS,
+  INSTRUCTIONS_PREPEND_FILE,
+  MEMORY_DEFINITION_FILE,
+  MEMORY_HOOK_BUDGET_CHARS,
+  MEMORY_INDEX_FILE,
+  MEMORY_SECTION_OVERHEAD_CHARS,
+} from './context-files.js';
+import { MEMORY_TRUNCATION_MARKER, renderMemorySection } from './context.js';
+import { ensureMemoryScaffold } from './scaffold.js';
+import { requestUpkeep } from './upkeep.js';
+
+const PATH = process.env.PATH;
+let base: string;
+let calls: string;
+
+beforeEach(() => {
+  base = fs.mkdtempSync(path.join(os.tmpdir(), 'nanoclaw-upkeep-'));
+  fs.mkdirSync(path.join(base, 'memory', 'system'), { recursive: true });
+  // Stand in for the ncl the agent image puts on PATH: one file per call, one argument per NUL.
+  const bin = path.join(base, 'bin');
+  calls = path.join(base, 'calls');
+  fs.mkdirSync(bin);
+  fs.mkdirSync(calls);
+  fs.writeFileSync(
+    path.join(bin, 'ncl'),
+    `#!/bin/sh\nprintf '%s\\0' "$@" > "${calls}/$$.tmp" && mv "${calls}/$$.tmp" "${calls}/$$"\n`,
+    { mode: 0o755 },
+  );
+  process.env.PATH = `${bin}:${PATH}`;
+});
+
+afterEach(() => {
+  process.env.PATH = PATH;
+  setSystemTime();
+  fs.rmSync(base, { recursive: true, force: true });
+});
+
+function write(file: string, chars: number, char = 'x'): void {
+  fs.writeFileSync(path.join(base, file), char.repeat(chars));
+}
+
+interface Task {
+  name: string;
+  at: string;
+  prompt: string;
+}
+
+/** The tasks asked for since the last look, once the ones expected have arrived. */
+async function tasks(expected: number): Promise<Task[]> {
+  const ready = (): string[] => fs.readdirSync(calls).filter((file) => !file.endsWith('.tmp'));
+  const deadline = performance.now() + 4_000;
+  while (ready().length < expected && performance.now() < deadline) await Bun.sleep(10);
+  // Time for one too many to show up.
+  await Bun.sleep(150);
+  return ready()
+    .map((file) => {
+      const args = fs.readFileSync(path.join(calls, file), 'utf-8').split('\0');
+      fs.rmSync(path.join(calls, file));
+      expect(args.slice(0, 2)).toEqual(['tasks', 'create']);
+      const flag = (name: string): string => args[args.indexOf(name) + 1];
+      return { name: flag('--name'), at: flag('--process-after'), prompt: flag('--prompt') };
+    })
+    .sort((a, b) => a.name.localeCompare(b.name));
+}
+
+describe('requestUpkeep', () => {
+  it('asks exactly when the startup section starts being cut', async () => {
+    write(MEMORY_DEFINITION_FILE, 5_000);
+    const fits = MEMORY_HOOK_BUDGET_CHARS - MEMORY_SECTION_OVERHEAD_CHARS - 5_000;
+
+    // A trailing newline is not shown to the agent, so it does not count.
+    fs.writeFileSync(path.join(base, MEMORY_INDEX_FILE), 'x'.repeat(fits) + '\n');
+    expect(renderMemorySection(base)).not.toContain(MEMORY_TRUNCATION_MARKER);
+    requestUpkeep(base);
+    expect(await tasks(0)).toEqual([]);
+
+    write(MEMORY_INDEX_FILE, fits + 1);
+    expect(renderMemorySection(base)).toContain(MEMORY_TRUNCATION_MARKER);
+    requestUpkeep(base);
+    const [task] = await tasks(1);
+    expect(task.name).toBe('tidy-memory');
+    expect(Math.abs(Date.now() - Date.parse(task.at))).toBeLessThan(10_000);
+    expect(task.prompt).toContain(`${MEMORY_INDEX_FILE} (4,733 characters)`);
+    expect(task.prompt).toContain(`${MEMORY_DEFINITION_FILE} (5,000)`);
+    expect(task.prompt).toContain('over the 9,800 that fit');
+  });
+
+  it('asks once a day across all sessions of the agent while a file stays too big', async () => {
+    write(MEMORY_INDEX_FILE, 12_000);
+    write(INSTRUCTIONS_PREPEND_FILE, INSTRUCTIONS_BUDGET_CHARS + 500);
+
+    for (let session = 0; session < 8; session++) requestUpkeep(base);
+    const first = await tasks(2);
+    expect(first.map((task) => task.name)).toEqual(['review-instructions', 'tidy-memory']);
+    expect(first[0].prompt).toContain(`${INSTRUCTIONS_PREPEND_FILE} is 12,500 characters`);
+
+    setSystemTime(new Date(Date.now() + 24 * 60 * 60_000));
+    for (let session = 0; session < 8; session++) requestUpkeep(base);
+    expect(await tasks(2)).toHaveLength(2);
+    expect(fs.readdirSync(path.join(base, '.upkeep'))).toHaveLength(2);
+  });
+
+  it('asks again the same day once the files have fit in between', async () => {
+    write(MEMORY_INDEX_FILE, 12_000);
+    requestUpkeep(base);
+    write(MEMORY_INDEX_FILE, 3_000);
+    requestUpkeep(base);
+    write(MEMORY_INDEX_FILE, 12_000);
+    requestUpkeep(base);
+
+    expect(await tasks(2)).toHaveLength(2);
+  });
+
+  it('measures characters against the budget of the CLI in use', async () => {
+    write(MEMORY_INDEX_FILE, 12_000);
+    write(MEMORY_DEFINITION_FILE, 7_500);
+    requestUpkeep(base, 32_000);
+    expect(renderMemorySection(base, { budgetChars: 32_000 })).not.toContain(MEMORY_TRUNCATION_MARKER);
+
+    // 6,000 Hebrew letters are 12,000 bytes.
+    write(MEMORY_INDEX_FILE, 6_000, '\u05d0');
+    write(MEMORY_DEFINITION_FILE, 1_000);
+    requestUpkeep(base);
+
+    expect(await tasks(0)).toEqual([]);
+  });
+
+  it('stays quiet on a new workspace, a missing one, and one that cannot keep the record', async () => {
+    ensureMemoryScaffold(base);
+    requestUpkeep(base);
+    requestUpkeep(path.join(base, 'nowhere'));
+
+    // Without a record the request would repeat after every answer.
+    write(MEMORY_INDEX_FILE, 12_000);
+    fs.writeFileSync(path.join(base, '.upkeep'), 'not a directory');
+    requestUpkeep(base);
+
+    expect(await tasks(0)).toEqual([]);
+  });
+
+  it('never blocks on, follows or counts anything but a regular file', async () => {
+    const outside = path.join(base, 'outside.md');
+    fs.writeFileSync(outside, 'x'.repeat(20_000));
+    fs.symlinkSync(outside, path.join(base, MEMORY_INDEX_FILE));
+    fs.mkdirSync(path.join(base, MEMORY_DEFINITION_FILE));
+    expect(await Bun.spawn(['mkfifo', path.join(base, INSTRUCTIONS_PREPEND_FILE)]).exited).toBe(0);
+
+    // A blocking open would freeze this process past any test timeout, so the
+    // look happens in a child that can be killed.
+    const script = `
+      const { requestUpkeep } = await import(${JSON.stringify(path.join(import.meta.dir, 'upkeep.ts'))});
+      const { renderMemorySection } = await import(${JSON.stringify(path.join(import.meta.dir, 'context.ts'))});
+      requestUpkeep(${JSON.stringify(base)});
+      console.log(renderMemorySection(${JSON.stringify(base)}));`;
+    const proc = await runBun(['-e', script], '');
+
+    expect(proc.exitCode).toBe(0);
+    expect(proc.stdout.match(/unavailable during this hook invocation/g)).toHaveLength(2);
+    expect(await tasks(0)).toEqual([]);
+  });
+
+  it('reads only the start of a runaway file, and still reports it', async () => {
+    // Sparse: 8 GB on paper, more than one read call can return.
+    fs.writeFileSync(path.join(base, MEMORY_INDEX_FILE), '');
+    fs.truncateSync(path.join(base, MEMORY_INDEX_FILE), 8 * 1024 ** 3);
+    requestUpkeep(base);
+
+    expect((await tasks(1))[0].prompt).toContain('8,589,934,592 characters');
+  });
+});
+
+it('the poll loop asks after an answer, with the budget the provider declares, and leaves the chat alone', async () => {
+  write(MEMORY_INDEX_FILE, 12_000);
+  for (const memoryBudgetChars of [32_000, undefined]) {
+    initTestSessionDb();
+    getInboundDb()
+      .prepare(
+        `INSERT INTO messages_in (id, kind, timestamp, status, trigger, platform_id, channel_type, content)
+         VALUES ('one', 'chat', ?, 'pending', 1, 'channel-1', 'slack', '{"sender":"A","text":"hi"}')`,
+      )
+      .run(new Date().toISOString());
+    const controller = new AbortController();
+    const pushes: string[] = [];
+    await runPollLoop({
+      provider: {
+        registerMemorySessionHook: () => {},
+        isSessionInvalid: () => false,
+        query: () => ({
+          events: (async function* () {
+            expect(await tasks(0)).toEqual([]);
+            yield { type: 'result' as const, text: '<internal>done</internal>' };
+            controller.abort();
+          })(),
+          push: (prompt) => void pushes.push(prompt),
+          end: () => {},
+          abort: () => {},
+        }),
+      },
+      providerContract: { textDelivery: 'result', commands: { formatting: 'xml' }, memoryBudgetChars },
+      providerName: 'mock',
+      cwd: base,
+      signal: controller.signal,
+    });
+    closeSessionDb();
+
+    expect((await tasks(memoryBudgetChars ? 0 : 1)).map((task) => task.name)).toEqual(
+      memoryBudgetChars ? [] : ['tidy-memory'],
+    );
+    expect(pushes.filter((prompt) => prompt.includes('look after'))).toEqual([]);
+  }
+});
