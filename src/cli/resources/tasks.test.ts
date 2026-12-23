@@ -22,6 +22,8 @@ vi.mock('../../container-runner.js', () => ({
 const TEST_DIR = '/tmp/nanoclaw-test-cli-tasks';
 
 import { initTestDb, closeDb, runMigrations, createAgentGroup } from '../../db/index.js';
+import { registerSessionTimezoneResolver } from '../../container-config.js';
+import { ensureContainerConfig, updateContainerConfigScalars } from '../../db/container-configs.js';
 import {
   createSession,
   findSessionByAgentGroup,
@@ -64,7 +66,7 @@ async function createChatSession(group: string, id: string): Promise<void> {
   initSessionFolder(group, id);
 }
 
-function agentCtx(group = 'ag-1', session = 'chat-1'): CallerContext {
+function agentCtx(group = 'ag-1', session = 'chat-1'): Extract<CallerContext, { caller: 'agent' }> {
   return { caller: 'agent', agentGroupId: group, sessionId: session, messagingGroupId: 'mg-1' };
 }
 
@@ -81,6 +83,7 @@ describe('tasks CLI resource', () => {
   });
 
   afterEach(async () => {
+    registerSessionTimezoneResolver(null);
     await closeDb();
     if (fs.existsSync(TEST_DIR)) fs.rmSync(TEST_DIR, { recursive: true });
   });
@@ -116,8 +119,138 @@ describe('tasks CLI resource', () => {
     const row = systemDb.prepare("SELECT content FROM messages_in WHERE kind = 'task'").get() as { content: string };
     const content = JSON.parse(row.content);
     expect(content).toMatchObject({ originSessionId: 'chat-1' });
+    expect(content).not.toHaveProperty('scheduleTimezone');
     expect(content.prompt).toBe('send a briefing');
     systemDb.close();
+  });
+
+  const task = (verb: string, args: Record<string, unknown>) =>
+    dispatch({ id: verb, command: `tasks-${verb}`, args }, { ...agentCtx(), threadId: 'thread-1' });
+
+  it('pins the requesting session clock across edits and recurring runs', async () => {
+    const resolver = vi.fn(async () => ({ timezone: 'Asia/Tokyo', source: 'session' as const }));
+    registerSessionTimezoneResolver(resolver);
+    const created = await task('create', { prompt: 'digest', recurrence: '0 9 * * *' });
+    expect(resolver).toHaveBeenCalledWith({
+      agentGroupId: 'ag-1',
+      sessionId: 'chat-1',
+      threadId: 'thread-1',
+      messagingGroupId: 'mg-1',
+    });
+    expect(created).toMatchObject({
+      ok: true,
+      data: { timezone: 'Asia/Tokyo', process_after: expect.stringContaining('T00:00:00') },
+    });
+    if (!created.ok) return;
+    const { series_id: id, session_id } = created.data as { series_id: string; session_id: string };
+    registerSessionTimezoneResolver(async () => ({ timezone: null, source: 'unknown' }));
+    const updated = await task('update', { id, process_after: '2099-01-01T09:00', prompt: 'brief' });
+    expect(updated).toMatchObject({
+      ok: true,
+      data: { timezone: 'Asia/Tokyo', next_run_local: expect.stringContaining('9:00') },
+    });
+    expect(await task('get', { id })).toMatchObject({ data: { process_after: '2099-01-01T00:00:00.000Z' } });
+
+    const db = new Database(inboundDbPath('ag-1', session_id));
+    db.prepare("UPDATE messages_in SET status = 'completed' WHERE id = ?").run(id);
+    db.close();
+    const session = (await getSession(session_id))!;
+    await withMailboxSession('ag-1', session_id, (mailbox) => handleRecurrence(mailbox, session));
+    expect(await task('list', {})).toMatchObject({
+      human: expect.stringMatching(/9:00.*Asia\/Tokyo/),
+      data: [
+        {
+          timezone: 'Asia/Tokyo',
+          prompt: 'brief',
+          next_run: expect.stringContaining('T00:00:00'),
+          next_run_local: expect.stringContaining('9:00'),
+        },
+      ],
+    });
+  });
+
+  it('moves the next run for a timezone change, keeps it on a cron edit and respects an explicit time', async () => {
+    registerSessionTimezoneResolver(async () => ({ timezone: null, source: 'unknown' }));
+    const created = await task('create', { prompt: 'digest', recurrence: '0 9 * * *', timezone: 'UTC' });
+    expect(created.ok).toBe(true);
+    if (!created.ok) return;
+    const id = (created.data as { series_id: string }).series_id;
+    expect(await task('update', { id, timezone: 'Asia/Kolkata' })).toMatchObject({
+      ok: true,
+      data: { timezone: 'Asia/Kolkata', next_run_local: expect.stringContaining('9:00') },
+    });
+    expect(await task('get', { id })).toMatchObject({ data: { process_after: expect.stringContaining('T03:30:00') } });
+    expect(await task('update', { id, recurrence: '0 10 * * *' })).toMatchObject({ ok: true });
+    expect(await task('get', { id })).toMatchObject({
+      data: { recurrence: '0 10 * * *', process_after: expect.stringContaining('T03:30:00') },
+    });
+    await task('update', { id, timezone: 'Asia/Tokyo', process_after: '2099-01-02T11:00' });
+    expect(await task('get', { id })).toMatchObject({
+      data: { timezone: 'Asia/Tokyo', process_after: '2099-01-02T02:00:00.000Z', recurrence: '0 10 * * *' },
+    });
+  });
+
+  it('resolves a one-off edit outside the mailbox and leaves the recurring series on the group clock', async () => {
+    const created = await task('create', { prompt: 'digest', recurrence: '0 9 * * *' });
+    expect(created.ok).toBe(true);
+    if (!created.ok) return;
+    const { series_id: id, session_id } = created.data as { series_id: string; session_id: string };
+    registerSessionTimezoneResolver(async () => {
+      // Re-entering this mailbox would throw if the update still held it.
+      await withMailboxSession('ag-1', session_id, (db) => db.getTask(id));
+      return { timezone: 'Asia/Tokyo', source: 'session' };
+    });
+    expect(await task('update', { id, process_after: '2099-01-01T09:00' })).toMatchObject({
+      ok: true,
+      data: { timezone: 'UTC', next_run_local: expect.stringContaining('12:00') },
+    });
+    expect(await task('get', { id })).toMatchObject({
+      data: { timezone: 'UTC', process_after: '2099-01-01T00:00:00.000Z', recurrence: '0 9 * * *' },
+    });
+  });
+
+  it('keeps group defaults live but pins the session when changing the recurrence', async () => {
+    await ensureContainerConfig('ag-1');
+    const args = { prompt: 'ping', process_after: '2099-01-01T09:00' };
+    const created = await task('create', args);
+    expect(created.ok).toBe(true);
+    if (!created.ok) return;
+    const id = (created.data as { series_id: string }).series_id;
+    await updateContainerConfigScalars('ag-1', { timezone: 'Asia/Tokyo' });
+    expect(await task('get', { id })).toMatchObject({ data: { timezone: 'Asia/Tokyo' } });
+    registerSessionTimezoneResolver(async () => ({ timezone: 'Asia/Tokyo', source: 'session' }));
+    await task('update', { id, recurrence: '0 9 * * *', process_after: args.process_after });
+    await updateContainerConfigScalars('ag-1', { timezone: 'UTC' });
+    expect(await task('get', { id })).toMatchObject({
+      data: { timezone: 'Asia/Tokyo', process_after: '2099-01-01T00:00:00.000Z' },
+    });
+  });
+
+  it('requires a timezone for wall-clock schedules in unknown sessions, but permits absolute instants', async () => {
+    registerSessionTimezoneResolver(async () => ({ timezone: null, source: 'unknown' }));
+    const prompt = 'ping';
+    const process_after = '2099-01-01T09:00';
+    const refused = { ok: false, error: { message: expect.stringContaining('retry with --timezone') } };
+    expect(await task('create', { prompt, process_after })).toMatchObject(refused);
+    expect(await task('create', { prompt, recurrence: '0 9 * * *', process_after: process_after + 'Z' })).toMatchObject(
+      refused,
+    );
+    expect(await task('create', { prompt, process_after: process_after + 'Z' })).toMatchObject({ ok: true });
+    const created = await task('create', { prompt, process_after: process_after + '+02:00' });
+    expect(created).toMatchObject({ ok: true, data: { process_after: '2099-01-01T07:00:00.000Z' } });
+    if (!created.ok) return;
+    const id = (created.data as { series_id: string }).series_id;
+    expect(await task('update', { id, process_after })).toMatchObject(refused);
+    const invalid = { ok: false, error: { message: expect.stringContaining('IANA') } };
+    expect(await task('create', { prompt, process_after, timezone: 'Bad/Zone' })).toMatchObject(invalid);
+    expect(await task('create', { prompt, process_after, timezone: 'asia/jerusalem' })).toMatchObject(invalid);
+    expect(await task('create', { prompt, process_after, timezone: 'asia/kolkata' })).toMatchObject(invalid);
+    expect(await task('update', { id, timezone: 'America/New_york' })).toMatchObject(invalid);
+    expect(await task('update', { id, timezone: '+02:00' })).toMatchObject(invalid);
+    expect(await task('update', { id, timezone: 'Asia/Tokyo' })).toMatchObject({ ok: true });
+    expect(await task('get', { id })).toMatchObject({
+      data: { timezone: 'Asia/Tokyo', process_after: '2099-01-01T07:00:00.000Z' },
+    });
   });
 
   it('tasks-list attaches a server-rendered human table (so the container agent gets it too)', async () => {

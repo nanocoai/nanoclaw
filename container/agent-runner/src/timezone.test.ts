@@ -1,6 +1,95 @@
 import { describe, it, expect } from 'bun:test';
+import { execFileSync } from 'node:child_process';
 
-import { formatLocalTime, isValidTimezone, parseZonedToUtc, resolveTimezone } from './timezone.js';
+import {
+  formatLocalTime,
+  getTimezone,
+  getTimezoneSource,
+  isIanaTimezone,
+  isValidTimezone,
+  parseZonedToUtc,
+  resolveTimezone,
+  setSessionTimezone,
+} from './timezone.js';
+
+it('switches the clock for the runner and its children, then restores the environment', () => {
+  const previous = getTimezone();
+  const source = getTimezoneSource();
+  try {
+    process.env.TZ = 'UTC';
+    process.env.NANOCLAW_TIMEZONE_SOURCE = 'unknown';
+    expect(getTimezone()).toBe('UTC');
+    expect(getTimezoneSource()).toBe('unknown');
+    setSessionTimezone('Asia/Tokyo', 'session');
+    expect(getTimezone()).toBe('Asia/Tokyo');
+    expect(getTimezoneSource()).toBe('session');
+    expect(process.env.NANOCLAW_TIMEZONE_SOURCE).toBe('session');
+    expect(new Date('2030-01-01T00:00:00Z').getHours()).toBe(9);
+    expect(execFileSync('date', ['+%z'], { encoding: 'utf8' }).trim()).toBe('+0900');
+    setSessionTimezone('Bad/Zone', 'unknown');
+    expect(getTimezone()).toBe('UTC');
+    expect(process.env.TZ).toBe('UTC');
+    setSessionTimezone('Europe/Lisbon');
+    expect(getTimezoneSource()).toBeNull();
+    setSessionTimezone(null);
+    expect(getTimezone()).toBe('UTC');
+    expect(getTimezoneSource()).toBe('unknown');
+    expect(process.env.NANOCLAW_TIMEZONE_SOURCE).toBe('unknown');
+  } finally {
+    setSessionTimezone(null);
+    process.env.TZ = previous;
+    if (source) process.env.NANOCLAW_TIMEZONE_SOURCE = source;
+    else delete process.env.NANOCLAW_TIMEZONE_SOURCE;
+  }
+});
+
+it('uses UTC for an unknown session and restores both parts of the original clock', () => {
+  const previous = getTimezone();
+  const source = getTimezoneSource();
+  try {
+    process.env.TZ = 'Asia/Tokyo';
+    process.env.NANOCLAW_TIMEZONE_SOURCE = 'group';
+    setSessionTimezone(null, 'unknown');
+    expect(getTimezone()).toBe('UTC');
+    expect(process.env.TZ).toBe('UTC');
+    expect(getTimezoneSource()).toBe('unknown');
+    setSessionTimezone('US/Pacific', 'session');
+    expect(getTimezone()).toBe('US/Pacific');
+    setSessionTimezone(null);
+    expect(getTimezone()).toBe('Asia/Tokyo');
+    expect(getTimezoneSource()).toBe('group');
+    expect(process.env.NANOCLAW_TIMEZONE_SOURCE).toBe('group');
+  } finally {
+    setSessionTimezone(null);
+    process.env.TZ = previous;
+    if (source) process.env.NANOCLAW_TIMEZONE_SOURCE = source;
+    else delete process.env.NANOCLAW_TIMEZONE_SOURCE;
+  }
+});
+
+it('accepts stored offsets on startup and when reusing a runner, but rejects new offsets and wrong casing', () => {
+  const previous = getTimezone();
+  try {
+    process.env.TZ = '+02:00';
+    expect(getTimezone()).toBe('+02:00');
+    expect(formatLocalTime('2030-01-01T12:00:00Z', getTimezone())).toContain('2:00');
+    for (const tz of ['asia/jerusalem', 'America/New_york', 'asia/kolkata', 'us/pacific', 'europe/kyiv', '+03:00']) {
+      expect(isIanaTimezone(tz)).toBe(false);
+      setSessionTimezone(tz, 'session');
+      expect(getTimezone()).toBe('+02:00');
+    }
+    setSessionTimezone('Asia/Kolkata', 'session');
+    expect(getTimezone()).toBe('Asia/Kolkata');
+    setSessionTimezone('+03:00', 'group');
+    expect(getTimezone()).toBe('+03:00');
+    expect(process.env.TZ).toBe('+03:00');
+    expect(getTimezoneSource()).toBe('group');
+    expect(formatLocalTime('2030-01-01T12:00:00Z', getTimezone())).toContain('3:00');
+  } finally {
+    setSessionTimezone(null);
+    process.env.TZ = previous;
+  }
+});
 
 // --- formatLocalTime ---
 

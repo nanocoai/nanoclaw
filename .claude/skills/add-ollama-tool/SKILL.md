@@ -122,8 +122,10 @@ Then, in `composeSessionSpec`, find the `env` literal (the `TZ` line) and spread
 
 ```ts
   const env: Record<string, string> = {
-    TZ: containerConfig.timezone ?? TIMEZONE,
+    TZ: (sessionTimezone ? sessionTimezone.timezone : containerConfig.timezone) ?? TIMEZONE,
     ...ollamaEnv(),
+    ...(sessionTimezone?.source === 'unknown' && { NANOCLAW_TIMEZONE_SOURCE: 'unknown' }),
+    ...mailboxEnvironment,
   };
 ```
 

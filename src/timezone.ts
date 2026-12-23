@@ -1,21 +1,31 @@
-/**
- * Check whether a timezone string is a valid IANA identifier
- * that Intl.DateTimeFormat can use.
- */
-export function isValidTimezone(tz: string): boolean {
+const lowercaseSegment = /(^|\/)[a-z]/;
+
+// Repair case on read without renaming correctly spelled aliases like US/Pacific.
+export function normalizeStoredTimezone(tz: string | null | undefined): string | undefined {
+  if (!tz) return undefined;
   try {
-    Intl.DateTimeFormat(undefined, { timeZone: tz });
-    return true;
+    const resolved = Intl.DateTimeFormat(undefined, { timeZone: tz }).resolvedOptions().timeZone;
+    return lowercaseSegment.test(tz) || resolved.toLowerCase() === tz.toLowerCase() ? resolved : tz;
   } catch {
-    return false;
+    return undefined;
   }
+}
+
+// Linux TZ is case-sensitive. Intl may resolve a lowercase alias to a different name.
+export function isValidTimezone(tz: string): boolean {
+  return !lowercaseSegment.test(tz) && normalizeStoredTimezone(tz) === tz;
+}
+
+// Intl also accepts numeric offsets. A task or session needs a named zone.
+export function isIanaTimezone(value: unknown): value is string {
+  return typeof value === 'string' && !/^[+-]/.test(value) && isValidTimezone(value);
 }
 
 /**
  * Return the given timezone if valid IANA, otherwise fall back to UTC.
  */
 export function resolveTimezone(tz: string): string {
-  return isValidTimezone(tz) ? tz : 'UTC';
+  return normalizeStoredTimezone(tz) ?? 'UTC';
 }
 
 /**
@@ -52,14 +62,17 @@ export function formatLocalStamp(date: Date, timezone: string): string {
   });
 }
 
+export function hasExplicitOffset(input: string): boolean {
+  return /Z$|[+-]\d{2}:?\d{2}$/.test(input.trim());
+}
+
 /**
  * Interpret a naive ISO-like timestamp (no trailing `Z`, no offset) as wall-clock
  * time in `tz` and return the corresponding UTC Date. Strings that already carry
  * offset info (`Z` or `+-HH:MM`) are passed through to the Date constructor.
  */
 export function parseZonedToUtc(input: string, tz: string): Date {
-  const hasOffset = /Z$|[+-]\d{2}:?\d{2}$/.test(input.trim());
-  if (hasOffset) return new Date(input);
+  if (hasExplicitOffset(input)) return new Date(input);
 
   const zone = resolveTimezone(tz);
   const asIfUtc = new Date(input + 'Z');

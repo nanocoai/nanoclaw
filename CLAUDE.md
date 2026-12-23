@@ -272,9 +272,11 @@ Note: containers run with `--rm`, so their own logs are gone after exit. If an a
 Two rules, no exceptions:
 
 - **Storage**: every timestamp written from JS is `new Date().toISOString()` (ISO-8601 UTC with `Z`). Central SQL receives that timestamp as a parameter; never use `datetime('now')` or `strftime(...)` there because they are SQLite-specific and the naive shape is misparsed as local time by `new Date()`. SQLite-only mailbox SQL may use `strftime('%Y-%m-%dT%H:%M:%fZ','now')`. SQLite-only comparisons wrap both sides in `datetime()`.
-- **Display**: anything shown to an agent or a user renders in the install timezone — `formatLocalTime` (prose) or `formatLocalStamp` (log lines) from `src/timezone.ts` / `container/agent-runner/src/timezone.ts`. `--json` output, DB values, and operator logs stay ISO.
+- **Display** uses `formatLocalTime` for prose and `formatLocalStamp` for log lines. Host operator output uses the install timezone. Messages use the session timezone. Tasks show their saved timezone and `next_run_local`. Stored timestamps, JSON instants and operator logs stay in UTC.
 
-An agent group can override the install timezone (`ncl groups config update --timezone <IANA>`, `""` clears; approval-gated for agent callers). The override grounds that group's scheduling (cron interpretation, `--process-after`, run-log stamps — effective immediately) and the container's `TZ` env (effective on respawn). Host-side operator display (`ncl` human output) stays in the install timezone. Resolution: `resolveGroupTimezone` in `src/container-config.ts` — group override → install global.
+An agent group can override the install timezone with `ncl groups config update --timezone <IANA>` (`""` clears it, approval required for agent callers). Group changes apply to run logs and the next cron calculation for tasks without a saved zone. At spawn, `resolveSessionTimezone` in `src/container-config.ts` checks the registered session resolver, then the group and install defaults. A reused runner can switch clocks with `setSessionTimezone`.
+
+`ncl tasks create` and `update` accept `--timezone <IANA>`. An explicit task zone or a session-specific schedule is saved as `scheduleTimezone` in the task content. A change to `--process-after` alone leaves the series timezone unchanged. If the session timezone is unknown, ask for a timezone before scheduling a local time or recurrence.
 
 ## Supply Chain Security (pnpm)
 

@@ -6,7 +6,7 @@
 import fs from 'fs';
 import path from 'path';
 
-import { isValidTimezone } from '../src/timezone.js';
+import { isValidTimezone, normalizeStoredTimezone } from '../src/timezone.js';
 import { log } from '../src/log.js';
 import { emitStatus } from './status.js';
 
@@ -30,12 +30,10 @@ export async function run(args: string[]): Promise<void> {
   const userTz = tzFlagIdx !== -1 ? args[tzFlagIdx + 1] : undefined;
 
   // Resolve: user-provided > .env > process.env > system autodetect
-  let resolvedTz: string | undefined;
-  for (const candidate of [userTz, envFileTz, envTz, systemTz]) {
-    if (candidate && isValidTimezone(candidate)) {
-      resolvedTz = candidate;
-      break;
-    }
+  let resolvedTz = userTz && isValidTimezone(userTz) ? userTz : undefined;
+  for (const candidate of [envFileTz, envTz, systemTz]) {
+    if (resolvedTz) break;
+    resolvedTz = normalizeStoredTimezone(candidate);
   }
 
   const needsUserInput = !resolvedTz;

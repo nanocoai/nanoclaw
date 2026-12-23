@@ -1,6 +1,6 @@
 import { findByRouting } from './destinations.js';
 import type { MessageInRow } from './db/messages-in.js';
-import { TIMEZONE, formatLocalTime, formatLocalStamp } from './timezone.js';
+import { formatLocalTime, formatLocalStamp, getTimezone, getTimezoneSource, isIanaTimezone } from './timezone.js';
 import './providers/index.js';
 import './provider-contracts/index.js';
 import { getProviderRuntimeContract } from './providers/provider-registry.js';
@@ -212,17 +212,14 @@ export function extractRouting(messages: MessageInRow[]): RoutingContext {
 /**
  * Format a batch of messages_in rows into a prompt string.
  *
- * Prepends a `<context timezone="<IANA>" />` header so the agent always knows
- * what timezone it's in — every timestamp it sees in message bodies is the
- * user's local time, and every time it produces (schedules, suggests) should
- * be interpreted as local time in that same zone. This header is v1 behavior
- * (src/v1/router.ts:20-22); dropping it led to misinterpretations where the
- * agent scheduled tasks for the wrong hour.
+ * Label the session's timezone explicitly. An unknown zone still needs a
+ * working clock for message timestamps, but must not imply a user preference.
  *
  * Strips routing fields — the agent never sees platform_id, channel_type, thread_id.
  */
 export function formatMessages(messages: MessageInRow[]): string {
-  const header = `<context timezone="${escapeXml(TIMEZONE)}" />\n`;
+  const timezone = getTimezoneSource() === 'unknown' ? 'unknown' : getTimezone();
+  const header = `<context timezone="${escapeXml(timezone)}" />\n`;
   if (messages.length === 0) return header;
 
   // Group by kind
@@ -265,7 +262,7 @@ function formatSingleChat(msg: MessageInRow): string {
   if (isSessionEcho(msg)) return formatEchoMessage(msg);
   const content = parseContent(msg.content);
   const sender = content.sender || content.author?.fullName || content.author?.userName || 'Unknown';
-  const time = formatLocalTime(msg.timestamp, TIMEZONE);
+  const time = formatLocalTime(msg.timestamp, getTimezone());
   const text = content.text || '';
   const idAttr = msg.seq != null ? ` id="${msg.seq}"` : '';
   const replyAttr = content.replyTo?.id ? ` reply_to="${escapeXml(String(content.replyTo.id))}"` : '';
@@ -292,7 +289,7 @@ function formatEchoMessage(msg: MessageInRow): string {
   const label = content.echo?.label || 'another conversation';
   // `self` marks the agent's own post; the host sets it in backfill and the outbound fan.
   const sender = content.self ? 'you' : content.sender || 'Unknown';
-  const time = formatLocalStamp(new Date(msg.timestamp), TIMEZONE);
+  const time = formatLocalStamp(new Date(msg.timestamp), getTimezone());
   // Timeline rows are the conversation's own preceding history — FIRST-CLASS
   // context this thread continues from, unlike cross-session-context ambient
   // echoes from other live surfaces which must never be acted on in-place.
@@ -326,7 +323,7 @@ function formatContextBlock(block: ContextBlockContent | undefined, fallbackTime
   }
   const lines = block.lines.map((line) => {
     const sender = line.self ? 'you' : String(line.sender || 'Unknown');
-    const time = formatLocalStamp(new Date(line.time ?? fallbackTime), TIMEZONE);
+    const time = formatLocalStamp(new Date(line.time ?? fallbackTime), getTimezone());
     return `<line sender="${escapeXml(sender)}" time="${escapeXml(time)}">${escapeXml(String(line.text ?? ''))}</line>`;
   });
   const about = typeof block.about === 'string' ? block.about : '';
@@ -350,9 +347,12 @@ function originAttr(msg: MessageInRow): string {
 function formatTaskMessage(msg: MessageInRow): string {
   const content = parseContent(msg.content);
   const from = originAttr(msg);
-  const time = formatLocalTime(msg.process_after ?? msg.timestamp, TIMEZONE);
+  const pinned = isIanaTimezone(content.scheduleTimezone) ? content.scheduleTimezone : null;
+  const timezone = pinned ?? getTimezone();
+  const zoneAttr = pinned ? ` timezone="${escapeXml(pinned)}"` : '';
+  const time = formatLocalTime(msg.process_after ?? msg.timestamp, timezone);
   const currentTime = new Date().toLocaleString('en-US', {
-    timeZone: TIMEZONE,
+    timeZone: timezone,
     dateStyle: 'full',
     timeStyle: 'short',
   });
@@ -363,7 +363,7 @@ function formatTaskMessage(msg: MessageInRow): string {
   // Only '<' can close the block. Prompts often hold shell commands and URLs,
   // so '&', '>' and '"' must reach the agent unchanged.
   parts.push('Instructions:', stripLegacyTaskContract(content.prompt || '').replace(/</g, '&lt;'));
-  return `<task${from} time="${escapeXml(time)}" current_time="${escapeXml(currentTime)}">${parts.join('\n')}</task>`;
+  return `<task${from}${zoneAttr} time="${escapeXml(time)}" current_time="${escapeXml(currentTime)}">${parts.join('\n')}</task>`;
 }
 
 const LEGACY_TASK_CONTRACT_MARKERS = [

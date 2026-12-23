@@ -1,33 +1,30 @@
-/**
- * Timezone utilities — mirror of src/timezone.ts (host).
- *
- * The container can't import from src/ (separate tsconfig, different runtime).
- * Kept deliberately byte-aligned with the host module so behaviour is the
- * same on both sides of the session-DB boundary.
- *
- * TIMEZONE is resolved once at module load from process.env.TZ (which the host
- * sets from its own TIMEZONE constant when spawning the container; see
- * src/container-runner.ts). Invalid values fall back to UTC.
- */
+// The runner and host have separate runtimes and cannot import each other's helpers.
 
-/**
- * Check whether a timezone string is a valid IANA identifier
- * that Intl.DateTimeFormat can use.
- */
-export function isValidTimezone(tz: string): boolean {
+const lowercaseSegment = /(^|\/)[a-z]/;
+
+// Repair case on read without renaming correctly spelled aliases like US/Pacific.
+function normalizeStoredTimezone(tz: string | null | undefined): string | undefined {
+  if (!tz) return undefined;
   try {
-    Intl.DateTimeFormat(undefined, { timeZone: tz });
-    return true;
+    const resolved = Intl.DateTimeFormat(undefined, { timeZone: tz }).resolvedOptions().timeZone;
+    return lowercaseSegment.test(tz) || resolved.toLowerCase() === tz.toLowerCase() ? resolved : tz;
   } catch {
-    return false;
+    return undefined;
   }
 }
 
-/**
- * Return the given timezone if valid IANA, otherwise fall back to UTC.
- */
+// Linux TZ is case-sensitive. Intl may resolve a lowercase alias to a different name.
+export function isValidTimezone(tz: string): boolean {
+  return !lowercaseSegment.test(tz) && normalizeStoredTimezone(tz) === tz;
+}
+
+// Existing groups can use numeric offsets. New task and session zones must be named.
+export function isIanaTimezone(value: unknown): value is string {
+  return typeof value === 'string' && !/^[+-]/.test(value) && isValidTimezone(value);
+}
+
 export function resolveTimezone(tz: string): string {
-  return isValidTimezone(tz) ? tz : 'UTC';
+  return normalizeStoredTimezone(tz) ?? 'UTC';
 }
 
 /**
@@ -65,14 +62,37 @@ export function formatLocalStamp(date: Date, timezone: string): string {
 }
 
 function resolveContainerTimezone(): string {
-  const candidates = [process.env.TZ, Intl.DateTimeFormat().resolvedOptions().timeZone];
-  for (const tz of candidates) {
-    if (tz && isValidTimezone(tz)) return tz;
-  }
-  return 'UTC';
+  return normalizeStoredTimezone(process.env.TZ) ?? resolveTimezone(Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC');
 }
 
+// Startup snapshot for older callers. A reused runner can change zones between sessions.
 export const TIMEZONE = resolveContainerTimezone();
+
+let sessionTimezone: string | null = null;
+let sessionSource: string | null = null;
+let baseline: { timezone: string; source: string | null } | undefined;
+
+export function getTimezone(): string {
+  return sessionTimezone ?? resolveContainerTimezone();
+}
+
+export function getTimezoneSource(): string | null {
+  return sessionSource ?? (process.env.NANOCLAW_TIMEZONE_SOURCE || null);
+}
+
+export function setSessionTimezone(tz: string | null, source?: string | null): void {
+  baseline ??= { timezone: getTimezone(), source: getTimezoneSource() };
+  const stored = source === 'group' || source === 'install';
+  const valid = stored ? tz && isValidTimezone(tz) : isIanaTimezone(tz);
+  sessionTimezone = valid ? tz : source === 'unknown' ? 'UTC' : null;
+  sessionSource = sessionTimezone ? source || null : null;
+  // Restore the effective clock on reset. Deleting TZ can change the runtime default.
+  process.env.TZ = sessionTimezone ?? baseline.timezone;
+  const activeSource = sessionTimezone ? sessionSource : baseline.source;
+  if (activeSource) process.env.NANOCLAW_TIMEZONE_SOURCE = activeSource;
+  else delete process.env.NANOCLAW_TIMEZONE_SOURCE;
+  if (!sessionTimezone) baseline = undefined;
+}
 
 /**
  * Interpret a naive ISO-like timestamp (no trailing `Z`, no offset) as wall-clock

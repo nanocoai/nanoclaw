@@ -1,6 +1,9 @@
+import { isIanaTimezone } from '../../timezone.js';
+
 export interface TaskContent {
   prompt: string;
   script: string | null;
+  scheduleTimezone?: string | null;
   originSessionId: string | null;
   /** The thread the task was asked from; its replies to that chat go back there. */
   originThreadId: string | null;
@@ -15,6 +18,7 @@ export function parseTaskContent(raw: string): TaskContent {
     return {
       prompt: typeof parsed.prompt === 'string' ? parsed.prompt : '',
       script: typeof parsed.script === 'string' ? parsed.script : null,
+      ...(isIanaTimezone(parsed.scheduleTimezone) && { scheduleTimezone: parsed.scheduleTimezone }),
       originSessionId: typeof parsed.originSessionId === 'string' ? parsed.originSessionId : null,
       originThreadId: typeof parsed.originThreadId === 'string' ? parsed.originThreadId : null,
       originMessagingGroupId: typeof parsed.originMessagingGroupId === 'string' ? parsed.originMessagingGroupId : null,

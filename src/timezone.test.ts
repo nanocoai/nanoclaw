@@ -1,6 +1,6 @@
 import { describe, it, expect } from 'vitest';
 
-import { formatLocalTime, isValidTimezone, parseZonedToUtc, resolveTimezone } from './timezone.js';
+import { formatLocalTime, isIanaTimezone, isValidTimezone, parseZonedToUtc, resolveTimezone } from './timezone.js';
 
 // --- formatLocalTime ---
 
@@ -34,6 +34,22 @@ describe('formatLocalTime', () => {
 });
 
 describe('isValidTimezone', () => {
+  it('accepts supported zones and aliases but rejects lowercase alias segments', () => {
+    const aliases = ['Asia/Kolkata', 'Europe/Kyiv', 'US/Pacific', 'America/Port-au-Prince', 'Etc/UTC'];
+    expect([...Intl.supportedValuesOf('timeZone'), ...aliases].filter((tz) => !isIanaTimezone(tz))).toEqual([]);
+    for (const tz of ['asia/kolkata', 'us/pacific', 'europe/kyiv', 'US/pacific']) {
+      expect(isIanaTimezone(tz)).toBe(false);
+    }
+  });
+
+  it('rejects case changes but accepts aliases and stored offsets', () => {
+    expect(isValidTimezone('asia/jerusalem')).toBe(false);
+    expect(isValidTimezone('America/New_york')).toBe(false);
+    expect(isValidTimezone('Asia/Kolkata')).toBe(true);
+    expect(isValidTimezone('US/Pacific')).toBe(true);
+    expect(isValidTimezone('+02:00')).toBe(true);
+  });
+
   it('accepts valid IANA identifiers', () => {
     expect(isValidTimezone('America/New_York')).toBe(true);
     expect(isValidTimezone('UTC')).toBe(true);
@@ -53,6 +69,12 @@ describe('isValidTimezone', () => {
 });
 
 describe('resolveTimezone', () => {
+  it('repairs saved casing while preserving correctly spelled aliases', () => {
+    expect(resolveTimezone('america/new_york')).toBe('America/New_York');
+    expect(resolveTimezone('America/New_york')).toBe('America/New_York');
+    expect(resolveTimezone('US/Pacific')).toBe('US/Pacific');
+  });
+
   it('returns the timezone if valid', () => {
     expect(resolveTimezone('America/New_York')).toBe('America/New_York');
   });

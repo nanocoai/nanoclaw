@@ -484,7 +484,7 @@ themselves are never shown.
 
 - **`task`** — a `<task>` element, script output first when present:
   ```xml
-  <task from="scheduler" time="Jan 1, 9:00 AM" current_time="Thursday, January 1, 2026 at 9:01 AM">Script output:
+  <task from="scheduler" timezone="Asia/Tokyo" time="Jan 1, 9:00 AM" current_time="Thursday, January 1, 2026 at 9:01 AM">Script output:
   {"data": …}
 
   Instructions:
@@ -494,8 +494,9 @@ themselves are never shown.
   `time` is the occurrence's effective scheduled time (`process_after`, falling
   back to its creation timestamp for legacy rows). `current_time` is generated
   when the task reaches the agent so relative instructions such as "today" stay
-  correct after pauses or delayed execution. Both render in the agent group's
-  timezone.
+  correct after pauses or delayed execution. A task with a valid saved
+  `scheduleTimezone` names that zone in its `timezone` attribute and uses it
+  for both times. Other tasks omit the attribute and use the session clock.
 
 - **`webhook`** — a `<webhook>` element wrapping the JSON payload:
   ```xml
@@ -507,11 +508,12 @@ themselves are never shown.
   <system_response from="host" action="create_agent" status="success">{"agent_group_id": "ag-456"}</system_response>
   ```
 
-**Batch formatting:** All pending messages are combined into one prompt. The prompt opens
-with a self-closing `<context timezone="<IANA>" />` header (so the agent interprets every
-timestamp — and every time it schedules — in the user's zone), then the chat messages
-concatenated as consecutive `<message>` blocks, then any task/webhook/system elements,
-joined by blank lines:
+**Batch formatting** combines pending messages into one prompt. The opening
+header names the session timezone. When the source is unknown, the header reads
+`<context timezone="unknown" />`. Message timestamps still use the runner clock.
+Ask the user for a timezone before scheduling local times or recurring tasks.
+Consecutive `<message>` blocks follow the header, then any task, webhook and
+system elements separated by blank lines.
 
 ```xml
 <context timezone="America/Los_Angeles" />

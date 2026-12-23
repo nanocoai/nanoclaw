@@ -630,6 +630,19 @@ describe('groups config (host-only)', () => {
     });
   });
 
+  it('requires correctly cased names for new group timezone overrides', async () => {
+    const id = 'group-tz';
+    await createGroupWithSession(id, 'session-tz');
+    await ensureContainerConfig(id);
+    const update = (timezone: string) =>
+      dispatch({ id: 'tz', command: 'groups-config-update', args: { id, timezone } }, { caller: 'host' });
+    expect((await update('Asia/Kolkata')).ok).toBe(true);
+    for (const tz of ['asia/kolkata', 'america/new_york', '+02:00']) {
+      expect(errorMessage(await update(tz))).toContain('invalid --timezone');
+    }
+    expect((await getContainerConfig(id))?.timezone).toBe('Asia/Kolkata');
+  });
+
   describe("--speed validates against the tiers the group's provider declares", () => {
     const GID = 'ag-speed';
     const speedOf = async (): Promise<string | null> => (await getContainerConfig(GID))!.speed;
