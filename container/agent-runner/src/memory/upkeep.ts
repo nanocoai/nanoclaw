@@ -26,42 +26,44 @@ export function requestUpkeep(baseDir: string, memoryBudget = MEMORY_HOOK_BUDGET
 
   const index = chars(MEMORY_INDEX_FILE);
   const definition = chars(MEMORY_DEFINITION_FILE);
-  if (isDue(baseDir, 'tidy-memory', index + definition + MEMORY_SECTION_OVERHEAD_CHARS > memoryBudget)) {
+  const memoryIsOver = index + definition + MEMORY_SECTION_OVERHEAD_CHARS > memoryBudget;
+  // Memory is being cut meanwhile, so this one comes back daily.
+  if (isDue(baseDir, 'tidy-memory', memoryIsOver, DAY_MS)) {
     createTask('tidy-memory', memoryPrompt(index, definition, memoryBudget));
   }
 
+  // This one writes to memory too, so it waits until memory fits.
+  if (memoryIsOver) return;
   const instructions = chars(INSTRUCTIONS_PREPEND_FILE);
-  if (isDue(baseDir, 'review-instructions', instructions > INSTRUCTIONS_BUDGET_CHARS)) {
+  if (isDue(baseDir, 'review-instructions', instructions > INSTRUCTIONS_BUDGET_CHARS, 7 * DAY_MS)) {
     createTask('review-instructions', instructionsPrompt(instructions));
   }
 }
 
 function createTask(name: string, prompt: string): void {
-  const args = ['tasks', 'create', '--name', name, '--process-after', new Date().toISOString(), '--prompt', prompt];
-  const child = spawn('ncl', args, { stdio: ['ignore', 'ignore', 'inherit'] });
+  // --top-level: it is not about the thread whose answer happened to come before it.
+  const args = ['tasks', 'create', '--name', name, '--process-after', new Date().toISOString(), '--top-level'];
+  const child = spawn('ncl', [...args, '--prompt', prompt], { stdio: ['ignore', 'ignore', 'inherit'] });
   child.on('error', (err) => console.error(`[upkeep] Could not request ${name}: ${err.message}`));
 }
 
 /**
- * True for the one session that gets to request this upkeep today. A file that
+ * True for the one session that gets to request this upkeep now. A file that
  * fits again clears the record, so outgrowing the budget later counts at once.
  */
-function isDue(baseDir: string, name: string, isOver: boolean): boolean {
-  const dir = path.join(baseDir, RECORD_DIR);
-  const today = `${name}-${Math.floor(Date.now() / DAY_MS)}`;
+function isDue(baseDir: string, name: string, isOver: boolean, everyMs: number): boolean {
+  const record = path.join(baseDir, RECORD_DIR, name);
   try {
-    if (isOver) {
-      fs.mkdirSync(dir, { recursive: true });
-      // 'wx' fails if the file exists, so only one of several sessions gets past it.
-      fs.writeFileSync(path.join(dir, today), '', { flag: 'wx' });
-    }
-    for (const file of fs.existsSync(dir) ? fs.readdirSync(dir) : []) {
-      if (file.startsWith(`${name}-`) && !(isOver && file === today)) fs.rmSync(path.join(dir, file), { force: true });
-    }
-    return isOver;
+    const requestedAt = fs.statSync(record, { throwIfNoEntry: false })?.mtimeMs;
+    if (requestedAt !== undefined && (!isOver || Date.now() - requestedAt >= everyMs)) fs.rmSync(record);
+    if (!isOver) return false;
+    fs.mkdirSync(path.dirname(record), { recursive: true });
+    // 'wx' fails if the file exists, so only one of several sessions gets past it.
+    fs.writeFileSync(record, '', { flag: 'wx' });
+    return true;
   } catch {
-    // Another session has it, or the workspace cannot hold the record. Staying
-    // quiet is the safe side: an unrecorded request would repeat after every answer.
+    // Already requested, or the workspace cannot hold the record. Staying quiet
+    // is the safe side: an unrecorded request would repeat after every answer.
     return false;
   }
 }
@@ -73,9 +75,9 @@ function memoryPrompt(index: number, definition: number, budget: number): string
 
 ${MEMORY_INDEX_FILE} (${fmt(index)} characters) and ${MEMORY_DEFINITION_FILE} (${fmt(definition)}) load at every startup and after every compaction. Together they are over the ${fmt(budget)} that fit, so part of them is cut and you start without it.
 
-Reorganize them so they fit and nothing is lost. Core Memory keeps who the user is and every rule or hard limit that applies across conversations, worded as briefly as you can. Everything else moves to the linked page it belongs to, with a line in the index that says when to open it. Save the linked pages first, then the shorter file. Your other conversations share these files and may be using them now, so read them again right before you edit.
+Reorganize them so they fit with some room to grow and nothing is lost. Core Memory keeps who the user is and every rule or hard limit that applies across conversations, worded as briefly as you can. Everything else moves to the linked page it belongs to, with a line in the index that says when to open it. Save the linked pages first, then the shorter file. Your other conversations share these files and may be using them now, so read them again right before you edit.
 
-This is routine upkeep, so it needs no message. If fitting would mean dropping something that may still matter, or moving a rule out of Core Memory, leave it in place and ask the person who manages you. If you cannot tell which chat is theirs, leave yourself a line in memory to raise it when you next talk to them.`;
+This is routine upkeep, so it needs no message. If fitting would mean dropping something that may still matter, or moving a rule out of Core Memory, leave it in place, ask the person who manages you, and note in memory that you asked, so you ask only once. If you cannot tell which chat is theirs, leave yourself a line in memory to raise it when you next talk to them.`;
 }
 
 function instructionsPrompt(chars: number): string {
@@ -83,5 +85,5 @@ function instructionsPrompt(chars: number): string {
 
 ${INSTRUCTIONS_PREPEND_FILE} is ${fmt(chars)} characters, over its budget of ${fmt(INSTRUCTIONS_BUDGET_CHARS)}. It loads into every conversation, so its size leaves you less room to work and brings compaction sooner.
 
-It holds your role, your persona and what the user asked of you, so its meaning is theirs to change. On your own, move out facts that belong in memory and remove exact repeats. If it is still over, send the person who manages you a short message that suggests specific edits, such as rules that contradict each other or a procedure that could live in a linked file. They will answer in your chat with them, so note in memory what you suggested, and apply only what they approve. If you cannot tell which chat is theirs, leave yourself a line in memory to raise it when you next talk to them. If memory says they chose to keep the file as it is, leave it be.`;
+It holds your role, your persona and what the user asked of you, so its meaning is theirs to change. On your own, move out facts that belong in memory and remove exact repeats. If it is still over, send the person who manages you a short message that suggests specific edits, such as rules that contradict each other or a procedure that could live in a linked file. They will answer in your chat with them, so note in memory what you suggested, and apply only what they approve. If you cannot tell which chat is theirs, leave yourself a line in memory to raise it when you next talk to them. If memory says you already suggested this or they chose to keep the file as it is, leave it be.`;
 }

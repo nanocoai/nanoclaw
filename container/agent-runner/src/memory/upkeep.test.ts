@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it, setSystemTime } from 'bun:test';
+import { afterEach, beforeEach, describe, expect, it } from 'bun:test';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
@@ -40,12 +40,16 @@ beforeEach(() => {
 
 afterEach(() => {
   process.env.PATH = PATH;
-  setSystemTime();
   fs.rmSync(base, { recursive: true, force: true });
 });
 
 function write(file: string, chars: number, char = 'x'): void {
   fs.writeFileSync(path.join(base, file), char.repeat(chars));
+}
+
+function requestedAgo(name: string, hours: number): void {
+  const at = new Date(Date.now() - hours * 60 * 60_000);
+  fs.utimesSync(path.join(base, '.upkeep', name), at, at);
 }
 
 interface Task {
@@ -61,15 +65,14 @@ async function tasks(expected: number): Promise<Task[]> {
   while (ready().length < expected && performance.now() < deadline) await Bun.sleep(10);
   // Time for one too many to show up.
   await Bun.sleep(150);
-  return ready()
-    .map((file) => {
-      const args = fs.readFileSync(path.join(calls, file), 'utf-8').split('\0');
-      fs.rmSync(path.join(calls, file));
-      expect(args.slice(0, 2)).toEqual(['tasks', 'create']);
-      const flag = (name: string): string => args[args.indexOf(name) + 1];
-      return { name: flag('--name'), at: flag('--process-after'), prompt: flag('--prompt') };
-    })
-    .sort((a, b) => a.name.localeCompare(b.name));
+  return ready().map((file) => {
+    const args = fs.readFileSync(path.join(calls, file), 'utf-8').split('\0');
+    fs.rmSync(path.join(calls, file));
+    expect(args.slice(0, 2)).toEqual(['tasks', 'create']);
+    expect(args).toContain('--top-level');
+    const flag = (name: string): string => args[args.indexOf(name) + 1];
+    return { name: flag('--name'), at: flag('--process-after'), prompt: flag('--prompt') };
+  });
 }
 
 describe('requestUpkeep', () => {
@@ -94,22 +97,21 @@ describe('requestUpkeep', () => {
     expect(task.prompt).toContain('over the 9,800 that fit');
   });
 
-  it('asks once a day across all sessions of the agent while a file stays too big', async () => {
+  it('asks once across all sessions, and again a day later while memory is still cut', async () => {
     write(MEMORY_INDEX_FILE, 12_000);
-    write(INSTRUCTIONS_PREPEND_FILE, INSTRUCTIONS_BUDGET_CHARS + 500);
-
     for (let session = 0; session < 8; session++) requestUpkeep(base);
-    const first = await tasks(2);
-    expect(first.map((task) => task.name)).toEqual(['review-instructions', 'tidy-memory']);
-    expect(first[0].prompt).toContain(`${INSTRUCTIONS_PREPEND_FILE} is 12,500 characters`);
+    expect(await tasks(1)).toHaveLength(1);
 
-    setSystemTime(new Date(Date.now() + 24 * 60 * 60_000));
+    requestedAgo('tidy-memory', 23);
     for (let session = 0; session < 8; session++) requestUpkeep(base);
-    expect(await tasks(2)).toHaveLength(2);
-    expect(fs.readdirSync(path.join(base, '.upkeep'))).toHaveLength(2);
+    expect(await tasks(0)).toEqual([]);
+
+    requestedAgo('tidy-memory', 24);
+    for (let session = 0; session < 8; session++) requestUpkeep(base);
+    expect(await tasks(1)).toHaveLength(1);
   });
 
-  it('asks again the same day once the files have fit in between', async () => {
+  it('asks again at once when memory fit in between', async () => {
     write(MEMORY_INDEX_FILE, 12_000);
     requestUpkeep(base);
     write(MEMORY_INDEX_FILE, 3_000);
@@ -118,6 +120,27 @@ describe('requestUpkeep', () => {
     requestUpkeep(base);
 
     expect(await tasks(2)).toHaveLength(2);
+  });
+
+  it('turns to the instructions weekly, and only while memory fits', async () => {
+    write(MEMORY_INDEX_FILE, 12_000);
+    write(INSTRUCTIONS_PREPEND_FILE, INSTRUCTIONS_BUDGET_CHARS + 500);
+    requestUpkeep(base);
+    expect((await tasks(1)).map((task) => task.name)).toEqual(['tidy-memory']);
+
+    write(MEMORY_INDEX_FILE, 3_000);
+    for (let session = 0; session < 8; session++) requestUpkeep(base);
+    const [task, ...rest] = await tasks(1);
+    expect(rest).toEqual([]);
+    expect(task.name).toBe('review-instructions');
+    expect(task.prompt).toContain(`${INSTRUCTIONS_PREPEND_FILE} is 12,500 characters`);
+
+    requestedAgo('review-instructions', 6 * 24);
+    requestUpkeep(base);
+    expect(await tasks(0)).toEqual([]);
+    requestedAgo('review-instructions', 7 * 24);
+    requestUpkeep(base);
+    expect(await tasks(1)).toHaveLength(1);
   });
 
   it('measures characters against the budget of the CLI in use', async () => {
@@ -147,9 +170,9 @@ describe('requestUpkeep', () => {
     expect(await tasks(0)).toEqual([]);
   });
 
-  it('never blocks on, follows or counts anything but a regular file', async () => {
+  it('never blocks on or counts anything but a regular file, and follows a link to one', async () => {
     const outside = path.join(base, 'outside.md');
-    fs.writeFileSync(outside, 'x'.repeat(20_000));
+    fs.writeFileSync(outside, 'linked memory');
     fs.symlinkSync(outside, path.join(base, MEMORY_INDEX_FILE));
     fs.mkdirSync(path.join(base, MEMORY_DEFINITION_FILE));
     expect(await Bun.spawn(['mkfifo', path.join(base, INSTRUCTIONS_PREPEND_FILE)]).exited).toBe(0);
@@ -164,7 +187,8 @@ describe('requestUpkeep', () => {
     const proc = await runBun(['-e', script], '');
 
     expect(proc.exitCode).toBe(0);
-    expect(proc.stdout.match(/unavailable during this hook invocation/g)).toHaveLength(2);
+    expect(proc.stdout).toContain('linked memory');
+    expect(proc.stdout.match(/unavailable during this hook invocation/g)).toHaveLength(1);
     expect(await tasks(0)).toEqual([]);
   });
 
@@ -197,7 +221,8 @@ it('the poll loop asks after an answer, with the budget the provider declares, a
         query: () => ({
           events: (async function* () {
             expect(await tasks(0)).toEqual([]);
-            yield { type: 'result' as const, text: '<internal>done</internal>' };
+            // Nothing left to say: the answer may have gone out through a tool.
+            yield { type: 'result' as const, text: '' };
             controller.abort();
           })(),
           push: (prompt) => void pushes.push(prompt),

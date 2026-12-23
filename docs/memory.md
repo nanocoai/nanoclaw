@@ -62,8 +62,8 @@ where to read it in full.
 A provider whose CLI takes more declares `memoryBudgetChars` in its runtime
 contract. Codex, OpenCode and Cursor declare 32,000.
 
-A symlink or anything else that is not a regular file is never read: it shows as
-unavailable in the injected section and does not count toward the size.
+Anything that is not a regular file shows as unavailable in the injected section
+and does not count toward the size.
 
 For anything deeper, the agent follows links from the index and reads the files
 directly. This keeps the always-loaded footprint small no matter how large
@@ -88,9 +88,12 @@ it, and it sends nothing unless the agent has something to ask.
   The agent moves out misplaced facts and exact repeats, and suggests anything
   else to the person who manages it.
 
-All sessions of an agent share these files, so each task is created at most once
-a day. The record is a file in `/workspace/agent/.upkeep/`, and it is cleared
-once the files fit again. An agent without `ncl` access (`cli_scope: disabled`)
+All sessions of an agent share these files, so only one of them creates the task.
+While memory stays over its budget it comes back once a day. The instructions
+review waits until memory fits, then comes back once a week. The records are in
+`/workspace/agent/.upkeep/`, and one is cleared when its files fit again. The
+prompt asks the agent to read a file again right before editing it, but nothing
+locks the file against a chat that is saving at the same moment. An agent without `ncl` access (`cli_scope: disabled`)
 cannot create the task; it still sees the notice on a cut file.
 
 The code is `upkeep.ts` and `context-files.ts` in

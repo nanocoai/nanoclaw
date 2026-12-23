@@ -50,11 +50,12 @@ export function readContextFile(filePath: string): ContextFile | undefined {
   try {
     // O_NONBLOCK: the agent can put anything at this path, and a blocking open
     // of a writer-less FIFO would hang the runner.
-    fd = fs.openSync(filePath, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+    fd = fs.openSync(filePath, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK);
     const stat = fs.fstatSync(fd);
     if (!stat.isFile()) return undefined;
 
-    const buffer = Buffer.alloc(Math.min(stat.size, MAX_READ_BYTES));
+    // To the end of the file, not to the size above: another session may be writing it.
+    const buffer = Buffer.alloc(MAX_READ_BYTES + 1);
     let bytes = 0;
     while (bytes < buffer.length) {
       const read = fs.readSync(fd, buffer, bytes, buffer.length - bytes, null);
@@ -63,8 +64,8 @@ export function readContextFile(filePath: string): ContextFile | undefined {
     }
     const raw = buffer.toString('utf-8', 0, bytes);
     const content = raw.trim();
-    const complete = stat.size <= MAX_READ_BYTES;
-    const chars = complete ? content.length : bytes === 0 ? 0 : Math.round((raw.length * stat.size) / bytes);
+    const complete = bytes <= MAX_READ_BYTES;
+    const chars = complete ? content.length : Math.round((raw.length * Math.max(stat.size, bytes)) / bytes);
     return { content, chars, complete };
   } catch {
     return undefined;

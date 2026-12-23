@@ -283,14 +283,12 @@ export async function runPollLoop(config: PollLoopConfig): Promise<void> {
         routing,
         processingIds,
         config.providerName,
-        (exchange) => {
-          config.provider.onExchangeComplete?.(exchange);
-          requestUpkeep(config.cwd, config.providerContract?.memoryBudgetChars);
-        },
+        config.provider.onExchangeComplete?.bind(config.provider),
         prompt,
         continuation,
         midTurnCompleteDelivery,
         config.signal,
+        () => requestUpkeep(config.cwd, config.providerContract?.memoryBudgetChars),
       );
       if (result.continuation && result.continuation !== continuation) {
         continuation = result.continuation;
@@ -395,6 +393,7 @@ export async function processQuery(
    */
   midTurnCompleteDelivery = false,
   signal?: AbortSignal,
+  onTurnDone?: () => void,
 ): Promise<QueryResult> {
   // adoptTurn mutates routing in place; keep the caller's batch route intact.
   routing = { ...routing };
@@ -806,6 +805,7 @@ export async function processQuery(
         const next = queuedTurns.shift();
         if (next) adoptTurn(next);
         else answering = false;
+        onTurnDone?.();
       }
     }
   } catch (err) {
