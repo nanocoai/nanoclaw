@@ -75,9 +75,21 @@ export function parseZonedToUtc(input: string, tz: string): Date {
     second: '2-digit',
     hour12: false,
   });
+  const offset = offsetAt(fmt, asIfUtc);
+  const candidate = new Date(asIfUtc.getTime() - offset);
+  const actualOffset = offsetAt(fmt, candidate);
+  if (actualOffset === offset) return candidate;
+
+  // A clock change can separate the UTC guess from the scheduled instant.
+  // In a skipped hour neither offset fits, so keep the original choice.
+  const adjusted = new Date(asIfUtc.getTime() - actualOffset);
+  return offsetAt(fmt, adjusted) === actualOffset ? adjusted : candidate;
+}
+
+function offsetAt(fmt: Intl.DateTimeFormat, instant: Date): number {
   const parts = Object.fromEntries(
     fmt
-      .formatToParts(asIfUtc)
+      .formatToParts(instant)
       .filter((p) => p.type !== 'literal')
       .map((p) => [p.type, p.value]),
   );
@@ -89,7 +101,7 @@ export function parseZonedToUtc(input: string, tz: string): Date {
     Number(hour),
     Number(parts.minute),
     Number(parts.second),
+    instant.getUTCMilliseconds(),
   );
-  const offsetMs = zonedAsUtcMs - asIfUtc.getTime();
-  return new Date(asIfUtc.getTime() - offsetMs);
+  return zonedAsUtcMs - instant.getTime();
 }
