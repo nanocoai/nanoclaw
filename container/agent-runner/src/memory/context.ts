@@ -4,7 +4,6 @@ import {
   composeMemorySection,
   MEMORY_DEFINITION_FILE,
   MEMORY_HOOK_BUDGET_CHARS,
-  MEMORY_HOOK_MIN_BUDGET_CHARS,
   MEMORY_INDEX_FILE,
   MEMORY_INDEX_SHARE,
   MEMORY_SECTION_OVERHEAD_CHARS,
@@ -12,12 +11,10 @@ import {
   type ContextFile,
 } from './context-files.js';
 
-export { MEMORY_HOOK_BUDGET_CHARS, MEMORY_HOOK_MIN_BUDGET_CHARS };
-
 export const MEMORY_TRUNCATION_MARKER = '[TRUNCATED:';
 
 export interface MemorySectionOptions {
-  /** Total output ceiling, for a CLI without the default's hook cap. At least `MEMORY_HOOK_MIN_BUDGET_CHARS`. */
+  /** Total output ceiling, for a CLI without the default's hook cap. */
   budgetChars?: number;
 }
 
@@ -26,7 +23,7 @@ export interface MemorySectionOptions {
  * composers never read agent-controlled memory.
  */
 export function renderMemorySection(baseDir = '/workspace/agent', options: MemorySectionOptions = {}): string {
-  const budget = Math.max(options.budgetChars ?? MEMORY_HOOK_BUDGET_CHARS, MEMORY_HOOK_MIN_BUDGET_CHARS);
+  const budget = options.budgetChars ?? MEMORY_HOOK_BUDGET_CHARS;
   const section = (name: string): MemoryText => {
     const filePath = path.join(baseDir, name);
     return memoryText(filePath, readContextFile(filePath), budget);
@@ -35,16 +32,9 @@ export function renderMemorySection(baseDir = '/workspace/agent', options: Memor
   const definition = section(MEMORY_DEFINITION_FILE);
 
   const room = budget - MEMORY_SECTION_OVERHEAD_CHARS;
-  // Whatever the index takes, leave the definition its placeholder or pointer to disk.
-  const definitionFloor = definition.complete
-    ? Math.min(definition.text.length, definition.notice.length || definition.text.length)
-    : definition.notice.length;
-  // Never cap index prematurely when definition leaves extra room inside the shared budget.
+  // The index gets its share, and whatever a small definition leaves unused.
   const definitionNeeded = definition.complete ? definition.text.length : Infinity;
-  const indexBudget = Math.min(
-    Math.max(Math.round(budget * MEMORY_INDEX_SHARE), room - definitionNeeded),
-    room - definitionFloor,
-  );
+  const indexBudget = Math.max(Math.round(budget * MEMORY_INDEX_SHARE), room - definitionNeeded);
   const indexText = fitToRoom(index, indexBudget);
   return composeMemorySection(indexText, fitToRoom(definition, room - indexText.length));
 }

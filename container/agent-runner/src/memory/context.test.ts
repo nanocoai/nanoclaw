@@ -2,13 +2,8 @@ import { afterEach, beforeEach, describe, expect, it } from 'bun:test';
 import fs from 'fs';
 import path from 'path';
 
-import {
-  MEMORY_HOOK_BUDGET_CHARS,
-  MEMORY_HOOK_MIN_BUDGET_CHARS,
-  MEMORY_TRUNCATION_MARKER,
-  renderMemorySection,
-} from './context.js';
-import { MEMORY_INDEX_SHARE } from './context-files.js';
+import { MEMORY_HOOK_BUDGET_CHARS, MEMORY_INDEX_SHARE } from './context-files.js';
+import { MEMORY_TRUNCATION_MARKER, renderMemorySection } from './context.js';
 
 const BASE = '/tmp/nanoclaw-memory-context-test';
 
@@ -94,22 +89,14 @@ describe('renderMemorySection', () => {
     expect(index.startsWith(MEMORY_TRUNCATION_MARKER)).toBe(true);
   });
 
-  it('honors a caller budget above and below the default', () => {
-    writeMemoryTree('i'.repeat(5_000), 'd'.repeat(11_000));
+  it('honors the budget a provider passes, and names it in the notice', () => {
+    writeMemoryTree('i'.repeat(20_000), 'd'.repeat(20_000));
 
-    expect(renderMemorySection(BASE, { budgetChars: 20_000 })).toContain('d'.repeat(11_000));
+    const rendered = renderMemorySection(BASE, { budgetChars: 32_000 });
 
-    // Below the minimum there is no room for both notices, so it is raised.
-    for (const budgetChars of [3_000, MEMORY_HOOK_MIN_BUDGET_CHARS, 1]) {
-      const small = renderMemorySection(BASE, { budgetChars });
-      const effectiveBudget = Math.max(budgetChars, MEMORY_HOOK_MIN_BUDGET_CHARS);
-      expect(small.length).toBeLessThanOrEqual(effectiveBudget);
-      expect(sections(small).index).toContain(
-        `exceeded the ${effectiveBudget.toLocaleString('en-US')}-char hook limit`,
-      );
-      expect(sections(small).index).toContain('index.md in full from disk');
-      expect(sections(small).definition).toContain('definition.md in full from disk');
-    }
+    expect(rendered.length).toBeLessThanOrEqual(32_000);
+    expect(rendered.length).toBeGreaterThan(31_900);
+    expect(sections(rendered).index).toContain('exceeded the 32,000-char hook limit');
   });
 
   it('marks a file too large to read whole as cut, even when the budget has room', () => {
@@ -119,19 +106,6 @@ describe('renderMemorySection', () => {
 
     expect(definition.startsWith(MEMORY_TRUNCATION_MARKER)).toBe(true);
     expect(definition.split('\n')[0]).toContain('this 300,000-char file');
-  });
-
-  it('keeps the definition notice or placeholder at the minimum budget when unavailable or whitespace-prefixed', () => {
-    fs.mkdirSync(path.join(BASE, 'memory'), { recursive: true });
-    fs.writeFileSync(path.join(BASE, 'memory', 'index.md'), 'i'.repeat(10_000));
-    const missing = renderMemorySection(BASE, { budgetChars: MEMORY_HOOK_MIN_BUDGET_CHARS });
-    expect(missing.length).toBeLessThanOrEqual(MEMORY_HOOK_MIN_BUDGET_CHARS);
-    expect(sections(missing).definition).toBe('(unavailable during this hook invocation)');
-
-    writeMemoryTree('i'.repeat(10_000), ' '.repeat(270_000) + '# Definition');
-    const whitespace = renderMemorySection(BASE, { budgetChars: MEMORY_HOOK_MIN_BUDGET_CHARS });
-    expect(whitespace.length).toBeLessThanOrEqual(MEMORY_HOOK_MIN_BUDGET_CHARS);
-    expect(sections(whitespace).definition).toContain('definition.md in full from disk');
   });
 
   it('never splits a surrogate pair, wherever the cut lands', () => {

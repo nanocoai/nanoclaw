@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from 'bun:test';
+import { afterEach, beforeEach, describe, expect, it, setSystemTime } from 'bun:test';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
@@ -23,17 +23,16 @@ beforeEach(() => {
   fs.mkdirSync(path.join(base, 'memory', 'system'), { recursive: true });
 });
 
-afterEach(() => fs.rmSync(base, { recursive: true, force: true }));
+afterEach(() => {
+  setSystemTime();
+  fs.rmSync(base, { recursive: true, force: true });
+});
 
 function write(file: string, chars: number, char = 'x'): void {
   fs.writeFileSync(path.join(base, file), char.repeat(chars));
 }
 
-/** Make the last note of this kind look `hours` old. */
-function age(note: 'memory' | 'instructions', hours: number): void {
-  const at = new Date(Date.now() - hours * 3_600_000);
-  fs.utimesSync(path.join(base, '.context-size', note), at, at);
-}
+const tomorrow = (): void => void setSystemTime(new Date(Date.now() + 24 * 60 * 60_000));
 
 describe('takeContextSizeNote', () => {
   it('speaks up exactly when the startup section starts being cut', () => {
@@ -53,32 +52,34 @@ describe('takeContextSizeNote', () => {
     expect(note).toContain('over the 9,800 that fit');
   });
 
-  it('goes to one session of the agent at a time, and comes back while the files stay too big', () => {
+  it('goes to one session of the agent a day while the files stay too big', () => {
     write(MEMORY_INDEX_FILE, 12_000);
 
     const sessions = Array.from({ length: 8 }, () => takeContextSizeNote(base));
     expect(sessions.filter(Boolean)).toHaveLength(1);
 
-    age('memory', 1);
+    tomorrow();
     expect(takeContextSizeNote(base)).toBeDefined();
-
-    age('memory', 1);
-    write(MEMORY_INDEX_FILE, 3_000);
     expect(takeContextSizeNote(base)).toBeUndefined();
+    expect(fs.readdirSync(path.join(base, '.context-size'))).toHaveLength(1);
   });
 
-  it('raises the standing instructions once a day, after memory, and leaves the file alone', () => {
+  it('starts over once the files fit, so outgrowing the budget again is raised the same day', () => {
+    write(MEMORY_INDEX_FILE, 12_000);
+    expect(takeContextSizeNote(base)).toBeDefined();
+    write(MEMORY_INDEX_FILE, 3_000);
+    expect(takeContextSizeNote(base)).toBeUndefined();
+    write(MEMORY_INDEX_FILE, 12_000);
+    expect(takeContextSizeNote(base)).toBeDefined();
+  });
+
+  it('raises memory first, then the standing instructions, and never edits them itself', () => {
     write(MEMORY_INDEX_FILE, 12_000);
     write(INSTRUCTIONS_PREPEND_FILE, INSTRUCTIONS_BUDGET_CHARS + 500);
 
     expect(takeContextSizeNote(base)).toContain('your own memory');
     expect(takeContextSizeNote(base)).toContain(`${INSTRUCTIONS_PREPEND_FILE} is 12,500 characters`);
-
-    write(MEMORY_INDEX_FILE, 3_000);
-    age('instructions', 23);
     expect(takeContextSizeNote(base)).toBeUndefined();
-    age('instructions', 25);
-    expect(takeContextSizeNote(base)).toContain('your standing instructions');
     expect(fs.statSync(path.join(base, INSTRUCTIONS_PREPEND_FILE)).size).toBe(12_500);
   });
 
@@ -96,12 +97,12 @@ describe('takeContextSizeNote', () => {
     expect(takeContextSizeNote(base)).toBeUndefined();
   });
 
-  it('stays quiet on a new workspace, a missing one, and one that cannot hold the claim', () => {
+  it('stays quiet on a new workspace, a missing one, and one that cannot keep the record', () => {
     ensureMemoryScaffold(base);
     expect(takeContextSizeNote(base)).toBeUndefined();
     expect(takeContextSizeNote(path.join(base, 'nowhere'))).toBeUndefined();
 
-    // Without a claim the note would repeat every turn.
+    // Without a record the note would repeat after every chat.
     write(MEMORY_INDEX_FILE, 12_000);
     fs.writeFileSync(path.join(base, '.context-size'), 'not a directory');
     expect(takeContextSizeNote(base)).toBeUndefined();

@@ -10,8 +10,6 @@ export const INSTRUCTIONS_PREPEND_FILE = 'instructions.prepend.md';
  * whose CLI takes more declares `memoryBudgetChars` in its runtime contract.
  */
 export const MEMORY_HOOK_BUDGET_CHARS = 9_800;
-/** Room for the headings and both truncation notices; a smaller override is raised to this. */
-export const MEMORY_HOOK_MIN_BUDGET_CHARS = 2_000;
 /** When the files do not both fit, the share of the budget the index gets before the definition takes the rest. */
 export const MEMORY_INDEX_SHARE = 0.55;
 /** Budget for the agent-editable standing instructions, which load into every conversation. Never cut, only noted. */

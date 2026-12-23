@@ -39,6 +39,8 @@ import type { ProviderRuntimeContract } from './provider-contracts/registry.js';
 
 const POLL_INTERVAL_MS = 1000;
 const ACTIVE_POLL_INTERVAL_MS = 500;
+/** How long a chat stays quiet before the agent looks after its own files. */
+export const UPKEEP_QUIET_MS = 2 * 60_000;
 
 /** Consecutive driver-classified failures before a fresh runner is required. */
 const MAILBOX_FAILURE_STREAK_EXIT = 10;
@@ -393,7 +395,7 @@ export async function processQuery(
    */
   midTurnCompleteDelivery = false,
   signal?: AbortSignal,
-  /** Asked after a chat turn: a note to send the agent as a turn of its own (memory/context-size.ts). */
+  /** Asked once a chat has gone quiet: a note to send the agent as a turn of its own (memory/context-size.ts). */
   takeUpkeepNote?: () => string | undefined,
 ): Promise<QueryResult> {
   // adoptTurn mutates routing in place; keep the caller's batch route intact.
@@ -477,6 +479,23 @@ export async function processQuery(
     publishReplyRoute(routing);
     answering = true;
   };
+  // Upkeep is a turn the runner starts on its own once a chat has been quiet
+  // for a while, so it never holds up a reply or a quick follow-up. Nobody
+  // asked for it: no nudges, no failure notice. While it runs, upkeepRoute
+  // holds the route it started with.
+  let upkeepDueAt: number | undefined;
+  let upkeepRoute: RoutingContext | undefined;
+  const startUpkeepWhenQuiet = (): void => {
+    if (answering || query.closed || upkeepDueAt === undefined || Date.now() < upkeepDueAt) return;
+    upkeepDueAt = undefined;
+    const note = takeUpkeepNote?.();
+    if (!note) return;
+    log('Upkeep note pushed: an always-loaded file is over its budget');
+    query.push(note);
+    archivePrompts.push(note);
+    upkeepRoute = { ...routing, failureNoticeWake: true };
+    adoptTurn({ routing: upkeepRoute, unwrappedNudged: true, taskBlockNudged: true });
+  };
   // A retry is another provider input, behind any follow-ups already pushed.
   // Preserve its original route, prompt and retry guards until it is answered.
   const pushRetry = (prompt: string, retryOf?: SeqWindow): void => {
@@ -537,6 +556,7 @@ export async function processQuery(
         // db/messages-in.ts).
         const hasFollowUpTrigger = pending.some((m) => m.kind !== 'system' && m.trigger === 1);
         const newMessages = pending.filter((m) => m.kind !== 'system' && (m.trigger === 1 || hasFollowUpTrigger));
+        if (!hasFollowUpTrigger) startUpkeepWhenQuiet();
         if (newMessages.length === 0) return;
 
         // Accumulated context must not engage a warm query by itself.
@@ -584,7 +604,14 @@ export async function processQuery(
         };
         if (answering) {
           queuedTurns.push(next);
-          markCompleted(keptIds);
+          if (upkeepRoute && queuedTurns.length === 1) {
+            // Somebody is waiting now. A provider that folds this message into
+            // the upkeep turn answers it there, so replies go to its thread and
+            // it is acked with that result.
+            Object.assign(routing, next.routing, { failureNoticeWake: true });
+            publishReplyRoute(routing);
+            turnMessageIds = keptIds;
+          } else markCompleted(keptIds);
         } else adoptTurn(next, keptIds);
       } catch (err) {
         // Without this catch the rejection escapes the void IIFE and Node
@@ -666,12 +693,14 @@ export async function processQuery(
           log(`Result answered ${folded} queued turn(s) folded into this one`);
           archivePrompts.splice(0, folded + 1, archivePrompts.slice(0, folded + 1).join('\n\n'));
         }
-        // A real message folded into a turn nobody was waiting on makes it one
-        // somebody is: its answer gets the usual nudges and failure notice.
-        const asked = foldedTurns.find((turn) => !turn.routing.failureNoticeWake);
-        if (routing.failureNoticeWake && asked) {
-          routing.failureNoticeWake = false;
-          unwrappedNudged = asked.unwrappedNudged;
+        if (upkeepRoute) {
+          if (folded > 0) {
+            // It answered a message too, so it gets the usual nudges and notice.
+            routing.failureNoticeWake = foldedTurns[0].routing.failureNoticeWake;
+            unwrappedNudged = false;
+            taskBlockNudged = false;
+          } else Object.assign(routing, upkeepRoute);
+          upkeepRoute = undefined;
         }
         const resultText = event.text ?? '';
         const failed = event.isError === true;
@@ -810,25 +839,12 @@ export async function processQuery(
         nudgedWindow = undefined;
         queuedTurns.splice(0, folded);
         noticedFailure = [];
-        // The chat has its answer and nothing else is waiting: the moment for
-        // upkeep. Its turn gets no nudge and no failure notice, as nobody
-        // asked for it. Task runs and agent-to-agent turns have no user to ask.
-        const chatIsIdle =
-          !failed && queuedTurns.length === 0 && !query.closed && !routing.taskRun && routing.channelType !== 'agent';
-        const upkeepNote = chatIsIdle ? takeUpkeepNote?.() : undefined;
-        if (upkeepNote) {
-          log('Upkeep note pushed: an always-loaded file is over its budget');
-          query.push(upkeepNote);
-          archivePrompts.push(upkeepNote);
-          queuedTurns.push({
-            routing: { ...routing, failureNoticeWake: true },
-            unwrappedNudged: true,
-            taskBlockNudged: true,
-          });
-        }
         const next = queuedTurns.shift();
         if (next) adoptTurn(next);
         else answering = false;
+        // Task runs and agent-to-agent turns have no user to ask.
+        const chatAnswered = !answering && !failed && !routing.taskRun && routing.channelType !== 'agent';
+        upkeepDueAt = chatAnswered ? Date.now() + UPKEEP_QUIET_MS : undefined;
       }
     }
   } catch (err) {

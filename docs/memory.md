@@ -60,8 +60,7 @@ at least 55% of the budget (more if `definition.md` is small) and
 where to read it in full.
 
 A provider whose CLI takes more declares `memoryBudgetChars` in its runtime
-contract. Codex, OpenCode and Cursor declare 32,000. A budget under 2,000 is
-raised to 2,000, the least that holds the headings and both notices.
+contract. Codex, OpenCode and Cursor declare 32,000.
 
 A symlink or anything else that is not a regular file is never read: it shows as
 unavailable in the injected section and does not count toward the size.
@@ -72,27 +71,27 @@ memory grows.
 
 ## When a file outgrows its budget
 
-| Files | Budget | Agent is asked to tidy |
-|-------|--------|------------------------|
-| `memory/index.md` + `memory/system/definition.md` | the provider's memory budget | at most every 30 minutes |
-| `instructions.prepend.md` | 12,000 characters | at most once a day |
+| Files | Budget |
+|-------|--------|
+| `memory/index.md` + `memory/system/definition.md` | the provider's memory budget |
+| `instructions.prepend.md` | 12,000 characters |
 
-The runner looks at the sizes after a chat reply is delivered and nothing else
-is waiting. If a budget is exceeded, it sends the agent a note as a turn of its
-own, so the user's answer never waits for upkeep. Task runs and agent-to-agent
-turns are skipped.
+Two minutes after a chat goes quiet, the runner looks at the sizes. If a budget
+is exceeded, it sends the agent a note as a turn of its own, so upkeep never
+holds up a reply. A message that arrives meanwhile is answered in its own
+thread; on OpenCode and Cursor it waits for the upkeep turn to end. Task runs
+and agent-to-agent turns do not start upkeep.
 
 - **Memory.** The agent moves detail into linked files and keeps every rule in
-  Core Memory. It asks the user only before dropping something that may still
-  matter or moving one of their rules out of Core Memory.
+  Core Memory. Anything it would have to drop stays in place until the person
+  who manages it agrees.
 - **`instructions.prepend.md`.** This is never cut. The agent moves out
   misplaced facts and exact repeats, and suggests anything else to the person
   who manages it.
 
-All sessions of an agent share these files, so they also share the interval: the
-time of the last note is the modified time of a file in
-`/workspace/agent/.context-size/`. Delete that folder to allow the next note
-right away.
+All sessions of an agent share these files, so each note goes to one session a
+day. The record is a file in `/workspace/agent/.context-size/`, and it is cleared
+once the files fit again.
 
 The code is `context-size.ts` and `context-files.ts` in
 `container/agent-runner/src/memory/`.
