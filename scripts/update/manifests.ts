@@ -41,7 +41,11 @@ export function mergeManifest(base: string, ours: string, theirs: string): strin
     const added = section(local, name).filter(([pkg]) => !known.has(pkg));
     if (added.length === 0) continue;
     if (added.some(([pkg]) => taken.has(pkg))) return undefined;
-    without[name] = Object.fromEntries(section(local, name).filter(([pkg]) => known.has(pkg)));
+    if (Object.hasOwn(ancestor, name)) {
+      without[name] = Object.fromEntries(section(local, name).filter(([pkg]) => known.has(pkg)));
+    } else {
+      delete without[name];
+    }
     // Package managers keep these sorted.
     const entries = [...section(upstream, name), ...added].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
     merged[name] = Object.fromEntries(entries);

@@ -16,6 +16,15 @@ describe('mergeManifest', () => {
     );
   });
 
+  it('keeps a dependency the install added to a list the base did not have', () => {
+    const ours = { ...base, optionalDependencies: { o: '1.0.0' } };
+    const theirs = { ...base, dependencies: { a: '^1.1.0', c: '^1.0.0' } };
+
+    expect(mergeManifest(text(base), text(ours), text(theirs))).toBe(
+      text({ ...theirs, optionalDependencies: { o: '1.0.0' } }),
+    );
+  });
+
   it('declines when the install changed anything besides adding dependencies', () => {
     const ours = { ...base, engines: { node: '>=24' }, dependencies: { a: '^1.0.0', b: '1.0.0', c: '^1.0.0' } };
     const theirs = { ...base, dependencies: { a: '^1.1.0', c: '^1.0.0' } };
