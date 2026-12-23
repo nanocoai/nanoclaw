@@ -68,6 +68,14 @@ describe('resolveGroupTimezone', () => {
     expect(await resolveSessionTimezone(ctx)).toEqual({ timezone: TIMEZONE, source: 'install' });
   });
 
+  it('keeps stored offsets returned by the resolver for group and install clocks', async () => {
+    for (const source of ['group', 'install'] as const) {
+      const clock = { timezone: '+02:00', source };
+      registerSessionTimezoneResolver(async () => clock);
+      expect(await resolveSessionTimezone({ agentGroupId: GROUP.id })).toEqual(clock);
+    }
+  });
+
   it('falls back to the group or install clock when the resolver throws', async () => {
     const ctx = { agentGroupId: GROUP.id };
     registerSessionTimezoneResolver(async () => {

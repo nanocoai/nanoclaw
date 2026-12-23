@@ -206,14 +206,30 @@ describe('timestamp formatting', () => {
 });
 
 describe('task timestamps', () => {
+  it.each([
+    ['america/new_york', 'America/New_York'],
+    ['+02:00', '+02:00'],
+  ])('displays the saved task clock for %s', (saved, timezone) => {
+    const timestamp = '2026-01-05T12:00:00.000Z';
+    insertMessage('t1', 'task', { prompt: 'brief', scheduleTimezone: saved }, { timestamp });
+    expect(formatMessages(getPendingMessages())).toContain(
+      `<task timezone="${timezone}" time="${formatLocalTime(timestamp, timezone)}"`,
+    );
+  });
+
   it('shows the scheduled time and current date in the pinned zone across midnight', () => {
     try {
       setSessionTimezone('UTC', 'group');
       setSystemTime(new Date('2024-01-01T23:05:00Z'));
-      insertMessage('t1', 'task', { prompt: 'brief', scheduleTimezone: 'Asia/Tokyo' }, {
-        timestamp: '2024-01-01T12:00:00Z',
-        processAfter: '2024-01-01T23:00:00Z',
-      });
+      insertMessage(
+        't1',
+        'task',
+        { prompt: 'brief', scheduleTimezone: 'Asia/Tokyo' },
+        {
+          timestamp: '2024-01-01T12:00:00Z',
+          processAfter: '2024-01-01T23:00:00Z',
+        },
+      );
       const result = formatMessages(getPendingMessages());
       expect(result).toStartWith('<context timezone="UTC" />');
       expect(result).toContain('<task timezone="Asia/Tokyo" ');
@@ -307,9 +323,7 @@ describe('stripInternalTags', () => {
   });
 
   it('strips multi-line internal tags', () => {
-    expect(stripInternalTags('hello <internal>\nsecret\nstuff\n</internal> world')).toBe(
-      'hello  world',
-    );
+    expect(stripInternalTags('hello <internal>\nsecret\nstuff\n</internal> world')).toBe('hello  world');
   });
 
   it('strips multiple internal tag blocks', () => {
@@ -325,9 +339,7 @@ describe('stripInternalTags', () => {
   });
 
   it('preserves content that surrounds internal tags', () => {
-    expect(stripInternalTags('<internal>thinking</internal>The answer is 42')).toBe(
-      'The answer is 42',
-    );
+    expect(stripInternalTags('<internal>thinking</internal>The answer is 42')).toBe('The answer is 42');
   });
 });
 

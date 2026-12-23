@@ -142,14 +142,18 @@ function composeWithFolder(folder: string) {
 }
 
 describe('composeSessionSpec', () => {
-  it('keeps a working clock for unknown sessions and only marks those sessions as unknown', () => {
+  it('always sends the clock and its source, including the fallback for unknown sessions', () => {
     const config = { ...containerConfig, timezone: 'Asia/Tokyo' };
     const env = (sessionTimezone?: ResolvedSessionTimezone) =>
       compose({ containerConfig: config, sessionTimezone }).containers[0].env;
-    expect(env().TZ).toBe('Asia/Tokyo');
-    const known = env({ timezone: 'Europe/Lisbon', source: 'session' });
-    expect(known.TZ).toBe('Europe/Lisbon');
-    expect(known).not.toHaveProperty('NANOCLAW_TIMEZONE_SOURCE');
+    expect(compose().containers[0].env).toMatchObject({ TZ: TIMEZONE, NANOCLAW_TIMEZONE_SOURCE: 'install' });
+    expect(env()).toMatchObject({ TZ: 'Asia/Tokyo', NANOCLAW_TIMEZONE_SOURCE: 'group' });
+    for (const source of ['session', 'group', 'install'] as const) {
+      expect(env({ timezone: 'Europe/Lisbon', source })).toMatchObject({
+        TZ: 'Europe/Lisbon',
+        NANOCLAW_TIMEZONE_SOURCE: source,
+      });
+    }
     expect(env({ timezone: null, source: 'unknown' })).toMatchObject({
       TZ: TIMEZONE,
       NANOCLAW_TIMEZONE_SOURCE: 'unknown',

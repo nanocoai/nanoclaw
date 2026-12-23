@@ -336,7 +336,7 @@ CREATE TABLE container_configs (
 
 `timezone` overrides the install timezone for one group. Set it with `ncl groups create --timezone <IANA>` or `ncl groups config update --timezone <IANA>`. An empty string clears the override. Run logs and tasks without a saved timezone follow the group setting. A task's own `scheduleTimezone` lives in its message content.
 
-At spawn, `resolveSessionTimezone` in `src/container-config.ts` checks the session resolver before the group and install defaults. The result sets the container's `TZ`. An explicitly unknown session uses the install clock and sets `NANOCLAW_TIMEZONE_SOURCE=unknown`.
+At spawn, `resolveSessionTimezone` in `src/container-config.ts` checks the session resolver before the group and install defaults. The host always passes `NANOCLAW_TIMEZONE_SOURCE` alongside `TZ`. An explicitly unknown session uses the install clock with source `unknown`.
 
 - **Readers:** `src/container-config.ts`, `src/container-runner.ts`, `src/cli/dispatch.ts` (scope enforcement), `src/project-doc-compose.ts`
 - **Writers:** `src/db/container-configs.ts`, `src/modules/self-mod/apply.ts`, `src/backfill-container-configs.ts`

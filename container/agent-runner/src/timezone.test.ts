@@ -20,6 +20,15 @@ it('switches the clock for the runner and its children, then restores the enviro
     process.env.NANOCLAW_TIMEZONE_SOURCE = 'unknown';
     expect(getTimezone()).toBe('UTC');
     expect(getTimezoneSource()).toBe('unknown');
+    for (const known of ['group', 'install'] as const) {
+      setSessionTimezone('+02:00', known);
+      expect(getTimezone()).toBe('+02:00');
+      expect(getTimezoneSource()).toBe(known);
+      expect(process.env.NANOCLAW_TIMEZONE_SOURCE).toBe(known);
+      setSessionTimezone(null);
+      expect(getTimezone()).toBe('UTC');
+      expect(getTimezoneSource()).toBe('unknown');
+    }
     setSessionTimezone('Asia/Tokyo', 'session');
     expect(getTimezone()).toBe('Asia/Tokyo');
     expect(getTimezoneSource()).toBe('session');
@@ -119,6 +128,34 @@ describe('formatLocalTime', () => {
     // Should format as UTC (noon UTC = 12:00 PM)
     expect(result).toContain('12:00');
     expect(result).toContain('PM');
+  });
+});
+
+describe('isIanaTimezone', () => {
+  it('accepts supported names and exact-case aliases', () => {
+    const aliases = `UTC Etc/UTC GMT Etc/GMT Etc/GMT+12 Etc/GMT-14 America/Port-au-Prince
+      US/Eastern US/Central US/Mountain US/Pacific US/Alaska US/Hawaii US/Arizona
+      Europe/Kyiv Europe/Kiev Asia/Kolkata Asia/Calcutta Asia/Ho_Chi_Minh Asia/Saigon
+      America/Argentina/Buenos_Aires America/Buenos_Aires Canada/Eastern Canada/Central Canada/Mountain Canada/Pacific
+      Africa/Asmera America/Catamarca America/Coral_Harbour America/Cordoba America/Godthab
+      America/Indianapolis America/Jujuy America/Louisville America/Mendoza Asia/Katmandu Asia/Rangoon
+      Atlantic/Faeroe Pacific/Enderbury Pacific/Ponape Pacific/Truk`;
+    expect(
+      [...Intl.supportedValuesOf('timeZone'), ...aliases.split(/\s+/)].filter((tz) => !isIanaTimezone(tz)),
+    ).toEqual([]);
+  });
+
+  it('rejects case changes and raw offsets for new clocks', () => {
+    const invalid = `us/pacific Us/Pacific US/pacific gmt etc/utc ETC/UTC asia/kolkata europe/kyiv
+      America/New_york America/Argentina/buenos_aires +02:00`;
+    expect(invalid.split(/\s+/).filter(isIanaTimezone)).toEqual([]);
+  });
+
+  it('repairs saved names and keeps offsets on read', () => {
+    expect(resolveTimezone('america/new_york')).toBe('America/New_York');
+    expect(['Asia/Kolkata', 'Asia/Calcutta']).toContain(resolveTimezone('asia/kolkata'));
+    expect(['US/Pacific', 'America/Los_Angeles']).toContain(resolveTimezone('us/pacific'));
+    expect(resolveTimezone('+02:00')).toBe('+02:00');
   });
 });
 

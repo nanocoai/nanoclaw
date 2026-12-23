@@ -1,24 +1,39 @@
-const lowercaseSegment = /(^|\/)[a-z]/;
+// Linux TZ is case-sensitive. Intl accepts wrong-case input and lists only one spelling of some zones.
+const aliases = `UTC Etc/UTC GMT Etc/GMT
+  US/Eastern US/Central US/Mountain US/Pacific US/Alaska US/Hawaii US/Arizona
+  Canada/Eastern Canada/Central Canada/Mountain Canada/Pacific
+  Europe/Kyiv Europe/Kiev Asia/Kolkata Asia/Calcutta Asia/Ho_Chi_Minh Asia/Saigon
+  America/Argentina/Buenos_Aires America/Buenos_Aires America/Argentina/Cordoba America/Argentina/Jujuy
+  America/Argentina/Catamarca America/Argentina/Mendoza America/Atikokan America/Nuuk
+  America/Kentucky/Louisville America/Indiana/Indianapolis Africa/Asmara Atlantic/Faroe
+  Asia/Kathmandu Asia/Yangon Pacific/Chuuk Pacific/Pohnpei Pacific/Kanton
+  Africa/Asmera America/Catamarca America/Coral_Harbour America/Cordoba America/Godthab
+  America/Indianapolis America/Jujuy America/Louisville America/Mendoza Asia/Katmandu Asia/Rangoon
+  Atlantic/Faeroe Pacific/Enderbury Pacific/Ponape Pacific/Truk`;
+const namedZones = new Set([...Intl.supportedValuesOf('timeZone'), ...aliases.split(/\s+/)]);
+// Bun lists these named zones, while Node omits them.
+for (let hour = 1; hour <= 14; hour++) {
+  namedZones.add(`Etc/GMT-${hour}`);
+  if (hour <= 12) namedZones.add(`Etc/GMT+${hour}`);
+}
 
-// Repair case on read without renaming correctly spelled aliases like US/Pacific.
-export function normalizeStoredTimezone(tz: string | null | undefined): string | undefined {
-  if (!tz) return undefined;
+export function isIanaTimezone(value: unknown): value is string {
+  return typeof value === 'string' && namedZones.has(value);
+}
+
+// Keep exact aliases intact. Older settings and tasks may have different casing or a numeric offset.
+export function normalizeStoredTimezone(tz: unknown): string | undefined {
+  if (typeof tz !== 'string' || !tz) return undefined;
+  if (namedZones.has(tz)) return tz;
   try {
-    const resolved = Intl.DateTimeFormat(undefined, { timeZone: tz }).resolvedOptions().timeZone;
-    return lowercaseSegment.test(tz) || resolved.toLowerCase() === tz.toLowerCase() ? resolved : tz;
+    return Intl.DateTimeFormat(undefined, { timeZone: tz }).resolvedOptions().timeZone;
   } catch {
     return undefined;
   }
 }
 
-// Linux TZ is case-sensitive. Intl may resolve a lowercase alias to a different name.
 export function isValidTimezone(tz: string): boolean {
-  return !lowercaseSegment.test(tz) && normalizeStoredTimezone(tz) === tz;
-}
-
-// Intl also accepts numeric offsets. A task or session needs a named zone.
-export function isIanaTimezone(value: unknown): value is string {
-  return typeof value === 'string' && !/^[+-]/.test(value) && isValidTimezone(value);
+  return !!tz && normalizeStoredTimezone(tz) === tz;
 }
 
 /**

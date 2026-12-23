@@ -170,6 +170,48 @@ describe('tasks CLI resource', () => {
     });
   });
 
+  it('keeps the group clock when a form repeats the same cron and pins the session when the cron changes', async () => {
+    const recurrence = '0 9 * * *';
+    const created = await task('create', { prompt: 'digest', recurrence });
+    expect(created).toMatchObject({
+      ok: true,
+      data: { timezone: 'UTC', process_after: expect.stringContaining('T09:00:00') },
+    });
+    if (!created.ok) return;
+    const { series_id: id, process_after } = created.data as { series_id: string; process_after: string };
+    registerSessionTimezoneResolver(async () => ({ timezone: 'Asia/Tokyo', source: 'session' }));
+    expect(await task('update', { id, prompt: 'edited', recurrence })).toMatchObject({ ok: true });
+    expect(await task('get', { id })).toMatchObject({ data: { prompt: 'edited', timezone: 'UTC', process_after } });
+    expect(await task('update', { id, recurrence: '0 10 * * *' })).toMatchObject({ ok: true });
+    expect(await task('get', { id })).toMatchObject({
+      data: {
+        timezone: 'Asia/Tokyo',
+        process_after: expect.stringContaining('T01:00:00'),
+        next_run_local: expect.stringContaining('10:00'),
+      },
+    });
+  });
+
+  it.each([
+    ['america/new_york', 'America/New_York', /T1[34]:00:00/],
+    ['+02:00', '+02:00', /T07:00:00/],
+  ] as const)('displays and re-arms a saved 9am task in %s', async (saved, timezone, utcTime) => {
+    const created = await task('create', { prompt: 'digest', recurrence: '0 9 * * *' });
+    expect(created.ok).toBe(true);
+    if (!created.ok) return;
+    const { series_id: id, session_id } = created.data as { series_id: string; session_id: string };
+    const db = new Database(inboundDbPath('ag-1', session_id));
+    db.prepare(
+      "UPDATE messages_in SET content = json_set(content, '$.scheduleTimezone', ?), status = 'completed' WHERE id = ?",
+    ).run(saved, id);
+    db.close();
+    const session = (await getSession(session_id))!;
+    await withMailboxSession('ag-1', session_id, (mailbox) => handleRecurrence(mailbox, session));
+    expect(await task('list', {})).toMatchObject({
+      data: [{ timezone, next_run: expect.stringMatching(utcTime), next_run_local: expect.stringContaining('9:00') }],
+    });
+  });
+
   it('moves the next run for a timezone or cron change and respects an explicit time', async () => {
     registerSessionTimezoneResolver(async () => ({ timezone: null, source: 'unknown' }));
     const created = await task('create', { prompt: 'digest', recurrence: '0 9 * * *', timezone: 'UTC' });

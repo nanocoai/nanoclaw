@@ -1,4 +1,4 @@
-import { isIanaTimezone } from '../../timezone.js';
+import { normalizeStoredTimezone } from '../../timezone.js';
 
 export interface TaskContent {
   prompt: string;
@@ -15,10 +15,11 @@ export interface TaskContent {
 export function parseTaskContent(raw: string): TaskContent {
   try {
     const parsed = JSON.parse(raw) as Record<string, unknown>;
+    const scheduleTimezone = normalizeStoredTimezone(parsed.scheduleTimezone);
     return {
       prompt: typeof parsed.prompt === 'string' ? parsed.prompt : '',
       script: typeof parsed.script === 'string' ? parsed.script : null,
-      ...(isIanaTimezone(parsed.scheduleTimezone) && { scheduleTimezone: parsed.scheduleTimezone }),
+      ...(scheduleTimezone && { scheduleTimezone }),
       originSessionId: typeof parsed.originSessionId === 'string' ? parsed.originSessionId : null,
       originThreadId: typeof parsed.originThreadId === 'string' ? parsed.originThreadId : null,
       originMessagingGroupId: typeof parsed.originMessagingGroupId === 'string' ? parsed.originMessagingGroupId : null,

@@ -310,6 +310,10 @@ export async function resolveSessionTimezone(ctx: SessionTimezoneContext): Promi
     });
   }
   if (result) {
+    if (result.source === 'group' || result.source === 'install') {
+      const timezone = normalizeStoredTimezone(result.timezone);
+      if (timezone) return { timezone, source: result.source };
+    }
     if (isIanaTimezone(result.timezone) || (result.source === 'unknown' && result.timezone === null)) return result;
     log.warn('Ignoring invalid session timezone', { agentGroupId: ctx.agentGroupId, sessionId: ctx.sessionId });
   }

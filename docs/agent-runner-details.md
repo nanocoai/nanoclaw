@@ -857,7 +857,7 @@ reloading it). `isSessionInvalid` clears a continuation whose resume still fails
 The agent-runner receives configuration via:
 
 - **`container.json`:** The provider name, model, assistant name, MCP servers, and other NanoClaw config are read from `/workspace/agent/container.json` (materialized by the host from the `container_configs` table), not from environment variables. See `container/agent-runner/src/config.ts`.
-- **Environment variables:** provider-specific vars only (API keys, model overrides), `TZ`.
+- **Environment variables:** Alongside provider-specific variables, the host always sends `TZ` and `NANOCLAW_TIMEZONE_SOURCE` together so a reused runner can replace both. An unknown session uses the install clock with source `unknown`.
 - **Fixed mount paths:** Host-written `inbound.db` (read-only) at `/workspace/inbound.db` and container-owned `outbound.db` at `/workspace/outbound.db`. Agent group folder at `/workspace/agent/`. The project document is a single composed file at `/workspace/agent/CLAUDE.md`.
 
 The agent-runner reads config, creates the provider, and enters the poll loop. No stdin, no initial prompt — messages are already in the session DB.

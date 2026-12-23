@@ -372,8 +372,8 @@ async function updateTaskCommand(args: Record<string, unknown>, ctx: CallerConte
   const script = normalizeNullableString(args.script);
 
   if (script !== undefined) update.script = script;
-  const changesSchedule = args.process_after !== undefined || recurrence !== undefined || args.timezone !== undefined;
-  if (!changesSchedule && !Object.keys(update).length) throw new Error('nothing to update');
+  const hasScheduleArgs = args.process_after !== undefined || recurrence !== undefined || args.timezone !== undefined;
+  if (!hasScheduleArgs && !Object.keys(update).length) throw new Error('nothing to update');
 
   let touched = 0;
   let saved;
@@ -385,14 +385,15 @@ async function updateTaskCommand(args: Record<string, unknown>, ctx: CallerConte
     const changes = { ...update };
     const group = session.agent_group_id;
     const currentZone = content.scheduleTimezone ?? (await resolveGroupTimezone(group));
-    const { timezone, scheduleTimezone } = changesSchedule
-      ? await taskTimezone(group, ctx, args, recurrence, content.scheduleTimezone)
-      : { timezone: currentZone };
+    const recurrenceChanged = recurrence !== undefined && recurrence !== row.recurrence;
+    const changesSeries = args.timezone !== undefined || recurrenceChanged;
+    const { timezone, scheduleTimezone } =
+      changesSeries || args.process_after !== undefined
+        ? await taskTimezone(group, ctx, args, recurrence, content.scheduleTimezone)
+        : { timezone: currentZone };
 
     // A one-off next-run edit uses the caller's clock without pinning the series.
-    if (scheduleTimezone && (args.timezone !== undefined || recurrence !== undefined)) {
-      changes.scheduleTimezone = scheduleTimezone;
-    }
+    if (changesSeries && scheduleTimezone) changes.scheduleTimezone = scheduleTimezone;
     if (recurrence !== undefined) {
       validateRecurrence(recurrence, timezone);
       const scriptAfter = script !== undefined ? script : content.script;
@@ -405,8 +406,7 @@ async function updateTaskCommand(args: Record<string, unknown>, ctx: CallerConte
       changes.recurrence = recurrence;
     }
     const cron = recurrence === undefined ? row.recurrence : recurrence;
-    const recurrenceChanged = recurrence !== undefined && recurrence !== row.recurrence;
-    const timezoneChanged = args.timezone !== undefined && timezone !== currentZone;
+    const timezoneChanged = changes.scheduleTimezone !== undefined && timezone !== currentZone;
     if (args.process_after !== undefined) {
       changes.processAfter = parseProcessAfter(args.process_after, timezone);
     } else if (cron && (recurrenceChanged || timezoneChanged)) {

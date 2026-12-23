@@ -104,7 +104,7 @@ Add an `ollama` entry alongside `nanoclaw`:
 
 ### Forward host env vars into the container
 
-The container receives `TZ` and OneCLI networking vars by default; any other host env
+The container receives `TZ`, `NANOCLAW_TIMEZONE_SOURCE` and OneCLI networking vars by default. Any other host env
 var the MCP subprocess needs must be forwarded explicitly. The forwarding logic lives in
 the copied `src/ollama-env.ts` (`ollamaEnv()`) — `OLLAMA_HOST` (the daemon base URL)
 and `OLLAMA_ADMIN_TOOLS` (the library-management opt-in flag). Both are configuration, not
@@ -118,13 +118,13 @@ Import it in `src/container-runner.ts` (alongside the other local imports):
 import { ollamaEnv } from './ollama-env.js';
 ```
 
-Then, in `composeSessionSpec`, find the `env` literal (the `TZ` line) and spread the helper right after it:
+In `composeSessionSpec`, spread the helper after `NANOCLAW_TIMEZONE_SOURCE` in the `env` literal.
 
 ```ts
   const env: Record<string, string> = {
     TZ: (sessionTimezone ? sessionTimezone.timezone : containerConfig.timezone) ?? TIMEZONE,
+    NANOCLAW_TIMEZONE_SOURCE: sessionTimezone?.source ?? (containerConfig.timezone ? 'group' : 'install'),
     ...ollamaEnv(),
-    ...(sessionTimezone?.source === 'unknown' && { NANOCLAW_TIMEZONE_SOURCE: 'unknown' }),
     ...mailboxEnvironment,
   };
 ```

@@ -1448,7 +1448,7 @@ export function composeSessionSpec(input: ComposeSessionSpecInput): SessionSpec 
   const { sessionTimezone } = input;
   const env: Record<string, string> = {
     TZ: (sessionTimezone ? sessionTimezone.timezone : containerConfig.timezone) ?? TIMEZONE,
-    ...(sessionTimezone?.source === 'unknown' && { NANOCLAW_TIMEZONE_SOURCE: 'unknown' }),
+    NANOCLAW_TIMEZONE_SOURCE: sessionTimezone?.source ?? (containerConfig.timezone ? 'group' : 'install'),
     ...mailboxEnvironment,
   };
   // The contributed lane (ContainerSpec.contributedEnv): registry-sourced env,

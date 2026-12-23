@@ -1,6 +1,12 @@
 import { findByRouting } from './destinations.js';
 import type { MessageInRow } from './db/messages-in.js';
-import { formatLocalTime, formatLocalStamp, getTimezone, getTimezoneSource, isIanaTimezone } from './timezone.js';
+import {
+  formatLocalTime,
+  formatLocalStamp,
+  getTimezone,
+  getTimezoneSource,
+  normalizeStoredTimezone,
+} from './timezone.js';
 import './providers/index.js';
 import './provider-contracts/index.js';
 import { getProviderRuntimeContract } from './providers/provider-registry.js';
@@ -347,7 +353,7 @@ function originAttr(msg: MessageInRow): string {
 function formatTaskMessage(msg: MessageInRow): string {
   const content = parseContent(msg.content);
   const from = originAttr(msg);
-  const pinned = isIanaTimezone(content.scheduleTimezone) ? content.scheduleTimezone : null;
+  const pinned = normalizeStoredTimezone(content.scheduleTimezone);
   const timezone = pinned ?? getTimezone();
   const zoneAttr = pinned ? ` timezone="${escapeXml(pinned)}"` : '';
   const time = formatLocalTime(msg.process_after ?? msg.timestamp, timezone);
