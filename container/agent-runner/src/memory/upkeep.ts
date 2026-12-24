@@ -75,7 +75,7 @@ function memoryPrompt(index: number, definition: number, budget: number): string
 
 ${MEMORY_INDEX_FILE} (${fmt(index)} characters) and ${MEMORY_DEFINITION_FILE} (${fmt(definition)}) load at every startup and after every compaction. Together they are over the ${fmt(budget)} that fit, so part of them is cut and you start without it.
 
-Reorganize them so they fit with some room to grow and nothing is lost. Core Memory keeps who the user is and every rule or hard limit that applies across conversations, worded as briefly as you can. Everything else moves to the linked page it belongs to, with a line in the index that says when to open it. Save the linked pages first, then the shorter file. Your other conversations share these files and may be using them now, so read them again right before you edit.
+Reorganize them so they fit with some room to grow and nothing is lost. Core Memory keeps who the user is and every rule or hard limit that applies across conversations. Word them briefly without changing how strict they are or who they cover, and keep the original wording on a linked page. Everything else moves to the linked page it belongs to, with a line in the index that says when to open it. Save the linked pages first, then the shorter file. Your other conversations share these files and may be using them now, so read them again right before you edit.
 
 This is routine upkeep, so it needs no message. If fitting would mean dropping something that may still matter, or moving a rule out of Core Memory, leave it in place, ask the person who manages you, and note in memory that you asked, so you ask only once. If you cannot tell which chat is theirs, leave yourself a line in memory to raise it when you next talk to them.`;
 }
