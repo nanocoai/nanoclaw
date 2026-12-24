@@ -35,6 +35,7 @@ import type { ContainerConfig } from './container-config.js';
 import { buildMounts, toMountSpecs } from './container-runner.js';
 import { mountPolicy } from './drivers/index.js';
 import { GROUP_FOLDER_LABEL, validateSpec, type SessionSpec } from './drivers/types.js';
+import { projectDocHostPath } from './project-doc-compose.js';
 import type { AgentGroup, Session } from './types.js';
 
 const GROUP_ID = 'ag-mount-composition';
@@ -53,19 +54,22 @@ const containerConfig = {
 const groupDir = path.resolve(GROUPS_DIR, FOLDER);
 const sessionDir = path.join(DATA_DIR, 'v2-sessions', GROUP_ID, SESSION_ID);
 const claudeShared = path.join(DATA_DIR, 'v2-sessions', GROUP_ID, '.claude-shared');
+const projectDocPath = projectDocHostPath(GROUP_ID, 'CLAUDE.md');
 
 /** Every optional mount is created, so the case covers the widest mount list. */
 beforeAll(() => {
   fs.mkdirSync(sessionDir, { recursive: true });
   fs.mkdirSync(claudeShared, { recursive: true });
   fs.mkdirSync(path.join(groupDir, 'plugins'), { recursive: true });
+  fs.mkdirSync(path.dirname(projectDocPath), { recursive: true });
   fs.writeFileSync(path.join(groupDir, 'container.json'), '{}');
-  fs.writeFileSync(path.join(groupDir, 'CLAUDE.md'), '# composed\n');
+  fs.writeFileSync(projectDocPath, '# composed\n');
 });
 
 afterAll(() => {
   fs.rmSync(groupDir, { recursive: true, force: true });
   fs.rmSync(path.join(DATA_DIR, 'v2-sessions', GROUP_ID), { recursive: true, force: true });
+  fs.rmSync(path.join(DATA_DIR, 'v2-project-docs', GROUP_ID), { recursive: true, force: true });
 });
 
 async function composedMounts() {
@@ -117,10 +121,37 @@ describe('buildMounts against the policy the drivers enforce', () => {
     const specs = toMountSpecs(await composedMounts(), GROUP_ID);
     for (const mount of specs.filter((m) => m.class === 'group-state')) {
       expect(mount.groupScope).toBe(GROUP_ID);
-      // Pinned to this group's subtrees, under one root or the other.
+      // Pinned to this group's subtrees, under one root or another.
       const underGroup = mount.hostPath.startsWith(`${groupDir}/`) || mount.hostPath === groupDir;
       const underSessions = mount.hostPath.startsWith(path.join(DATA_DIR, 'v2-sessions', GROUP_ID));
-      expect(underGroup || underSessions).toBe(true);
+      const underProjectDocs =
+        mount.mode === 'ro' && mount.hostPath.startsWith(`${path.join(DATA_DIR, 'v2-project-docs', GROUP_ID)}/`);
+      expect(underGroup || underSessions || underProjectDocs).toBe(true);
+    }
+  });
+
+  it('mounts the composed project document read-only from the host-only directory', async () => {
+    const mounts = await composedMounts();
+    const doc = mounts.find((m) => m.containerPath === '/workspace/agent/CLAUDE.md');
+    expect(doc).toMatchObject({
+      hostPath: projectDocPath,
+      readonly: true,
+      mountClass: 'group-state',
+      scope: GROUP_ID,
+    });
+  });
+
+  it('refuses a symlinked composed project document source', async () => {
+    const secret = path.join(DATA_DIR, `secret-${GROUP_ID}.txt`);
+    fs.writeFileSync(secret, 'HOST SECRET');
+    fs.rmSync(projectDocPath, { force: true });
+    fs.symlinkSync(secret, projectDocPath);
+    try {
+      await expect(composedMounts()).rejects.toThrow(/non-regular file/);
+    } finally {
+      fs.rmSync(projectDocPath, { force: true });
+      fs.writeFileSync(projectDocPath, '# composed\n');
+      fs.rmSync(secret, { force: true });
     }
   });
 
@@ -212,5 +243,23 @@ describe('buildMounts against the policy the drivers enforce', () => {
       groupScope: GROUP_ID,
     });
     expect(() => validateSpec(spec, mountPolicy())).toThrow(/denied-by-policy/);
+  });
+
+  it('refuses a writable or cross-group host-only project document mount', async () => {
+    const rwSpec = specFrom(await composedMounts());
+    rwSpec.containers[0].mounts = rwSpec.containers[0].mounts.map((m) =>
+      m.containerPath === '/workspace/agent/CLAUDE.md' ? { ...m, mode: 'rw' as const } : m,
+    );
+    expect(() => validateSpec(rwSpec, mountPolicy())).toThrow(/denied-by-policy/);
+
+    const otherGroupSpec = specFrom(await composedMounts());
+    otherGroupSpec.containers[0].mounts.push({
+      class: 'group-state',
+      hostPath: projectDocHostPath('ag-someone-else', 'CLAUDE.md'),
+      containerPath: '/workspace/agent/other-doc.md',
+      mode: 'ro',
+      groupScope: GROUP_ID,
+    });
+    expect(() => validateSpec(otherGroupSpec, mountPolicy())).toThrow(/denied-by-policy/);
   });
 });

@@ -30,7 +30,13 @@ vi.mock('../log.js', () => ({
 // `constants` stays real: anchored-dir reads open flags at load time.
 vi.mock('fs', async (importOriginal) => {
   const actual = await importOriginal<typeof import('fs')>();
-  return { default: { constants: actual.constants, existsSync: vi.fn(() => true) } };
+  return {
+    default: {
+      constants: actual.constants,
+      existsSync: vi.fn(() => true),
+      lstatSync: vi.fn(() => ({ isSymbolicLink: () => false })),
+    },
+  };
 });
 
 import fs from 'fs';
@@ -243,9 +249,28 @@ describe('spec realization', () => {
   });
 
   it('refuses to invent a missing mount source — Docker would mount a fresh empty directory', async () => {
-    vi.mocked(fs.existsSync).mockReturnValueOnce(false);
+    vi.mocked(fs.lstatSync).mockImplementationOnce(() => {
+      throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
+    });
     await expect(driver().prepare(fixtureSpec())).rejects.toMatchObject({ kind: 'spec-invalid', retryable: false });
     expect(cli.callMatching(/^create /)).toBeUndefined();
+  });
+
+  it('refuses a symlinked group-state mount source before creating the container', async () => {
+    vi.mocked(fs.lstatSync).mockReturnValueOnce({ isSymbolicLink: () => true } as fs.Stats);
+    await expect(driver().prepare(fixtureSpec())).rejects.toMatchObject({ kind: 'denied-by-policy', retryable: false });
+    expect(cli.callMatching(/^create /)).toBeUndefined();
+  });
+
+  it('still accepts a valid symlinked install-surface mount source', async () => {
+    vi.mocked(fs.lstatSync).mockImplementation(
+      (p) => ({ isSymbolicLink: () => String(p) === '/install/container/CLAUDE.md' }) as fs.Stats,
+    );
+    try {
+      await expect(driver().prepare(fixtureSpec())).resolves.toBeDefined();
+    } finally {
+      vi.mocked(fs.lstatSync).mockImplementation(() => ({ isSymbolicLink: () => false }) as fs.Stats);
+    }
   });
 });
 

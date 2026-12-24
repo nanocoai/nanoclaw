@@ -670,6 +670,16 @@ function mountAllowed(mount: MountSpec, spec: SessionSpec, policy: MountPolicy):
     case 'group-state': {
       if (mount.groupScope !== spec.key.agentGroupId) return false;
       if (underRoot(mount.hostPath, `${policy.dataRoot}/v2-sessions/${mount.groupScope}`)) return true;
+      const projectDocsPrefix = `${policy.dataRoot}/v2-project-docs/${mount.groupScope}/`;
+      if (
+        mount.mode === 'ro' &&
+        mount.groupScope.length > 0 &&
+        !/[\\/\0]/.test(mount.groupScope) &&
+        mount.hostPath.startsWith(projectDocsPrefix) &&
+        !/[\\/\0]/.test(mount.hostPath.slice(projectDocsPrefix.length))
+      ) {
+        return true;
+      }
       if (underRoot(mount.hostPath, policy.groupsRoot)) {
         // The groups root holds EVERY group's folder, so "under groupsRoot"
         // alone would grant a session any group's state — `groupScope` cannot

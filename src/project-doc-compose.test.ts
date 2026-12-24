@@ -5,6 +5,11 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 const TEST_ROOT = '/tmp/nanoclaw-project-doc-compose-test';
 const REPO_ROOT = process.cwd();
 
+vi.mock('./config.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('./config.js')>()),
+  DATA_DIR: '/tmp/nanoclaw-project-doc-compose-test/data',
+}));
+
 vi.mock('./log.js', () => ({
   log: { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn(), fatal: vi.fn() },
 }));
@@ -22,6 +27,7 @@ import {
   composeGroupProjectDoc,
   DEFAULT_PROJECT_DOC,
   MEMORY_NOTE_PLACEHOLDER,
+  projectDocHostPath,
   renderBaseInstructions,
   type ProjectDocSpec,
 } from './project-doc-compose.js';
@@ -53,7 +59,7 @@ function writePersona(folder: string, text: string): void {
 
 async function compose(ag: AgentGroup, spec: ProjectDocSpec = CLAUDE_SPEC): Promise<string> {
   await composeGroupProjectDoc(ag, groupDirOf(ag.folder), spec);
-  return fs.readFileSync(path.join(groupDirOf(ag.folder), spec.fileName), 'utf-8');
+  return fs.readFileSync(projectDocHostPath(ag.id, spec.fileName), 'utf-8');
 }
 
 beforeEach(async () => {
@@ -186,7 +192,83 @@ describe('composeGroupProjectDoc temp-file safety', () => {
     await compose(ag);
 
     expect(fs.readdirSync(groupDirOf(ag.folder)).filter((f) => f.includes('.tmp-'))).toEqual([]);
+    const hostDir = path.dirname(projectDocHostPath(ag.id, 'CLAUDE.md'));
+    expect(fs.readdirSync(hostDir).filter((f) => f.includes('.tmp-'))).toEqual([]);
   });
+
+  it('writes to the host-only directory and ignores a symlink planted at groups/<folder>/CLAUDE.md', async () => {
+    const ag = await seed('ag-host-only', 'host-only-group');
+    const victim = path.join(TEST_ROOT, 'host-secret.txt');
+    fs.writeFileSync(victim, 'HOST SECRET');
+    const groupDoc = path.join(groupDirOf(ag.folder), 'CLAUDE.md');
+    fs.symlinkSync(victim, groupDoc);
+
+    const doc = await compose(ag);
+    const hostDoc = projectDocHostPath(ag.id, 'CLAUDE.md');
+
+    expect(doc).toContain('# NanoClaw Runtime Contract');
+    expect(fs.lstatSync(hostDoc).isFile()).toBe(true);
+    expect(fs.lstatSync(hostDoc).isSymbolicLink()).toBe(false);
+    expect(fs.lstatSync(groupDoc).isSymbolicLink()).toBe(true);
+    expect(fs.readFileSync(victim, 'utf-8')).toBe('HOST SECRET');
+    if (process.platform !== 'win32') {
+      expect(fs.statSync(hostDoc).mode & 0o777).toBe(0o644);
+      expect(fs.statSync(path.dirname(hostDoc)).mode & 0o777).toBe(0o755);
+    }
+  });
+
+  it('refuses a symlink pre-planted at the host-only project document path', async () => {
+    const ag = await seed('ag-host-link', 'host-link-group');
+    const victim = path.join(TEST_ROOT, 'host-victim.txt');
+    fs.writeFileSync(victim, 'UNTOUCHED');
+    const hostDoc = projectDocHostPath(ag.id, 'CLAUDE.md');
+    fs.mkdirSync(path.dirname(hostDoc), { recursive: true });
+    fs.symlinkSync(victim, hostDoc);
+
+    await expect(composeGroupProjectDoc(ag, groupDirOf(ag.folder), CLAUDE_SPEC)).rejects.toThrow(
+      /non-regular project document path/,
+    );
+    expect(fs.readFileSync(victim, 'utf-8')).toBe('UNTOUCHED');
+    expect(fs.lstatSync(hostDoc).isSymbolicLink()).toBe(true);
+  });
+
+  it('refuses a symlinked host-only group directory', async () => {
+    const ag = await seed('ag-host-dir-link', 'host-dir-link-group');
+    const outside = path.join(TEST_ROOT, 'outside-dir');
+    fs.mkdirSync(outside, { recursive: true });
+    const hostDir = path.dirname(projectDocHostPath(ag.id, 'CLAUDE.md'));
+    fs.mkdirSync(path.dirname(hostDir), { recursive: true });
+    fs.symlinkSync(outside, hostDir);
+
+    await expect(composeGroupProjectDoc(ag, groupDirOf(ag.folder), CLAUDE_SPEC)).rejects.toThrow(
+      /not a real directory/,
+    );
+    expect(fs.readdirSync(outside)).toEqual([]);
+  });
+
+  it.each(['', '.', '..', '../evil.md', 'a/b.md', 'a\\b.md', 'bad\0.md'])(
+    'rejects unsafe project document file name %j',
+    async (fileName) => {
+      const ag = await seed('ag-bad-name', 'bad-name-group');
+
+      expect(() => projectDocHostPath(ag.id, fileName)).toThrow(/Unsafe project document file name/);
+      await expect(composeGroupProjectDoc(ag, groupDirOf(ag.folder), { fileName })).rejects.toThrow(
+        /Unsafe project document file name/,
+      );
+    },
+  );
+
+  it.each(['', '.', '..', '../evil', 'a/b', 'a\\b', 'bad\0'])(
+    'rejects unsafe agent group id %j',
+    async (badId) => {
+      const ag = group(badId, 'bad-id-group');
+
+      expect(() => projectDocHostPath(badId, 'CLAUDE.md')).toThrow(/Unsafe agent group id/);
+      await expect(composeGroupProjectDoc(ag, groupDirOf(ag.folder), CLAUDE_SPEC)).rejects.toThrow(
+        /Unsafe agent group id/,
+      );
+    },
+  );
 });
 
 describe('composeGroupProjectDoc corrupt skill selection', () => {
