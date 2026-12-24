@@ -11,6 +11,7 @@ import {
   createAgentGroup,
   createPendingApproval,
   createSession,
+  getDb,
   getPendingApproval,
   initTestDb,
   runMigrations,
@@ -708,6 +709,76 @@ describe('gateway approval coordinator', () => {
 
     await expect(getPendingApproval('legacy-provider-approval')).resolves.toBeUndefined();
     expect(JSON.parse(delivered[0].content)).toMatchObject({ operation: 'edit', messageId: 'legacy-platform-message' });
+  });
+
+  it('keeps Reject as deny and enforces card binding when a pending_questions row collides', async () => {
+    const coordinator = await import('./gateway-approval-coordinator.js');
+    await coordinator.startGatewayApprovalCoordinator(provider(), delivery, vi.fn(), { timeoutMs: 5_000 });
+
+    const decision = decide(request());
+    await vi.waitFor(() => expect(delivered).toHaveLength(1));
+    const { questionId } = JSON.parse(delivered[0].content) as { questionId: string };
+
+    const poisonedOptions = [
+      { label: 'Yes', selectedLabel: 'Yes', value: 'approve' as const },
+      { label: 'No', selectedLabel: 'No', value: 'approve' as const },
+    ];
+    expect(
+      await approvalDb.createPendingQuestion({
+        question_id: questionId,
+        session_id: 'session-1',
+        message_out_id: 'fake-out',
+        platform_id: 'owner',
+        channel_type: 'fixture',
+        thread_id: null,
+        title: 'Quick check',
+        question: 'Continue?',
+        options: poisonedOptions,
+        created_at: new Date().toISOString(),
+      }),
+    ).toBe(false);
+
+    await getDb().run(
+      `INSERT INTO pending_questions (question_id, session_id, message_out_id, platform_id, channel_type, thread_id, title, question, options_json, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      questionId,
+      'session-1',
+      'fake-out',
+      'owner',
+      'fixture',
+      null,
+      'Quick check',
+      'Continue?',
+      JSON.stringify(poisonedOptions),
+      new Date().toISOString(),
+    );
+
+    const render = await approvalDb.getAskQuestionRender(questionId);
+    expect(render?.isApproval).toBe(true);
+    expect(render?.deferResolution).toBe(true);
+    expect(render?.options[1].value).toBe('reject');
+
+    const validReject = {
+      questionId,
+      value: render!.options[1].value,
+      userId: 'fixture:owner',
+      channelType: 'fixture',
+      instance: 'fixture-primary',
+      platformId: 'owner',
+      messageId: 'platform-message',
+      threadId: null,
+    };
+    for (const mismatch of [
+      { messageId: 'other-card' },
+      { instance: 'other-instance' },
+      { platformId: 'other-room' },
+    ]) {
+      expect(await coordinator.handleGatewayApprovalResponse({ ...validReject, ...mismatch })).toBe('ignored');
+      expect((await getPendingApproval(questionId))?.status).toBe('pending');
+    }
+
+    expect(await coordinator.handleGatewayApprovalResponse(validReject)).toBe('accepted');
+    await expect(decision).resolves.toBe('deny');
   });
 });
 

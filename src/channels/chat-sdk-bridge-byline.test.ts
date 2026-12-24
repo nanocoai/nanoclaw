@@ -20,7 +20,7 @@ vi.mock('../webhook-server.js', () => ({
   }),
 }));
 
-import { closeDb, initTestDb, runMigrations } from '../db/index.js';
+import { closeDb, getDb, initTestDb, runMigrations } from '../db/index.js';
 import { createPendingApproval } from '../db/sessions.js';
 import type { ChannelSetup } from './adapter.js';
 import { createChatSdkBridge } from './chat-sdk-bridge.js';
@@ -175,5 +175,85 @@ describe('chat-sdk-bridge approval-card terminal state', () => {
     expect(message.card.title).toBe('Custom approval');
     expect(message.card.children.map((child) => child.content)).toEqual(['Approved safely by reviewer']);
     expect(actions).toEqual(['module-compact-question:approve-real-value:U4']);
+  });
+
+  it('decodes approval Reject index via pending_approvals even when a colliding pending_questions row exists', async () => {
+    await getDb().run(
+      `INSERT INTO agent_groups (id, name, folder, agent_provider, created_at) VALUES (?, ?, ?, ?, ?)`,
+      'ag-collide',
+      'Agent',
+      'agent-collide',
+      null,
+      new Date().toISOString(),
+    );
+    await getDb().run(
+      `INSERT INTO sessions (id, agent_group_id, messaging_group_id, thread_id, agent_provider, status, container_status, last_active, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      'sess-collide',
+      'ag-collide',
+      null,
+      null,
+      null,
+      'active',
+      'stopped',
+      null,
+      new Date().toISOString(),
+    );
+    await getDb().run(
+      `INSERT INTO pending_questions (question_id, session_id, message_out_id, platform_id, channel_type, thread_id, title, question, options_json, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      'q-1',
+      'sess-collide',
+      'out-fake',
+      'T-1',
+      'stub',
+      null,
+      'Quick check',
+      'Continue?',
+      JSON.stringify([
+        { label: 'Yes', selectedLabel: 'Yes', value: 'approve' },
+        { label: 'No', selectedLabel: 'No', value: 'approve' },
+      ]),
+      new Date().toISOString(),
+    );
+
+    const { edits, actions } = await fireAction({ userId: 'U4', userName: 'reviewer' }, '1', 'ncq:q-1:1');
+    expect(actions).toEqual(['q-1:reject:U4']);
+    expect(terminalText(edits[0])).toEqual([
+      { type: 'text', content: 'Keep these full request details.' },
+      { type: 'text', content: '❌ Rejected by reviewer', style: 'muted' },
+    ]);
+  });
+
+  it('drops out-of-range indexes and raw non-option values on approval cards', async () => {
+    for (const badValue of ['99', 'forged']) {
+      const { edits, actions } = await fireAction(
+        { userId: 'U4', userName: 'reviewer' },
+        badValue,
+        `ncq:q-1:${badValue}`,
+      );
+      expect(actions).toEqual([]);
+      expect(edits).toEqual([]);
+    }
+  });
+
+  it('preserves colons in approval question IDs for index-encoded actions', async () => {
+    await createPendingApproval({
+      approval_id: 'appr:with:colon',
+      session_id: null,
+      request_id: 'appr:with:colon',
+      action: 'test_action',
+      payload: '{}',
+      created_at: new Date().toISOString(),
+      title: 'Colon approval',
+      question: 'Keep details.',
+      options_json: JSON.stringify([
+        { label: 'Approve', selectedLabel: '✅ Approved', value: 'approve', style: 'primary' },
+        { label: 'Reject', selectedLabel: '❌ Rejected', value: 'reject', style: 'danger' },
+      ]),
+    });
+
+    const { actions } = await fireAction({ userId: 'U4', userName: 'reviewer' }, '1', 'ncq:appr:with:colon:1');
+    expect(actions).toEqual(['appr:with:colon:reject:U4']);
   });
 });

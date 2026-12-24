@@ -51,4 +51,7 @@ registerResource({
     { name: 'options_json', type: 'json', description: 'Card button options as JSON array.' },
   ],
   operations: { list: 'open', get: 'open' },
+  // Pending approval IDs and payloads are host-only secrets; even global-scope
+  // agents must not inspect them (GHSA-965h-gvg9-2r8f).
+  hostOnlyOperations: { list: true, get: true },
 });

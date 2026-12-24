@@ -15,6 +15,8 @@ export interface QuestionRender {
   question?: string;
   /** The question is the agent's own markup, sent unescaped, so the resolved card keeps it unescaped too. */
   fromAgent?: boolean;
+  /** True for host-owned approval rows; prevents falling back to raw non-option values. */
+  isApproval?: boolean;
   options: NormalizedOption[];
   /**
    * Optional channel presentation. Decision authorization always remains in core.

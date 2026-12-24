@@ -44,6 +44,18 @@ export async function handleApprovalsResponse(payload: ResponsePayload): Promise
     return 'refused';
   }
 
+  if (!matchesApprovalCardBinding(approval, payload, { requireMessageId: true })) {
+    log.warn('Ignoring approval response with mismatched card binding', {
+      approvalId: approval.approval_id,
+      action: approval.action,
+      channelType: payload.channelType,
+      instance: payload.instance,
+      platformId: payload.platformId,
+      messageId: payload.messageId,
+    });
+    return 'ignored';
+  }
+
   return handleRegisteredApproval(approval, payload.value, namespacedUserId(payload) ?? '', payload.accepted);
 }
 
@@ -126,6 +138,27 @@ async function handleRegisteredApproval(
 export function namespacedUserId(payload: ResponsePayload): string | null {
   if (!payload.userId) return null;
   return payload.userId.includes(':') ? payload.userId : `${payload.channelType}:${payload.userId}`;
+}
+
+export function matchesApprovalCardBinding(
+  approval: PendingApproval,
+  payload: ResponsePayload,
+  options: { requireInstance?: boolean; requireMessageId?: boolean; strictNullMessageId?: boolean } = {},
+): boolean {
+  if (approval.channel_type && payload.channelType !== approval.channel_type) return false;
+  const expectedInstance = approval.instance ?? approval.channel_type;
+  if (expectedInstance) {
+    if (options.requireInstance && payload.instance === undefined) return false;
+    if (payload.instance !== undefined && payload.instance !== expectedInstance) return false;
+  }
+  if (approval.platform_id && payload.platformId && payload.platformId !== approval.platform_id) return false;
+  if (approval.platform_message_id) {
+    if (options.requireMessageId && payload.messageId === undefined) return false;
+    if (payload.messageId !== undefined && payload.messageId !== approval.platform_message_id) return false;
+  } else if (options.strictNullMessageId && payload.messageId !== undefined) {
+    return false;
+  }
+  return true;
 }
 
 export async function isAuthorizedApprovalClick(approval: PendingApproval, payload: ResponsePayload): Promise<boolean> {

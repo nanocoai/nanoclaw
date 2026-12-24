@@ -14,6 +14,7 @@ import {
   getRunningSessions,
   getActiveSessions,
   createPendingQuestion,
+  hasPendingApprovalId,
   getSession,
   isTaskThread,
   TASKS_SYSTEM_THREAD_ID,
@@ -680,6 +681,19 @@ async function deliverMessage(
     }
   }
 
+  // Refuse agent ask_question cards whose questionId collides with any host-owned approval.
+  if (content.type === 'ask_question' && content.questionId) {
+    const questionId = String(content.questionId);
+    if (await hasPendingApprovalId(questionId)) {
+      log.warn('Refusing ask_question whose questionId collides with an approval', {
+        questionId,
+        sessionId: session.id,
+        messageId: msg.id,
+      });
+      return;
+    }
+  }
+
   // Track pending questions for ask_user_question flow.
   // Guarded: without the interactive module, `pending_questions` doesn't
   // exist and we skip persistence — the card still delivers to the user,
@@ -706,6 +720,13 @@ async function deliverMessage(
       });
       if (inserted) {
         log.info('Pending question created', { questionId: content.questionId, sessionId: session.id });
+      } else if (await hasPendingApprovalId(String(content.questionId))) {
+        log.warn('Refusing ask_question whose questionId collides with an approval', {
+          questionId: String(content.questionId),
+          sessionId: session.id,
+          messageId: msg.id,
+        });
+        return;
       }
     }
   }

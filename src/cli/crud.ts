@@ -59,6 +59,8 @@ export interface CustomOperation {
   formatHuman?: (data: unknown) => string;
 }
 
+export type CrudOp = 'list' | 'get' | 'create' | 'update' | 'delete';
+
 export interface ResourceDef {
   /** Singular name: 'group'. */
   name: string;
@@ -85,6 +87,12 @@ export interface ResourceDef {
     update?: Access;
     delete?: Access;
   };
+  /**
+   * Standard CRUD operations that are operator-only: rejected for any
+   * container caller (even `cli_scope: 'global'`), while remaining usable by
+   * the host socket.
+   */
+  hostOnlyOperations?: Partial<Record<CrudOp, boolean>>;
   /** Portable ORDER BY expression for list. Defaults to the first timestamp
    * column descending, then the resource id for deterministic ties. */
   listOrder?: string;
@@ -454,6 +462,7 @@ export function registerResource(def: ResourceDef): void {
       action: `${def.plural}.list`,
       description: `List all ${def.plural}.`,
       access: def.operations.list,
+      hostOnly: def.hostOnlyOperations?.list,
       resource: def.plural,
       generic: 'list',
       parseArgs: (raw) => normalizeArgs(raw),
@@ -467,6 +476,7 @@ export function registerResource(def: ResourceDef): void {
       action: `${def.plural}.get`,
       description: `Get a ${def.name} by ID.`,
       access: def.operations.get,
+      hostOnly: def.hostOnlyOperations?.get,
       resource: def.plural,
       generic: 'get',
       parseArgs: (raw) => normalizeArgs(raw),
@@ -480,6 +490,7 @@ export function registerResource(def: ResourceDef): void {
       action: `${def.plural}.create`,
       description: `Create a new ${def.name}.`,
       access: def.operations.create,
+      hostOnly: def.hostOnlyOperations?.create,
       resource: def.plural,
       parseArgs: (raw) => normalizeArgs(raw),
       handler: genericCreate(def),
@@ -492,6 +503,7 @@ export function registerResource(def: ResourceDef): void {
       action: `${def.plural}.update`,
       description: `Update a ${def.name}.`,
       access: def.operations.update,
+      hostOnly: def.hostOnlyOperations?.update,
       resource: def.plural,
       parseArgs: (raw) => normalizeArgs(raw),
       handler: genericUpdate(def),
@@ -504,6 +516,7 @@ export function registerResource(def: ResourceDef): void {
       action: `${def.plural}.delete`,
       description: `Delete a ${def.name}.`,
       access: def.operations.delete,
+      hostOnly: def.hostOnlyOperations?.delete,
       resource: def.plural,
       parseArgs: (raw) => normalizeArgs(raw),
       handler: genericDelete(def),

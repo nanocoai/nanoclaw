@@ -494,6 +494,28 @@ export interface ChatSdkBridgeConfig {
  * platform, which is the same behavior as manually re-opening a fence.
  */
 /**
+ * Parse an `ncq:<questionId>:<tail>` button action ID.
+ * When `eventValue` matches the trailing numeric option index (new format),
+ * split on the last colon so colons inside `questionId` never alias a shorter ID.
+ * Otherwise split on the first colon after `ncq:` so legacy literal values
+ * containing colons continue to decode.
+ */
+function parseQuestionActionId(
+  actionId: string | undefined,
+  eventValue: string | undefined,
+): { questionId: string; tail: string } | undefined {
+  if (!actionId?.startsWith('ncq:')) return undefined;
+  const firstColon = actionId.indexOf(':', 4);
+  if (firstColon <= 4) return undefined;
+  const lastColon = actionId.lastIndexOf(':');
+  const trailing = actionId.slice(lastColon + 1);
+  if (lastColon > firstColon && /^\d+$/.test(trailing) && eventValue === trailing) {
+    return { questionId: actionId.slice(4, lastColon), tail: trailing };
+  }
+  return { questionId: actionId.slice(4, firstColon), tail: actionId.slice(firstColon + 1) };
+}
+
+/**
  * Decode the actual option value from a button callback. Buttons are encoded
  * with an integer index (to keep under Telegram's 64-byte callback_data cap),
  * and the real value is looked up via `resolveQuestionRender(questionId)`.
@@ -501,14 +523,18 @@ export interface ChatSdkBridgeConfig {
  * (encoded before this shortening landed) still resolve.
  */
 function resolveSelectedOption(
-  render: { options: NormalizedOption[] } | undefined,
+  render: { options: NormalizedOption[]; isApproval?: boolean } | undefined,
   eventValue: string | undefined,
   tail: string | undefined,
-): string {
+): string | undefined {
   const candidate = eventValue ?? tail ?? '';
   if (render && /^\d+$/.test(candidate)) {
     const idx = Number(candidate);
     if (render.options[idx]) return render.options[idx].value;
+    if (render.isApproval) return undefined;
+  }
+  if (render?.isApproval) {
+    return render.options.some((o) => o.value === candidate) ? candidate : undefined;
   }
   return candidate;
 }
@@ -824,6 +850,7 @@ export function createChatSdkBridge(config: ChatSdkBridgeConfig): ChannelAdapter
     // short to fit Telegram's 64-byte callback_data cap). Old format:
     // the full value is embedded in actionId/value directly.
     const selectedOption = resolveSelectedOption(render, click.value, click.tail);
+    if (selectedOption === undefined) return;
     // An empty value counts when it is a real option's value, or on a card the host updates itself.
     if (!selectedOption && !render?.deferResolution && !render?.options.some((o) => o.value === selectedOption)) return;
     // A Discord thread's chat goes by one of two addresses: name the one the card was sent to.
@@ -1085,13 +1112,12 @@ export function createChatSdkBridge(config: ChatSdkBridgeConfig): ChannelAdapter
       // Handle button clicks (ask_user_question)
       chat.onAction(async (event) => {
         if (await dispatchQuestionAction(event, adapter, instanceKey)) return;
-        if (!event.actionId.startsWith('ncq:')) return;
-        const parts = event.actionId.split(':');
-        if (parts.length < 3) return;
+        const parsed = parseQuestionActionId(event.actionId, event.value);
+        if (!parsed) return;
         await resolveClick(
           {
-            questionId: parts[1],
-            tail: parts.slice(2).join(':'),
+            questionId: parsed.questionId,
+            tail: parsed.tail,
             value: event.value,
             userId: event.user?.userId || '',
             actorName: event.user?.userName || event.user?.fullName || '',
@@ -1684,15 +1710,9 @@ async function handleForwardedEvent(
       const delimiter = customId?.indexOf('\n') ?? -1;
       const actionId = delimiter === -1 ? customId : customId.slice(0, delimiter);
       const encodedValue = delimiter === -1 ? undefined : customId.slice(delimiter + 1);
-      let questionId: string | undefined;
-      let tail: string | undefined;
-      if (actionId?.startsWith('ncq:')) {
-        const colonIdx = actionId.indexOf(':', 4); // after "ncq:"
-        if (colonIdx !== -1) {
-          questionId = actionId.slice(4, colonIdx);
-          tail = actionId.slice(colonIdx + 1);
-        }
-      }
+      const parsed = parseQuestionActionId(actionId, encodedValue);
+      const questionId = parsed?.questionId;
+      const tail = parsed?.tail;
 
       const originalEmbeds =
         ((interaction.message as Record<string, unknown>)?.embeds as Array<Record<string, unknown>>) || [];

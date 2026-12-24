@@ -193,31 +193,57 @@ export async function deleteSession(id: string): Promise<void> {
 
 // ── Pending Questions ──
 
+/** True when `id` exists in any host-owned approval table. */
+export async function hasPendingApprovalId(id: string): Promise<boolean> {
+  const db = getDb();
+  if (await hasTable(db, 'pending_approvals')) {
+    const row = await db.get<{ x: number }>('SELECT 1 AS x FROM pending_approvals WHERE approval_id = ? LIMIT 1', id);
+    if (row !== undefined) return true;
+  }
+  if (await hasTable(db, 'pending_channel_approvals')) {
+    const row = await db.get<{ x: number }>(
+      'SELECT 1 AS x FROM pending_channel_approvals WHERE messaging_group_id = ? LIMIT 1',
+      id,
+    );
+    if (row !== undefined) return true;
+  }
+  if (await hasTable(db, 'pending_sender_approvals')) {
+    const row = await db.get<{ x: number }>('SELECT 1 AS x FROM pending_sender_approvals WHERE id = ? LIMIT 1', id);
+    if (row !== undefined) return true;
+  }
+  return false;
+}
+
 /**
  * Insert a pending question row. Idempotent: when delivery fails and retries,
  * the second attempt calls this with the same question_id — without `OR
  * IGNORE` that would throw UNIQUE and prevent the retry from reaching the
- * actual send step. Returns true if a new row was inserted.
+ * actual send step. Returns true if a new row was inserted. Fails closed
+ * (returns false) if `question_id` collides with any host-owned approval row.
  */
 export async function createPendingQuestion(pq: PendingQuestion): Promise<boolean> {
-  const result = await getDb().run(
-    `INSERT INTO pending_questions (question_id, session_id, message_out_id, platform_id, channel_type, thread_id, title, question, options_json, created_at)
-       VALUES (@question_id, @session_id, @message_out_id, @platform_id, @channel_type, @thread_id, @title, @question, @options_json, @created_at)
-       ON CONFLICT (question_id) DO NOTHING`,
-    {
-      question_id: pq.question_id,
-      session_id: pq.session_id,
-      message_out_id: pq.message_out_id,
-      platform_id: pq.platform_id,
-      channel_type: pq.channel_type,
-      thread_id: pq.thread_id,
-      title: pq.title,
-      question: pq.question ?? '',
-      options_json: JSON.stringify(pq.options),
-      created_at: pq.created_at,
-    },
-  );
-  return result.changes > 0;
+  const db = getDb();
+  return db.transaction(async () => {
+    if (await hasPendingApprovalId(pq.question_id)) return false;
+    const result = await db.run(
+      `INSERT INTO pending_questions (question_id, session_id, message_out_id, platform_id, channel_type, thread_id, title, question, options_json, created_at)
+         VALUES (@question_id, @session_id, @message_out_id, @platform_id, @channel_type, @thread_id, @title, @question, @options_json, @created_at)
+         ON CONFLICT (question_id) DO NOTHING`,
+      {
+        question_id: pq.question_id,
+        session_id: pq.session_id,
+        message_out_id: pq.message_out_id,
+        platform_id: pq.platform_id,
+        channel_type: pq.channel_type,
+        thread_id: pq.thread_id,
+        title: pq.title,
+        question: pq.question ?? '',
+        options_json: JSON.stringify(pq.options),
+        created_at: pq.created_at,
+      },
+    );
+    return result.changes > 0;
+  });
 }
 
 export async function getPendingQuestion(questionId: string): Promise<PendingQuestion | undefined> {
@@ -336,49 +362,68 @@ export async function getAskQuestionRender(id: string): Promise<
       title: string;
       question?: string;
       fromAgent?: boolean;
+      isApproval?: boolean;
       options: import('../channels/ask-question.js').NormalizedOption[];
       deferResolution?: boolean;
       platformId?: string;
     }
   | undefined
 > {
+  const db = getDb();
+  // Always check host-owned approval tables before agent-owned pending_questions
+  // so a colliding question row can never override an approval card's options.
+  if (await hasTable(db, 'pending_approvals')) {
+    const a = await db.get<{
+      title: string;
+      question: string;
+      options_json: string;
+      action: string;
+      platform_id: string | null;
+    }>('SELECT title, question, options_json, action, platform_id FROM pending_approvals WHERE approval_id = ?', id);
+    if (a) {
+      return a.title
+        ? {
+            title: a.title,
+            question: a.question,
+            isApproval: true,
+            options: JSON.parse(a.options_json),
+            ...(a.action === 'gateway_request' ? { deferResolution: true } : {}),
+            ...(a.platform_id ? { platformId: a.platform_id } : {}),
+          }
+        : undefined;
+    }
+  }
+
+  // Channel-registration + unknown-sender approvals persist the same render
+  // metadata as pending_approvals — just SELECT and return.
+  if (await hasTable(db, 'pending_channel_approvals')) {
+    const c = await db.get<{ title: string; question: string; options_json: string }>(
+      'SELECT title, question, options_json FROM pending_channel_approvals WHERE messaging_group_id = ?',
+      id,
+    );
+    if (c) {
+      return c.title
+        ? { title: c.title, question: c.question, isApproval: true, options: JSON.parse(c.options_json) }
+        : undefined;
+    }
+  }
+
+  if (await hasTable(db, 'pending_sender_approvals')) {
+    const s = await db.get<{ title: string; question: string; options_json: string }>(
+      'SELECT title, question, options_json FROM pending_sender_approvals WHERE id = ?',
+      id,
+    );
+    if (s) {
+      return s.title
+        ? { title: s.title, question: s.question, isApproval: true, options: JSON.parse(s.options_json) }
+        : undefined;
+    }
+  }
+
   const q = await getPendingQuestion(id);
   // Only agent-asked questions land in pending_questions (delivery.ts).
   if (q)
     return { title: q.title, ...(q.question ? { question: q.question, fromAgent: true } : {}), options: q.options };
-  const a = await getDb().get<{
-    title: string;
-    question: string;
-    options_json: string;
-    action: string;
-    platform_id: string | null;
-  }>('SELECT title, question, options_json, action, platform_id FROM pending_approvals WHERE approval_id = ?', id);
-  if (a?.title)
-    return {
-      title: a.title,
-      question: a.question,
-      options: JSON.parse(a.options_json),
-      ...(a.action === 'gateway_request' ? { deferResolution: true } : {}),
-      ...(a.platform_id ? { platformId: a.platform_id } : {}),
-    };
-
-  // Channel-registration + unknown-sender approvals persist the same render
-  // metadata as pending_approvals — just SELECT and return.
-  if (await hasTable(getDb(), 'pending_channel_approvals')) {
-    const c = await getDb().get<{ title: string; question: string; options_json: string }>(
-      'SELECT title, question, options_json FROM pending_channel_approvals WHERE messaging_group_id = ?',
-      id,
-    );
-    if (c?.title) return { title: c.title, question: c.question, options: JSON.parse(c.options_json) };
-  }
-
-  if (await hasTable(getDb(), 'pending_sender_approvals')) {
-    const s = await getDb().get<{ title: string; question: string; options_json: string }>(
-      'SELECT title, question, options_json FROM pending_sender_approvals WHERE id = ?',
-      id,
-    );
-    if (s?.title) return { title: s.title, question: s.question, options: JSON.parse(s.options_json) };
-  }
 
   return undefined;
 }
