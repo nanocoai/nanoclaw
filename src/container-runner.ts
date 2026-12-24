@@ -73,7 +73,9 @@ import { getProviderHostContract } from './provider-contracts/registry.js';
 import { resolveProviderName } from './providers/provider-name.js';
 import {
   providerStateVolumePath,
+  providerStateVolumeRoot,
   realizeProviderSpawnSurfaces,
+  skillBackingAnchorRoot,
   syncSharedSkillLinks,
   type ProviderSpawnRealization,
 } from './provider-contracts/realize.js';
@@ -1204,6 +1206,7 @@ export async function buildMounts(
   const lateStateVolumeMounts = new Map<string, VolumeMount>();
   const lateSkillViewMounts = new Map<string, VolumeMount[]>();
   let skillBackingPaths = new Map<string, string>();
+  let stateVolumePaths: Map<string, string> | undefined;
   if (contract) {
     providerSurfaces ??= await realizeProviderSpawnSurfaces(
       provider,
@@ -1218,6 +1221,7 @@ export async function buildMounts(
           composeGroupProjectDoc(agentGroup, groupDir, spec, selectedSkillNames(containerConfig)),
       },
     );
+    stateVolumePaths = providerSurfaces.stateVolumePaths;
     skillBackingPaths = providerSurfaces.skillBackingPaths;
   } else if (defaultSurfaces) {
     syncSkillSymlinks(claudeDir, containerConfig);
@@ -1301,8 +1305,17 @@ export async function buildMounts(
   // Per-group .claude-shared at /home/node/.claude (provider state, settings,
   // skill symlinks). Per agent group, not per session.
   if (contract) {
+    const volumes = new Map(contract.stateVolumes.map((volume) => [volume.id, volume]));
+    const declaredBackings = new Map(contract.skillBackings.map((backing) => [backing.id, backing]));
     for (const volume of contract.stateVolumes) {
-      const hostPath = providerStateVolumePath(volume, agentGroup.id, sessDir);
+      const hostPath = stateVolumePaths
+        ? stateVolumePaths.get(volume.id)
+        : providerStateVolumePath(volume, agentGroup.id, sessDir);
+      if (!hostPath) {
+        throw new Error(`Provider '${provider}' state volume '${volume.id}' was not realized safely`);
+      }
+      const anchorRoot = providerStateVolumeRoot(volume, agentGroup.id, sessDir);
+      assertRealDirectoryWithinRoot(anchorRoot, hostPath, `provider '${provider}' state volume '${volume.id}'`);
       const mount = {
         hostPath,
         containerPath: volume.containerPath,
@@ -1314,9 +1327,24 @@ export async function buildMounts(
       else mounts.push(mount);
     }
     for (const view of contract.skillViews) {
+      const backing = declaredBackings.get(view.backingId);
       const hostPath = skillBackingPaths.get(view.backingId);
-      if (!hostPath)
+      if (!hostPath) {
+        if (!backing) {
+          throw new Error(`Provider '${provider}' skill view references unknown backing '${view.backingId}'`);
+        }
+        log.warn('Skipping provider skill view mount: unsafe skill backing', {
+          provider,
+          backingId: view.backingId,
+          containerPath: view.containerPath,
+        });
+        continue;
+      }
+      if (!backing) {
         throw new Error(`Provider '${provider}' skill view references unknown backing '${view.backingId}'`);
+      }
+      const anchorRoot = skillBackingAnchorRoot(backing.location, volumes, agentGroup.id, groupDir, sessDir);
+      assertRealDirectoryWithinRoot(anchorRoot, hostPath, `provider '${provider}' skill backing '${view.backingId}'`);
       const mount = {
         hostPath,
         containerPath: view.containerPath,
@@ -1392,6 +1420,33 @@ export async function buildMounts(
   }
 
   return mounts;
+}
+
+function assertRealDirectoryWithinRoot(anchorRoot: string, hostPath: string, label: string): void {
+  const resolvedRoot = path.resolve(anchorRoot);
+  const resolvedPath = path.resolve(hostPath);
+  const relative = path.relative(resolvedRoot, resolvedPath);
+  if (relative === '..' || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) {
+    throw new Error(`Refusing mount source for ${label}: ${hostPath} escapes ${resolvedRoot}`);
+  }
+  const segments = relative.split(path.sep).filter(Boolean);
+  const targets = segments.length === 0 ? [resolvedPath] : [];
+  let current = resolvedRoot;
+  for (const segment of segments) {
+    current = path.join(current, segment);
+    targets.push(current);
+  }
+  for (const target of targets) {
+    let stat: fs.Stats;
+    try {
+      stat = fs.lstatSync(target);
+    } catch (err) {
+      throw new Error(`Refusing mount source for ${label}: ${hostPath}`, { cause: err });
+    }
+    if (stat.isSymbolicLink() || !stat.isDirectory()) {
+      throw new Error(`Refusing mount source for ${label}: ${hostPath} is not a real directory`);
+    }
+  }
 }
 
 /** VolumeMount (host vocabulary) → MountSpec (seam vocabulary). */

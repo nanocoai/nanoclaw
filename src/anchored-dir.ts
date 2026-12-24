@@ -140,14 +140,26 @@ export class AnchoredDir {
     }
   }
 
+  /** Open `name` for appending, creating it if absent. Refuses a symlink or non-regular leaf. */
+  openAppendFd(name: string): number {
+    // O_NONBLOCK: opening a FIFO planted under this name must not stall the host.
+    const fd = fs.openSync(this.entryPath(name), O_WRONLY | O_APPEND | O_CREAT | O_NOFOLLOW | O_NONBLOCK, 0o666);
+    try {
+      if (!fs.fstatSync(fd).isFile()) throw new Error(`refusing '${name}': not a regular file`);
+    } catch (err) {
+      fs.closeSync(fd);
+      throw err;
+    }
+    return fd;
+  }
+
   /** Append `data` to `name`, creating it if absent. Refuses a symlink or non-regular leaf. */
   appendFile(name: string, data: string | Uint8Array): void {
     // O_NONBLOCK + the isFile check: O_NOFOLLOW rejects a symlink but not a FIFO,
     // and a blocking open of a reader-less FIFO would stall the host. Unlike the
     // create helpers, append has no O_EXCL, so it can open an existing leaf.
-    const fd = fs.openSync(this.entryPath(name), O_WRONLY | O_APPEND | O_CREAT | O_NOFOLLOW | O_NONBLOCK, 0o666);
+    const fd = this.openAppendFd(name);
     try {
-      if (!fs.fstatSync(fd).isFile()) throw new Error(`refusing '${name}': not a regular file`);
       fs.writeFileSync(fd, data);
     } finally {
       fs.closeSync(fd);

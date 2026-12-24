@@ -32,7 +32,13 @@ vi.mock('../log.js', () => ({
 // (anchored-dir) read open flags at load time.
 vi.mock('fs', async (importOriginal) => {
   const actual = await importOriginal<typeof import('fs')>();
-  return { default: { constants: actual.constants, existsSync: (): boolean => true } };
+  return {
+    default: {
+      constants: actual.constants,
+      existsSync: (): boolean => true,
+      lstatSync: (): { isSymbolicLink: () => boolean } => ({ isSymbolicLink: () => false }),
+    },
+  };
 });
 
 /**

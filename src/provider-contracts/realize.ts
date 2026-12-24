@@ -54,7 +54,11 @@ export function providerStateVolumePath(
   return resolveWithinRoot(providerStateVolumeRoot(volume, agentGroupId, sessionDirectory), volume.directory);
 }
 
-function providerStateVolumeRoot(volume: ProviderStateVolume, agentGroupId: string, sessionDirectory?: string): string {
+export function providerStateVolumeRoot(
+  volume: ProviderStateVolume,
+  agentGroupId: string,
+  sessionDirectory?: string,
+): string {
   if (volume.scope === 'session') {
     if (!sessionDirectory) throw new Error(`Session directory required for provider state volume '${volume.id}'`);
     return path.resolve(sessionDirectory);
@@ -75,8 +79,7 @@ export function initializeProviderGroupSurfaces(
   for (const volume of contract.stateVolumes) {
     if (volume.scope !== 'group') continue;
     const hostPath = providerStateVolumePath(volume, agentGroupId);
-    const existed = fs.existsSync(hostPath);
-    ensureDirectoryWithinRoot(providerStateVolumeRoot(volume, agentGroupId), hostPath);
+    const { existed } = ensureDirectoryWithinRoot(providerStateVolumeRoot(volume, agentGroupId), hostPath);
     if (!existed) initialized.push(volume.directory);
   }
 
@@ -91,9 +94,8 @@ export function initializeProviderGroupSurfaces(
       if (volume.scope !== 'group') continue;
     }
     const skillsPath = providerSkillDirectory(backing, volumes, agentGroupId, groupDir);
-    const existed = fs.existsSync(skillsPath);
-    ensureDirectoryWithinRoot(
-      skillBackingContainmentRoot(backing.location, volumes, agentGroupId, groupDir),
+    const { existed } = ensureDirectoryWithinRoot(
+      skillBackingAnchorRoot(backing.location, volumes, agentGroupId, groupDir),
       skillsPath,
     );
     if (!existed) initialized.push(`${path.basename(skillsPath)}/`);
@@ -103,6 +105,7 @@ export function initializeProviderGroupSurfaces(
 }
 
 export interface ProviderSpawnRealization {
+  stateVolumePaths?: Map<string, string>;
   skillBackingPaths: Map<string, string>;
   contribution: import('../providers/provider-container-registry.js').ProviderContainerContribution;
 }
@@ -121,6 +124,7 @@ export async function realizeProviderSpawnSurfaces(
   },
 ): Promise<ProviderSpawnRealization> {
   const volumes = new Map(contract.stateVolumes.map((volume) => [volume.id, volume]));
+  const stateVolumePaths = new Map<string, string>();
   const paths = new Map<string, string>();
   // A registered legacy adapter still contributes env exactly as before this
   // contract existed; only its mounts are dropped, since core now realizes
@@ -130,7 +134,11 @@ export async function realizeProviderSpawnSurfaces(
 
   for (const volume of contract.stateVolumes) {
     const hostPath = providerStateVolumePath(volume, agentGroupId, sessionDirectory);
-    ensureDirectoryWithinRoot(providerStateVolumeRoot(volume, agentGroupId, sessionDirectory), hostPath);
+    const { path: validatedPath } = ensureDirectoryWithinRoot(
+      providerStateVolumeRoot(volume, agentGroupId, sessionDirectory),
+      hostPath,
+    );
+    stateVolumePaths.set(volume.id, validatedPath);
   }
 
   for (const file of contract.files) {
@@ -140,23 +148,31 @@ export async function realizeProviderSpawnSurfaces(
   for (const backing of contract.skillBackings) {
     const backingRoot = skillBackingPath(backing.location, volumes, agentGroupId, groupDir, sessionDirectory);
     const skillsPath = resolveWithinRoot(backingRoot, backing.skillsSubdirectory);
-    paths.set(backing.id, backingRoot);
     // Anchor at the host-owned base (the group's parent / the volume root),
     // never at an intermediate the container can swap, then treat every
     // component below it as untrusted. A state volume's own `directory` sits
     // inside a writable mount, so it is a segment here, not the root.
     const anchorRoot = skillBackingAnchorRoot(backing.location, volumes, agentGroupId, groupDir, sessionDirectory);
+    let validatedBackingRoot: string;
+    try {
+      validatedBackingRoot = ensureDirectoryWithinRoot(anchorRoot, backingRoot).path;
+    } catch (err) {
+      log.warn('Provider skill backing not mounted: unsafe directory', { path: backingRoot, err });
+      continue;
+    }
     const segments = segmentsWithinRoot(anchorRoot, skillsPath);
     const linked = syncSharedSkillLinks(anchorRoot, segments, selectedSkills, backing.conflictDiagnostics === 'warn');
-    if (linked && backing.templateCopies === 'copy') {
+    if (!linked) continue;
+    if (backing.templateCopies === 'copy') {
       materializeTemplateSkills(agentGroupId, anchorRoot, segments);
     }
+    paths.set(backing.id, validatedBackingRoot);
   }
 
   const spec = providerProjectDocSpec(contract);
   if (spec) await actions.composeProjectDocument(spec);
 
-  return { skillBackingPaths: paths, contribution };
+  return { stateVolumePaths, skillBackingPaths: paths, contribution };
 }
 
 function initializeFile(
@@ -243,26 +259,33 @@ function prepareSpawnFile(
 ): void {
   const volume = volumes.get(file.volumeId);
   if (!volume) throw new Error(`Provider prepared file references unknown volume '${file.volumeId}'`);
+  const root = providerStateVolumeRoot(volume, agentGroupId, sessionDirectory);
   const volumePath = providerStateVolumePath(volume, agentGroupId, sessionDirectory);
   const filePath = resolveWithinRoot(volumePath, file.relativePath);
   if (file.prepare.operation === 'append-open-close') {
-    // O_NONBLOCK: the volume is container-writable, and a blocking open of a
-    // reader-less FIFO here would stall the host. It fails with ENXIO instead.
-    const { O_APPEND, O_CREAT, O_WRONLY, O_NOFOLLOW, O_NONBLOCK } = fs.constants;
-    let fd: number;
-    try {
-      fd = fs.openSync(filePath, O_APPEND | O_CREAT | O_WRONLY | O_NOFOLLOW | O_NONBLOCK);
-    } catch (err) {
-      if (NOT_REGULAR_FILE_OPEN_ERRORS.has((err as NodeJS.ErrnoException).code ?? '')) {
-        throw notRegularSpawnFile(filePath, err);
-      }
-      throw err;
+    const parentPath = path.dirname(filePath);
+    const dir = AnchoredDir.open(root, segmentsWithinRoot(root, parentPath), true);
+    if (!dir) {
+      throw new Error(`Provider contract directory could not be opened: '${parentPath}'`);
     }
+    const name = path.basename(filePath);
     try {
-      // A FIFO that something already reads opens fine; refuse it all the same.
-      if (!fs.fstatSync(fd).isFile()) throw notRegularSpawnFile(filePath);
-    } finally {
+      let fd: number;
+      try {
+        fd = dir.openAppendFd(name);
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException).code ?? '';
+        if (
+          NOT_REGULAR_FILE_OPEN_ERRORS.has(code) ||
+          (err instanceof Error && err.message === `refusing '${name}': not a regular file`)
+        ) {
+          throw notRegularSpawnFile(filePath, err);
+        }
+        throw err;
+      }
       fs.closeSync(fd);
+    } finally {
+      dir.close();
     }
   }
 }
@@ -306,19 +329,6 @@ function skillBackingPath(
   return resolveWithinRoot(providerStateVolumePath(volume, agentGroupId, sessionDirectory), location.subdirectory);
 }
 
-function skillBackingContainmentRoot(
-  location: ProviderSkillBackingLocation,
-  volumes: ReadonlyMap<string, ProviderStateVolume>,
-  agentGroupId: string,
-  groupDir: string,
-  sessionDirectory?: string,
-): string {
-  if (location.kind === 'group-directory') return path.resolve(groupDir);
-  const volume = volumes.get(location.volumeId);
-  if (!volume) throw new Error(`Provider skill backing references unknown volume '${location.volumeId}'`);
-  return providerStateVolumePath(volume, agentGroupId, sessionDirectory);
-}
-
 /**
  * The host-owned directory the skills sync anchors to: a dir the container
  * cannot swap, so AnchoredDir can safely follow it as a root and treat every
@@ -327,7 +337,7 @@ function skillBackingContainmentRoot(
  * both qualify; the volume's own `directory` does not — it lives inside a
  * writable mount — so it becomes a path segment, not the anchor.
  */
-function skillBackingAnchorRoot(
+export function skillBackingAnchorRoot(
   location: ProviderSkillBackingLocation,
   volumes: ReadonlyMap<string, ProviderStateVolume>,
   agentGroupId: string,
@@ -417,12 +427,23 @@ function resolveWithinRoot(root: string, ...segments: string[]): string {
   return resolved;
 }
 
-function ensureDirectoryWithinRoot(root: string, directory: string): void {
-  // Lexical containment only: like the legacy path, symlinks placed by the
-  // operator (relocated state) are followed, not rejected. The spawn-time
-  // skills sync is the exception: it refuses them (syncSharedSkillLinks).
-  resolveWithinRoot(root, path.relative(path.resolve(root), path.resolve(directory)));
-  fs.mkdirSync(directory, { recursive: true });
+function ensureDirectoryWithinRoot(root: string, directory: string): { path: string; existed: boolean } {
+  // Anchor at the host-owned root and verify/create every segment below it
+  // with O_DIRECTORY | O_NOFOLLOW so a symlink planted in an agent-writable
+  // directory is refused rather than followed or published as a mount source.
+  const resolvedRoot = path.resolve(root);
+  const resolvedDir = path.resolve(directory);
+  const segments = segmentsWithinRoot(resolvedRoot, resolvedDir);
+  let dir = AnchoredDir.open(resolvedRoot, segments, false);
+  const existed = dir !== null;
+  if (!dir) {
+    dir = AnchoredDir.open(resolvedRoot, segments, true);
+  }
+  if (!dir) {
+    throw new Error(`Provider contract directory could not be opened: '${resolvedDir}'`);
+  }
+  dir.close();
+  return { path: resolvedDir, existed };
 }
 
 function emitDiagnostics(diagnostics: readonly ProviderFileDiagnostic[] | undefined): void {
