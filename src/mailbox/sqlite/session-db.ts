@@ -5,41 +5,238 @@
  * shared between host and container. Callers own the connection lifecycle
  * (open-write-close per op). See session-manager.ts header for invariants.
  */
+import fs from 'fs';
+import os from 'os';
+import path from 'path';
 import Database from 'better-sqlite3';
 
+import { AnchoredDir } from '../../anchored-dir.js';
+import { isSafeAttachmentName } from '../../attachment-safety.js';
+import { DATA_DIR } from '../../config.js';
 import { createInboundRecord } from '../model.js';
 import type { InboundWrite } from '../model.js';
 import { INBOUND_SCHEMA, OUTBOUND_SCHEMA } from './schema.js';
 
+const SQLITE_SIDECAR_SUFFIXES = ['-journal', '-wal', '-shm'] as const;
+
+function errno(err: unknown): string | undefined {
+  return (err as NodeJS.ErrnoException | null)?.code;
+}
+
+function assertRegularSingleLink(name: string, st: fs.BigIntStats): void {
+  if (st.isSymbolicLink() || !st.isFile()) {
+    throw new Error(`refusing '${name}': not a regular file`);
+  }
+  if (st.nlink !== 1n) {
+    throw new Error(`refusing '${name}': expected a single hard link`);
+  }
+}
+
+function assertSafeSidecars(dir: AnchoredDir, name: string): void {
+  for (const suffix of SQLITE_SIDECAR_SUFFIXES) {
+    const sidecar = `${name}${suffix}`;
+    const st = fs.lstatSync(dir.entryAliasPath(sidecar), { bigint: true, throwIfNoEntry: false });
+    if (st) assertRegularSingleLink(sidecar, st);
+  }
+}
+
+/**
+ * Verify that `name` inside `dir` is either absent (false) or a regular,
+ * non-symlink, single-link file with safe SQLite sidecars (true). Throws if
+ * `name` or any sidecar is a symlink, hardlink, or non-regular file.
+ */
+export function inspectSessionDbInDir(dir: AnchoredDir, name: string): boolean {
+  const st = fs.lstatSync(dir.entryAliasPath(name), { bigint: true, throwIfNoEntry: false });
+  if (!st) {
+    assertSafeSidecars(dir, name);
+    return false;
+  }
+  assertRegularSingleLink(name, st);
+  assertSafeSidecars(dir, name);
+  return true;
+}
+
+function relativeSegmentsWithin(root: string, target: string): string[] | null {
+  const resolvedRoot = path.resolve(root);
+  const rel = path.relative(resolvedRoot, target);
+  if (rel === '..' || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) return null;
+  return rel === '' ? [] : rel.split(path.sep);
+}
+
+function openParentDir(parent: string): AnchoredDir | null {
+  for (const root of [DATA_DIR, os.tmpdir(), '/tmp']) {
+    const segments = relativeSegmentsWithin(root, parent);
+    if (segments !== null) {
+      return AnchoredDir.open(path.resolve(root), segments, false);
+    }
+  }
+  const fsRoot = path.parse(parent).root;
+  const segments = relativeSegmentsWithin(fsRoot, parent);
+  if (segments === null) return null;
+  return AnchoredDir.open(fsRoot, segments, false);
+}
+
+function openAnchoredParent(dbPath: string): { dir: AnchoredDir; name: string } {
+  if (dbPath.length === 0 || dbPath.includes('\0') || dbPath.endsWith(path.sep) || dbPath.endsWith('/')) {
+    throw new Error(`refusing unsafe database path ${JSON.stringify(dbPath)}`);
+  }
+  const resolved = path.resolve(dbPath);
+  const name = path.basename(resolved);
+  const parent = path.dirname(resolved);
+  if (!isSafeAttachmentName(name) || name === resolved) {
+    throw new Error(`refusing unsafe database path ${JSON.stringify(dbPath)}`);
+  }
+  const dir = openParentDir(parent);
+  if (!dir) {
+    throw new Error(`database directory does not exist: ${parent}`);
+  }
+  return { dir, name };
+}
+
+function openSafeDatabaseInDir(
+  dir: AnchoredDir,
+  name: string,
+  options: { create?: boolean; readonly?: boolean; journalDelete?: boolean; busyTimeoutMs?: number } = {},
+): Database.Database {
+  const { create = false, readonly = false, journalDelete = !readonly, busyTimeoutMs } = options;
+  assertSafeSidecars(dir, name);
+  const entryPath = dir.entryAliasPath(name);
+  let fd: number;
+  if (create) {
+    try {
+      fd = dir.openNewFd(name);
+    } catch (err) {
+      if (errno(err) !== 'EEXIST') throw err;
+      fd = dir.openReadFd(name);
+    }
+  } else {
+    fd = dir.openReadFd(name);
+  }
+  let opened: fs.BigIntStats;
+  try {
+    opened = fs.fstatSync(fd, { bigint: true });
+    assertRegularSingleLink(name, opened);
+    const before = fs.lstatSync(entryPath, { bigint: true });
+    if (
+      before.isSymbolicLink() ||
+      !before.isFile() ||
+      before.nlink !== 1n ||
+      before.dev !== opened.dev ||
+      before.ino !== opened.ino
+    ) {
+      throw new Error(`refusing '${name}': file changed while opening`);
+    }
+  } finally {
+    fs.closeSync(fd);
+  }
+
+  // SQLite requires a directory-based pathname (<dirAlias>/<name>) so sidecar
+  // files such as `<name>-journal` can be created and deleted alongside it; a
+  // `/proc/self/fd/<fileFd>` path breaks journaling. Re-checking lstat and
+  // sidecars immediately after open narrows the residual better-sqlite3 TOCTOU
+  // window and closes the handle before any pragma or query runs.
+  const db = readonly ? new Database(entryPath, { readonly: true }) : new Database(entryPath);
+  try {
+    const after = fs.lstatSync(entryPath, { bigint: true, throwIfNoEntry: false });
+    if (
+      !after ||
+      after.isSymbolicLink() ||
+      !after.isFile() ||
+      after.nlink !== 1n ||
+      after.dev !== opened.dev ||
+      after.ino !== opened.ino
+    ) {
+      throw new Error(`refusing '${name}': file changed while opening`);
+    }
+    assertSafeSidecars(dir, name);
+    if (journalDelete) db.pragma('journal_mode = DELETE');
+    if (busyTimeoutMs !== undefined) db.pragma(`busy_timeout = ${busyTimeoutMs}`);
+    return db;
+  } catch (err) {
+    db.close();
+    throw err;
+  }
+}
+
+function closeDirWithDb(db: Database.Database, dir: AnchoredDir): Database.Database {
+  const originalClose = db.close.bind(db);
+  let dirClosed = false;
+  db.close = () => {
+    try {
+      return originalClose();
+    } finally {
+      if (!dirClosed) {
+        dirClosed = true;
+        dir.close();
+      }
+    }
+  };
+  return db;
+}
+
+function openWithOwnedDir(
+  dbPath: string,
+  open: (dir: AnchoredDir, name: string) => Database.Database,
+): Database.Database {
+  const { dir, name } = openAnchoredParent(dbPath);
+  let db: Database.Database;
+  try {
+    db = open(dir, name);
+  } catch (err) {
+    dir.close();
+    throw err;
+  }
+  return closeDirWithDb(db, dir);
+}
+
+/** Apply the inbound or outbound schema to a DB file inside a pinned directory. Idempotent. */
+export function ensureSchemaInDir(dir: AnchoredDir, name: string, schema: 'inbound' | 'outbound'): void {
+  const db = openSafeDatabaseInDir(dir, name, { create: true, journalDelete: true });
+  try {
+    db.exec(schema === 'inbound' ? INBOUND_SCHEMA : OUTBOUND_SCHEMA);
+  } finally {
+    db.close();
+  }
+}
+
+/** Open the inbound DB inside a pinned directory (host reads/writes). Caller owns `dir` lifetime. */
+export function openInboundDbInDir(dir: AnchoredDir, name: string): Database.Database {
+  return openSafeDatabaseInDir(dir, name, { journalDelete: true, busyTimeoutMs: 5000 });
+}
+
+/** Open the outbound DB inside a pinned directory (host reads only). Caller owns `dir` lifetime. */
+export function openOutboundDbInDir(dir: AnchoredDir, name: string): Database.Database {
+  return openSafeDatabaseInDir(dir, name, { readonly: true, journalDelete: false, busyTimeoutMs: 5000 });
+}
+
+/** Open the outbound DB inside a pinned directory with write access. Caller owns `dir` lifetime. */
+export function openOutboundDbRwInDir(dir: AnchoredDir, name: string): Database.Database {
+  return openSafeDatabaseInDir(dir, name, { journalDelete: true, busyTimeoutMs: 5000 });
+}
+
 /** Apply the inbound or outbound schema to a DB file. Idempotent. */
 export function ensureSchema(dbPath: string, schema: 'inbound' | 'outbound'): void {
-  const db = new Database(dbPath);
-  db.pragma('journal_mode = DELETE');
-  db.exec(schema === 'inbound' ? INBOUND_SCHEMA : OUTBOUND_SCHEMA);
-  db.close();
+  const { dir, name } = openAnchoredParent(dbPath);
+  try {
+    ensureSchemaInDir(dir, name, schema);
+  } finally {
+    dir.close();
+  }
 }
 
 /** Open the inbound DB for a session (host reads/writes). */
 export function openInboundDb(dbPath: string): Database.Database {
-  const db = new Database(dbPath);
-  db.pragma('journal_mode = DELETE');
-  db.pragma('busy_timeout = 5000');
-  return db;
+  return openWithOwnedDir(dbPath, openInboundDbInDir);
 }
 
 /** Open the outbound DB for a session (host reads only). */
 export function openOutboundDb(dbPath: string): Database.Database {
-  const db = new Database(dbPath, { readonly: true });
-  db.pragma('busy_timeout = 5000');
-  return db;
+  return openWithOwnedDir(dbPath, openOutboundDbInDir);
 }
 
 /** Open the outbound DB for a session with write access. Only safe to call when no container is running. */
 export function openOutboundDbRw(dbPath: string): Database.Database {
-  const db = new Database(dbPath);
-  db.pragma('journal_mode = DELETE');
-  db.pragma('busy_timeout = 5000');
-  return db;
+  return openWithOwnedDir(dbPath, openOutboundDbRwInDir);
 }
 
 export function upsertSessionRouting(
