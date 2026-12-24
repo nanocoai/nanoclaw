@@ -28,6 +28,7 @@ import {
 } from '../../channels/channel-registry.js';
 import type { ChannelAdapter, ChannelDefaults, ResolvedConversation } from '../../channels/adapter.js';
 import { upsertUser } from './db/users.js';
+import { resolveSender } from './sender-identity.js';
 import { grantRole } from './db/user-roles.js';
 
 // Registration-tier declaration for the fixture channel — a threaded platform
@@ -263,7 +264,10 @@ function slackGroupMention(platformId: string) {
     message: {
       id: `msg-${Math.random().toString(36).slice(2, 8)}`,
       kind: 'chat-sdk' as const,
+      // The Chat SDK bridge's shape: the nested author plus its flat
+      // projection, with the raw platform id in senderId.
       content: JSON.stringify({
+        author: { userId: 'U_ALICE', fullName: 'Alice Doe', userName: 'alice' },
         senderId: 'U_ALICE',
         sender: 'Alice Doe',
         senderName: 'Alice Doe',
@@ -327,6 +331,9 @@ describe('unknown-channel registration flow', () => {
     expect(payload.question).toContain('How would you like to handle this group chat?');
     expect(payload.question).not.toContain('mpdm-');
     expect(resolveConversationMock).toHaveBeenCalledWith('mpdm-alice--bob--carol-1');
+    // The card compares the raw senderId with raw participant ids, while the
+    // resolver namespaces the same message to the stored user id.
+    expect(resolveSender(slackGroupMention('mpdm-alice--bob--carol-1'))?.userId).toBe('slack:U_ALICE');
   });
 
   it('persists a rich-resolved Slack channel name and skips the legacy resolver', async () => {

@@ -145,7 +145,7 @@ function stranger(text: string) {
       id: `stranger-${Math.random().toString(36).slice(2, 8)}`,
       kind: 'chat' as const,
       content: JSON.stringify({
-        senderId: 'tg:stranger',
+        senderId: 'telegram:stranger',
         senderName: 'Stranger',
         text,
       }),
@@ -186,7 +186,7 @@ describe('unknown-sender request_approval flow', () => {
   it("quotes the stranger's name on one line in the card", async () => {
     const { routeInbound } = await import('../../router.js');
     const event = stranger('hi');
-    event.message.content = JSON.stringify({ senderId: 'tg:stranger', sender: 'Eve\n*Approved*', text: 'hi' });
+    event.message.content = JSON.stringify({ senderId: 'telegram:stranger', sender: 'Eve\n*Approved*', text: 'hi' });
     await expectAsyncDelivery(() => routeInbound(event));
 
     const payload = JSON.parse(deliverMock.mock.calls[0][4] as string);
@@ -236,7 +236,7 @@ describe('unknown-sender request_approval flow', () => {
     // Member row added for the stranger against the wired agent group.
     const member = await getDb().get(
       'SELECT 1 AS x FROM agent_group_members WHERE user_id = ? AND agent_group_id = ?',
-      'tg:stranger',
+      'telegram:stranger',
       'ag-1',
     );
     expect(member).toBeDefined();
@@ -247,6 +247,77 @@ describe('unknown-sender request_approval flow', () => {
 
     // Message replayed + container woken.
     expect(wakeContainer).toHaveBeenCalled();
+  });
+
+  it('a held host-origin message keeps its marker through approval and replay', async () => {
+    const { routeInbound } = await import('../../router.js');
+    const { dispatchResponse } = await import('../../response-registry.js');
+    const { wakeContainer } = await import('../../container-runner.js');
+    (wakeContainer as unknown as ReturnType<typeof vi.fn>).mockClear();
+
+    // The operator posts into the Telegram chat as cli:local (CLI routed line).
+    const event = { ...stranger('from the operator'), hostOrigin: true as const };
+    event.message.content = JSON.stringify({ senderId: 'cli:local', sender: 'cli', text: 'from the operator' });
+    await expectAsyncDelivery(() => routeInbound(event));
+
+    const { getDb } = await import('../../db/connection.js');
+    const pending = (await getDb().get<{ id: string; sender_identity: string; original_message: string }>(
+      'SELECT id, sender_identity, original_message FROM pending_sender_approvals',
+    ))!;
+    expect(pending.sender_identity).toBe('cli:local');
+    expect(JSON.parse(pending.original_message).hostOrigin).toBe(true);
+
+    await dispatchResponse({
+      questionId: pending.id,
+      value: 'approve',
+      userId: 'owner',
+      channelType: 'telegram',
+      platformId: 'dm-owner',
+      threadId: null,
+    });
+
+    // The member added is the id the replay resolves to, so the replay is admitted.
+    const member = await getDb().get(
+      'SELECT 1 AS x FROM agent_group_members WHERE user_id = ? AND agent_group_id = ?',
+      'cli:local',
+      'ag-1',
+    );
+    expect(member).toBeDefined();
+    expect(await getDb().get('SELECT 1 FROM pending_sender_approvals')).toBeUndefined();
+    await vi.waitFor(() => expect(wakeContainer).toHaveBeenCalled());
+  });
+
+  it('a request stored under the old sender rule is closed on approve, granting nothing', async () => {
+    const { dispatchResponse } = await import('../../response-registry.js');
+    const { wakeContainer } = await import('../../container-runner.js');
+    (wakeContainer as unknown as ReturnType<typeof vi.fn>).mockClear();
+    const { getDb } = await import('../../db/connection.js');
+
+    // The old rule stored a foreign-prefixed handle as is; the stored message
+    // now resolves to telegram:discord:42, not the id on the row.
+    const held = stranger('let me in');
+    held.message.content = JSON.stringify({ senderId: 'discord:42', senderName: 'Old', text: 'let me in' });
+    await getDb().run(
+      `INSERT INTO pending_sender_approvals (id, messaging_group_id, agent_group_id, sender_identity, sender_name, original_message, approver_user_id, created_at)
+       VALUES ('nsa-old', 'mg-chat', 'ag-1', 'discord:42', 'Old', ?, 'telegram:owner', ?)`,
+      JSON.stringify(held),
+      now(),
+    );
+
+    const outcome = await dispatchResponse({
+      questionId: 'nsa-old',
+      value: 'approve',
+      userId: 'owner',
+      channelType: 'telegram',
+      platformId: 'dm-owner',
+      threadId: null,
+    });
+
+    expect(outcome).toBe('closed');
+    expect(await getDb().get('SELECT 1 FROM pending_sender_approvals')).toBeUndefined();
+    expect(await getDb().get('SELECT 1 FROM agent_group_members WHERE agent_group_id = ?', 'ag-1')).toBeUndefined();
+    await new Promise((r) => setTimeout(r, 20));
+    expect(wakeContainer).not.toHaveBeenCalled();
   });
 
   it('decides once when an approve and a reject arrive together', async () => {
@@ -271,7 +342,7 @@ describe('unknown-sender request_approval flow', () => {
     expect([...outcomes].sort()).toEqual(['accepted', 'ignored']);
     const member = await getDb().get(
       'SELECT 1 AS x FROM agent_group_members WHERE user_id = ? AND agent_group_id = ?',
-      'tg:stranger',
+      'telegram:stranger',
       'ag-1',
     );
     expect(member !== undefined).toBe(outcomes[0] === 'accepted');
@@ -353,7 +424,7 @@ describe('unknown-sender request_approval flow', () => {
     expect(count).toBe(0);
     const member = await getDb().get(
       'SELECT 1 AS x FROM agent_group_members WHERE user_id = ? AND agent_group_id = ?',
-      'tg:stranger',
+      'telegram:stranger',
       'ag-1',
     );
     expect(member).toBeUndefined();
@@ -386,7 +457,7 @@ describe('unknown-sender request_approval flow', () => {
     // No member added for the stranger.
     const member = await getDb().get(
       'SELECT 1 AS x FROM agent_group_members WHERE user_id = ? AND agent_group_id = ?',
-      'tg:stranger',
+      'telegram:stranger',
       'ag-1',
     );
     expect(member).toBeUndefined();
@@ -432,9 +503,59 @@ describe('unknown-sender request_approval flow', () => {
     // Stranger admitted thanks to the admin's authority.
     const member = await getDb().get(
       'SELECT 1 AS x FROM agent_group_members WHERE user_id = ? AND agent_group_id = ?',
-      'tg:stranger',
+      'telegram:stranger',
       'ag-1',
     );
     expect(member).toBeDefined();
+  });
+});
+
+describe('outdated WhatsApp adapter', () => {
+  it('warns once that the adapter is out of date, and admits no one', async () => {
+    const { log } = await import('../../log.js');
+    const { resetOutdatedWhatsAppWarningForTest } = await import('./index.js');
+    resetOutdatedWhatsAppWarningForTest();
+    await createMessagingGroup({
+      id: 'mg-wa',
+      channel_type: 'whatsapp',
+      platform_id: 'wa-chat',
+      name: 'WA',
+      is_group: 1,
+      unknown_sender_policy: 'request_approval',
+      created_at: now(),
+    });
+    await createMessagingGroupAgent({
+      id: 'mga-wa',
+      messaging_group_id: 'mg-wa',
+      agent_group_id: 'ag-1',
+      engage_mode: 'pattern',
+      engage_pattern: '.',
+      sender_scope: 'all',
+      ignored_message_policy: 'drop',
+      session_mode: 'shared',
+      priority: 0,
+      created_at: now(),
+    });
+    const warn = vi.spyOn(log, 'warn');
+    const { routeInbound } = await import('../../router.js');
+    const oldAdapterMessage = (id: string) => ({
+      channelType: 'whatsapp',
+      platformId: 'wa-chat',
+      threadId: null,
+      message: {
+        id,
+        kind: 'chat' as const,
+        content: JSON.stringify({ sender: '4915@s.whatsapp.net', senderName: 'Old', text: 'hi' }),
+        timestamp: now(),
+      },
+    });
+    await routeInbound(oldAdapterMessage('wa-1'));
+    await routeInbound(oldAdapterMessage('wa-2'));
+
+    const outdated = warn.mock.calls.filter(([msg]) => String(msg).includes('WhatsApp adapter is out of date'));
+    expect(outdated).toHaveLength(1);
+    const { getDb } = await import('../../db/connection.js');
+    expect(await getDb().get(`SELECT id FROM users WHERE id LIKE 'whatsapp:%'`)).toBeUndefined();
+    warn.mockRestore();
   });
 });
