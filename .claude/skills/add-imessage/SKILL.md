@@ -1,6 +1,6 @@
 ---
 name: add-imessage
-description: Add iMessage to NanoClaw — one channel, two backends. Local (this Mac's chat.db via the Chat SDK bridge; macOS + Full Disk Access) or Hosted iMessage (via photon.codes — native spectrum-ts with a device-login wizard; any OS, no Mac relay). Triggers on "add imessage", "connect imessage", "add photon", "imessage via photon", "native imessage".
+description: Add iMessage to NanoClaw — one channel, two backends. Local (this Mac's chat.db via native @spectrum-ts/imessage-local; macOS + Full Disk Access) or Hosted iMessage (via photon.codes — native spectrum-ts with a device-login wizard; any OS, no Mac relay). Triggers on "add imessage", "connect imessage", "add photon", "imessage via photon", "native imessage".
 ---
 
 # Add iMessage
@@ -8,8 +8,9 @@ description: Add iMessage to NanoClaw — one channel, two backends. Local (this
 NanoClaw talks to iMessage through a single **`imessage`** channel with two
 pluggable backends:
 
-- **Local (this Mac)** — the Chat SDK bridge over `chat-adapter-imessage`,
-  reading this Mac's signed-in iMessage account (`chat.db`). macOS only; the
+- **Local (this Mac)** — a native adapter over Photon's
+  `@spectrum-ts/imessage-local` provider, reading and sending through this
+  Mac's signed-in iMessage account (`chat.db` + Messages.app). macOS only; the
   Node binary needs Full Disk Access.
 - **Hosted iMessage (via photon.codes)** — a native adapter over Photon's
   `spectrum-ts` gRPC stream. The hosted service owns the iMessage line, so
@@ -71,10 +72,10 @@ import './imessage.js';
 Pinned to an exact version — the supply-chain policy rejects ranges and
 `latest`. Install only the chosen backend's package.
 
-**Local** — the Chat SDK iMessage adapter. Its `chat.db` reader
-(`@photon-ai/imessage-kit`) brings its own `better-sqlite3` 12.x, which ships no
-prebuilt binary, and NanoClaw doesn't run dependency build scripts, so that
-copy can't open the database. First point the reader at NanoClaw's own
+**Local** — Photon's Spectrum core plus its local iMessage provider. Its
+`chat.db` reader (`@photon-ai/imessage-kit`) declares its own `better-sqlite3`
+12.x, which ships no prebuilt binary, and NanoClaw doesn't run dependency build
+scripts, so that copy can't open the database. First point the reader at NanoClaw's own
 prebuilt `better-sqlite3` (`$better-sqlite3` is pnpm's reference to the version
 NanoClaw pins). The reinstall applies it to an install that already has the
 adapter, since the step below skips a package that is already present:
@@ -85,8 +86,23 @@ pnpm install --no-frozen-lockfile
 ```
 
 ```nc:dep when:backend=local
-chat-adapter-imessage@0.1.1
+@spectrum-ts/core@12.16.0
+@spectrum-ts/imessage-local@12.16.0
 ```
+
+An install made before the local backend went native still carries
+`chat-adapter-imessage`, which the adapter no longer loads. Swap it for the
+pins above. This checks `package.json` rather than the backend answer, so an
+update that refreshes the adapter also refreshes its packages; it does nothing
+when the old package is absent:
+
+```nc:run effect:refresh
+if grep -q '"chat-adapter-imessage"' package.json; then pnpm remove chat-adapter-imessage && pnpm add --save-exact @spectrum-ts/core@12.16.0 @spectrum-ts/imessage-local@12.16.0; fi
+```
+
+The DM ids that install stored also change shape. That is a one-time data
+migration, covered under **Local backend: migrate from chat-adapter-imessage**
+below.
 
 **Hosted** — Photon's Spectrum SDK:
 
@@ -96,13 +112,13 @@ spectrum-ts@11.0.0
 
 > Pin exactly. `spectrum-ts` ships breaking majors (v11 is what the adapter
 > targets); don't `@latest`. NanoClaw's pnpm gate (`minimumReleaseAge`) requires
-> a version ≥3 days old — both pins clear it. A fresher pin needs human sign-off
+> a version ≥3 days old — every pin here clears it. A fresher pin needs human sign-off
 > before a `minimumReleaseAgeExclude` entry (CLAUDE.md → Supply Chain Security).
 
 ### 5. Build and validate
 
-Build guards the typed `createChatSdkBridge(...)` core call used by the local
-backend, and the registration test proves the channel is wired:
+Build type-checks the adapter against core, and the registration test proves
+the channel is wired:
 
 ```nc:run effect:build
 pnpm run build
@@ -114,15 +130,15 @@ pnpm exec vitest run src/channels/imessage-registration.test.ts
 Both must be clean. `imessage-registration.test.ts` imports the real channel
 barrel and asserts the registry contains `imessage` — it goes red if the
 `import './imessage.js';` line is missing or the barrel fails to evaluate. The
-adapter loads neither backend's SDK at import (hosted `spectrum-ts` only in
-`setup()`, local `chat-adapter-imessage` only in the factory), so the test
-needs no package.
+adapter loads neither backend's SDK at import (hosted `spectrum-ts` and local
+`@spectrum-ts/core` + `@spectrum-ts/imessage-local` only in `setup()`), so
+the test needs no package.
 
-For the hosted backend, also run the full adapter suite — it includes an
-integration block that exercises the real installed `spectrum-ts` (version,
-exports, builders) and auto-skips when the package is absent:
+Also run the full adapter suite. It includes integration blocks that exercise
+the real installed packages (versions, exports, builders) and auto-skip when
+a backend's packages are absent:
 
-```nc:run effect:test when:backend=hosted
+```nc:run effect:test
 pnpm exec vitest run src/channels/imessage.test.ts
 ```
 
@@ -132,7 +148,7 @@ copy has no binary, meaning step 4's override didn't land: re-run that
 override step, then this check:
 
 ```nc:run effect:test when:backend=local
-node --input-type=module -e 'import { createRequire } from "node:module"; const kit = createRequire(import.meta.resolve("chat-adapter-imessage")).resolve("@photon-ai/imessage-kit"); const Database = createRequire(kit)("better-sqlite3"); new Database(":memory:").close();'
+node --input-type=module -e 'import { createRequire } from "node:module"; const kit = createRequire(import.meta.resolve("@spectrum-ts/imessage-local")).resolve("@photon-ai/imessage-kit"); const Database = createRequire(kit)("better-sqlite3"); new Database(":memory:").close();'
 ```
 
 ## Local backend: Full Disk Access (macOS)
@@ -221,6 +237,64 @@ bash setup/lib/restart.sh
 For the hosted backend, confirm the connection came up:
 `grep "Photon channel connected" logs/nanoclaw.log | tail -1`.
 
+## Local backend: migrate from chat-adapter-imessage
+
+**Why:** the old local backend (`chat-adapter-imessage` over the Chat SDK
+bridge) stored each DM's messaging-group `platform_id` as
+`imessage:<address>`. The native backend uses the bare `<address>`, the same
+as hosted, so an old row no longer matches incoming messages or outgoing
+deliveries.
+
+**Detect:** this returns rows on an install that needs the migration, and
+nothing on a fresh one:
+
+```bash
+pnpm exec tsx scripts/q.ts data/v2.db "SELECT id, platform_id FROM messaging_groups WHERE channel_type='imessage' AND platform_id LIKE 'imessage:%'"
+```
+
+**Fix:** every step below does nothing when there are no such rows, so it's
+safe on a fresh install and safe to re-run. First back up the central DB:
+
+```nc:run when:backend=local
+[ -z "$(pnpm exec tsx scripts/q.ts data/v2.db "SELECT 1 FROM messaging_groups WHERE channel_type='imessage' AND platform_id LIKE 'imessage:%' LIMIT 1")" ] || [ -e data/backups/v2.db.pre-imessage-native ] || { mkdir -p data/backups && pnpm exec tsx scripts/q.ts data/v2.db "VACUUM INTO 'data/backups/v2.db.pre-imessage-native'"; }
+```
+
+Then rewrite the rows to the bare address and restart the agent groups wired
+to them. Restarting a group is required, not optional. A running agent keeps a
+copy of its destinations, including the old address, until its container
+next starts, and a service restart alone keeps running containers. Until then
+its replies fail with `unknown messaging group for imessage/imessage:…`. A row whose bare address already has its own
+row is left alone; the check after this step catches it:
+
+```nc:run when:backend=local
+ags=$(pnpm exec tsx scripts/q.ts data/v2.db "SELECT DISTINCT a.agent_group_id FROM messaging_group_agents a JOIN messaging_groups m ON m.id = a.messaging_group_id WHERE m.channel_type='imessage' AND m.platform_id LIKE 'imessage:%'") && pnpm exec tsx scripts/q.ts data/v2.db "UPDATE messaging_groups SET platform_id = substr(platform_id, 10) WHERE channel_type='imessage' AND platform_id LIKE 'imessage:%' AND NOT EXISTS (SELECT 1 FROM messaging_groups b WHERE b.channel_type='imessage' AND b.platform_id = substr(messaging_groups.platform_id, 10))" && for g in $ags; do bin/ncl groups restart --id "$g" || exit 1; done
+```
+
+**Verify:** no old-format rows remain:
+
+```nc:run effect:check when:backend=local
+[ -z "$(pnpm exec tsx scripts/q.ts data/v2.db "SELECT id FROM messaging_groups WHERE channel_type='imessage' AND platform_id LIKE 'imessage:%'")" ]
+```
+
+If rows remain, each one has a duplicate: a second row already holds the bare
+address. Usually that's an empty row created when the old adapter first
+mis-addressed a message. List both rows, along with the wirings
+(`messaging_group_agents`) on each. Keep the row whose wirings you want, delete
+the other with `bin/ncl messaging-groups delete --id <id>`, and re-run this
+section.
+
+Send the agent a message and confirm it replies. Its
+first reply comes from a freshly started container with the new address.
+
+**Rollback:** check out the previous `src/channels/imessage.ts`, run
+`pnpm remove @spectrum-ts/core @spectrum-ts/imessage-local`, then
+`pnpm add --save-exact chat-adapter-imessage@0.1.1`. Then restore the old ids,
+either by stopping the service and restoring
+`data/backups/v2.db.pre-imessage-native`, or with this rewrite (DMs only):
+`UPDATE messaging_groups SET platform_id = 'imessage:' || platform_id WHERE
+channel_type='imessage' AND platform_id NOT LIKE 'imessage:%' AND platform_id
+NOT LIKE '%;%'`. Finish by restarting the service and the same agent groups.
+
 ## Resolve your iMessage handle
 
 The agent greets you in the iMessage conversation tied to the handle you
@@ -267,9 +341,9 @@ wires it to an existing agent group.
 - **terminology**: iMessage has 1:1 "chats" (DMs) and group chats. Photon
   (hosted) calls each conversation a "space".
 - **platform-id-format**: DM = your bare handle (E.164 phone, or email for
-  local) — direct-addressable; the user id is `imessage:<handle>`. Group
-  (hosted) = the opaque Spectrum space id.
-- **how-to-find-id**: DMs use the counterpart's phone/email. Groups (hosted) are
+  local) — direct-addressable, on both backends; the user id is
+  `imessage:<handle>`. Group = the chat's opaque space id.
+- **how-to-find-id**: DMs use the counterpart's phone/email. Groups are
   discovered on first message —
   `pnpm exec tsx scripts/q.ts data/v2.db "SELECT platform_id, name FROM messaging_groups WHERE channel_type='imessage'"`
 - **supports-threads**: no
@@ -277,6 +351,13 @@ wires it to an existing agent group.
 - **default-isolation**: One agent per install. Multiple DMs with the same
   operator can share an agent group; groups with other people should typically
   use `isolated` session mode.
+
+### Local features
+
+Text DMs in and out (the agent can message an address first), attachments in
+and out, and `ask_user_question` via slash replies. The local provider has no
+markdown (replies go out as plain text), outbound tapbacks (dropped with a
+warning), typing indicators or read receipts.
 
 ### Hosted features
 
@@ -307,6 +388,16 @@ install made before step 4 set its override. Re-run `/add-imessage` with the
 `local` backend: step 4 sets the override and reinstalls, and the skill
 restarts the service.
 
+**Local: replies fail with `unknown messaging group for imessage/imessage:…`.**
+A messaging group still has its old `imessage:`-prefixed id, or a running agent
+still holds the old address. Run **Local backend: migrate from
+chat-adapter-imessage** above. It rewrites the rows and restarts the wired
+agent groups.
+
+**Local: `the Spectrum SDK is not installed`.** Re-run step 4
+(`pnpm install @spectrum-ts/core@12.16.0 @spectrum-ts/imessage-local@12.16.0`)
+and restart.
+
 **`spectrum-ts` not installed** (hosted) — re-run step 4
 (`pnpm install spectrum-ts@11.0.0`) and restart.
 
@@ -326,8 +417,8 @@ conversation.
 **Adapter installed but silent.** Run
 `pnpm exec vitest run src/channels/imessage-registration.test.ts` — red means
 the barrel import or the package install drifted, so re-run the Apply steps.
-If green, confirm the backend connected (hosted:
-`grep "Photon channel connected" logs/nanoclaw.log`), restart the service
+If green, confirm the backend connected
+(`grep -E "Photon channel connected|iMessage \(local\) channel connected" logs/nanoclaw.log`), restart the service
 (`bash setup/lib/restart.sh`), then check `logs/nanoclaw.error.log`.
 
 More in [docs/imessage.md](docs.md).
