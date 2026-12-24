@@ -6,7 +6,7 @@ import { promisify } from 'node:util';
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { stageOnecliFile } from './onecli-files.js';
+import { combinedCaBundle, stageOnecliFile } from './onecli-files.js';
 
 let dir: string;
 beforeEach(() => {
@@ -97,5 +97,20 @@ describe('persistent OneCLI files', () => {
     expect(() => stageOnecliFile(dir, 'stub', 'sensitive')).toThrow('full');
     expect(fs.readdirSync(path.join(dir, 'onecli'))).toEqual(['.pending-unrelated']);
     expect(fs.readFileSync(unrelated, 'utf8')).toBe('keep');
+  });
+});
+
+describe('combined CA bundle', () => {
+  it('finds the openSUSE/SLES host trust store at /etc/ssl/ca-bundle.pem', () => {
+    const real = fs.readFileSync;
+    vi.spyOn(fs, 'readFileSync').mockImplementation(((file: fs.PathOrFileDescriptor, ...rest: unknown[]) => {
+      if (file === '/etc/ssl/ca-bundle.pem') return 'SYSTEM\n';
+      if (typeof file === 'string' && file.startsWith('/etc/')) {
+        throw Object.assign(new Error(`ENOENT: ${file}`), { code: 'ENOENT' });
+      }
+      return (real as (...a: unknown[]) => unknown)(file, ...rest);
+    }) as typeof fs.readFileSync);
+
+    expect(combinedCaBundle('ONECLI')).toBe('SYSTEM\nONECLI\n');
   });
 });
