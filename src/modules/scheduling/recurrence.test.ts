@@ -180,12 +180,12 @@ describe('handleRecurrence — a schedule that cannot be read', () => {
 
   it('pauses the series, keeps its schedule, and leaves a note saying how to repair it', async () => {
     const db = freshDb();
-    seedCompleted(db, '0 9 * * 0,7');
+    seedCompleted(db, '0 99 * * *');
     await handleRecurrence(wrapSqliteInbound(db), fakeSession());
 
     const [original, next] = rows(db);
     expect(original.recurrence).toBeNull();
-    expect(next).toMatchObject({ status: 'paused', recurrence: '0 9 * * 0,7', series_id: 'task-bad' });
+    expect(next).toMatchObject({ status: 'paused', recurrence: '0 99 * * *', series_id: 'task-bad' });
     const note = fs.readFileSync(path.join(TEST_DIR, 'groups', 'g-test', 'tasks', 'task-bad.md'), 'utf8');
     expect(note).toContain('cannot be read');
     expect(note).toContain('ncl tasks update --id task-bad --recurrence');
@@ -194,10 +194,10 @@ describe('handleRecurrence — a schedule that cannot be read', () => {
 
   it('pauses a failed occurrence the same way', async () => {
     const db = freshDb();
-    seedCompleted(db, '0 9 * * 0,7');
+    seedCompleted(db, '0 99 * * *');
     db.prepare(`UPDATE messages_in SET status='failed' WHERE id='task-bad'`).run();
     await handleRecurrence(wrapSqliteInbound(db), fakeSession());
-    expect(rows(db)[1]).toMatchObject({ status: 'paused', recurrence: '0 9 * * 0,7' });
+    expect(rows(db)[1]).toMatchObject({ status: 'paused', recurrence: '0 99 * * *' });
   });
 
   it('does not act on the series again on later sweeps', async () => {
@@ -210,7 +210,7 @@ describe('handleRecurrence — a schedule that cannot be read', () => {
 
   it('still re-arms the other series in the same sweep', async () => {
     const db = freshDb();
-    seedCompleted(db, '0 9 * * 0,7');
+    seedCompleted(db, '0 99 * * *');
     insertTaskRow(db, {
       id: 'task-ok',
       seriesId: 'task-ok',
@@ -223,6 +223,33 @@ describe('handleRecurrence — a schedule that cannot be read', () => {
 
     const armed = rows(db).filter((r) => r.series_id === 'task-ok' && r.id !== 'task-ok');
     expect(armed).toMatchObject([{ status: 'pending', recurrence: '0 9 * * *' }]);
+  });
+
+  it.each([
+    ['duplicate Sunday', '0 9 * * 0,7'],
+    ['duplicate zero in list', '0,*/15 * * * *'],
+    ['leading slash step', '/15 * * * *'],
+  ])('keeps legacy %s schedule (%s) running across two consecutive sweeps', async (_label, recurrence) => {
+    const db = freshDb();
+    insertTaskRow(db, {
+      id: 'task-legacy',
+      seriesId: 'task-legacy',
+      processAfter: '2020-01-01T00:00:00.000Z',
+      recurrence,
+      content: JSON.stringify({ prompt: 'legacy recurring task' }),
+    });
+    db.prepare(`UPDATE messages_in SET status='completed' WHERE id='task-legacy'`).run();
+
+    await handleRecurrence(wrapSqliteInbound(db), fakeSession());
+    const afterFirst = rows(db);
+    expect(afterFirst).toHaveLength(2);
+    expect(afterFirst[1]).toMatchObject({ status: 'pending', recurrence, series_id: 'task-legacy' });
+
+    db.prepare(`UPDATE messages_in SET status='completed' WHERE id = ?`).run(afterFirst[1].id);
+    await handleRecurrence(wrapSqliteInbound(db), fakeSession());
+    const afterSecond = rows(db);
+    expect(afterSecond).toHaveLength(3);
+    expect(afterSecond[2]).toMatchObject({ status: 'pending', recurrence, series_id: 'task-legacy' });
   });
 });
 

@@ -5,6 +5,7 @@ import { TIMEZONE } from '../../config.js';
 import type { TaskRecord } from '../../mailbox/index.js';
 import { resolveTaskSession, withMailboxSession } from '../../session-manager.js';
 import { parseZonedToUtc } from '../../timezone.js';
+import { parseCronExpression } from './cron.js';
 
 export const MAX_DAILY_FIRES = 4;
 
@@ -75,7 +76,7 @@ export function validateRecurrence(value: string | null | undefined, tz: string 
 }
 
 export function nextCronRun(recurrence: string, tz: string = TIMEZONE): string {
-  const next = CronExpressionParser.parse(recurrence, { tz }).next().toISOString();
+  const next = parseCronExpression(recurrence, { tz }).next().toISOString();
   if (!next) throw new Error(`--recurrence has no upcoming run: ${recurrence}`);
   return next;
 }
