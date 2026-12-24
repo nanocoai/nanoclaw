@@ -37,7 +37,7 @@ vi.mock('../../session-manager.js', async () => ({
 import { wakeContainer } from '../../container-runner.js';
 import { closeDb, createAgentGroup, initTestDb, runMigrations } from '../../db/index.js';
 import { createPendingQuestion, createSession, getPendingQuestion } from '../../db/sessions.js';
-import { dispatchResponse, registerResponseHandler } from '../../response-registry.js';
+import { dispatchResponse, registerResponseHandler, type ResponsePayload } from '../../response-registry.js';
 import { writeSessionMessage } from '../../session-manager.js';
 import './index.js';
 
@@ -48,8 +48,19 @@ const approvalClicks = vi.fn(async (payload: { questionId: string }) =>
 registerResponseHandler(approvalClicks);
 
 const now = () => new Date().toISOString();
-const answer = (value: string) =>
-  dispatchResponse({ questionId: 'q-1', value, userId: 'u', channelType: 'slack', platformId: 'C1', threadId: null });
+const answer = (
+  value: string,
+  origin: Partial<Pick<ResponsePayload, 'channelType' | 'platformId' | 'threadId'>> = {},
+) =>
+  dispatchResponse({
+    questionId: 'q-1',
+    value,
+    userId: 'u',
+    channelType: 'slack',
+    platformId: 'C1',
+    threadId: null,
+    ...origin,
+  });
 
 beforeEach(async () => {
   vi.clearAllMocks();
@@ -87,6 +98,43 @@ afterEach(async () => {
 });
 
 describe('question answers', () => {
+  it.each([
+    ['another channel', { channelType: 'discord' }],
+    ['another chat', { platformId: 'C2' }],
+    ['a missing chat', { platformId: '' }],
+    ['a thread in the root chat', { threadId: 'C1:t1' }],
+  ] as const)('refuses an answer from %s without consuming the question', async (_, origin) => {
+    expect(await answer('a', origin)).toBe('refused');
+    expect(writeSessionMessage).not.toHaveBeenCalled();
+    expect(wakeContainer).not.toHaveBeenCalled();
+    expect(approvalClicks).not.toHaveBeenCalled();
+    expect(await getPendingQuestion('q-1')).toBeDefined();
+    expect(await answer('b')).toBe('accepted');
+  });
+
+  it('accepts a root-chat thread ID for a question delivered without a thread', async () => {
+    expect(await answer('a', { threadId: 'C1' })).toBe('accepted');
+    expect(writeSessionMessage).toHaveBeenCalledTimes(1);
+  });
+
+  it('requires the exact thread when the question was sent to a thread', async () => {
+    const original = (await getPendingQuestion('q-1'))!;
+    await createPendingQuestion({ ...original, question_id: 'q-thread', thread_id: 'C1:t1' });
+    const click = (threadId: string | null) =>
+      dispatchResponse({
+        questionId: 'q-thread',
+        value: 'a',
+        userId: 'u',
+        channelType: 'slack',
+        platformId: 'C1',
+        threadId,
+      });
+    for (const other of [null, 'C1', 'C1:t2']) expect(await click(other)).toBe('refused');
+    expect(writeSessionMessage).not.toHaveBeenCalled();
+    expect(await click('C1:t1')).toBe('accepted');
+    expect(writeSessionMessage).toHaveBeenCalledTimes(1);
+  });
+
   it('lets only one of two concurrent answers reach the agent', async () => {
     const outcomes = await Promise.all([answer('a'), answer('b')]);
     expect([...outcomes].sort()).toEqual(['accepted', 'ignored']);
