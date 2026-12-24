@@ -47,6 +47,11 @@ nanoclaw.pid
 # Skills system (local per-installation state)
 .nanoclaw/
 
+# Claude Code scheduler state (durable /loop and cron jobs, plus their lock),
+# written per machine by the operator's own sessions.
+/.claude/scheduled_tasks.json
+/.claude/scheduled_tasks.lock
+
 agents-sdk-docs
 .agents
 AGENTS.md
