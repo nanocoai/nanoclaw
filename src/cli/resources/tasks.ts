@@ -162,7 +162,7 @@ async function taskTimezone(
   const after = str(args.process_after);
   if (source === 'unknown' && (recurrence || (after && !hasExplicitOffset(after)))) {
     throw new Error(
-      'Timezone is unknown for this session. Ask the user for their timezone and retry with --timezone <IANA id>.',
+      'Timezone is unknown for this session. Ask the user for their timezone first (save it for them if available, or pass --timezone <IANA id> on the task). Do not guess.',
     );
   }
   // Only pin a task when its clock is independent of the group default.

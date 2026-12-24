@@ -273,7 +273,7 @@ describe('tasks CLI resource', () => {
     registerSessionTimezoneResolver(async () => ({ timezone: null, source: 'unknown' }));
     const prompt = 'ping';
     const process_after = '2099-01-01T09:00';
-    const refused = { ok: false, error: { message: expect.stringContaining('retry with --timezone') } };
+    const refused = { ok: false, error: { message: expect.stringContaining('Ask the user for their timezone first') } };
     expect(await task('create', { prompt, process_after })).toMatchObject(refused);
     expect(await task('create', { prompt, recurrence: '0 9 * * *', process_after: process_after + 'Z' })).toMatchObject(
       refused,
