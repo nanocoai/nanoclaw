@@ -1,5 +1,5 @@
 /**
- * Template = Agent Plugins 1.0.0 plugin directory. This is the flag-day
+ * Template = Agent Plugins plugin directory. This is the flag-day
  * reader: plugin.json is the only hard requirement; skills, mcp.json, and the
  * NanoClaw extension (persona, context, tasks) are all optional, so a plain
  * conformant third-party plugin stamps fine. The pre-plugin template layout
@@ -70,8 +70,13 @@ export function parseTemplate(dir: string): Template {
   }
   const manifest = parsePluginManifest(manifestRaw);
   const { skills, report: skillsReport } = readPluginSkills(dir);
-  const { servers, report: mcpReport } = readPluginMcp(dir);
+  const { servers, report: mcpReport } = readPluginMcp(dir, manifest.spec);
   const extension = readNanoclawExtension(dir, manifest.extensions);
+  // The spec lets a client support a version without running its hooks.
+  const hooksReport =
+    manifest.spec.hooks && fs.existsSync(path.join(dir, 'hooks.json'))
+      ? ['hooks.json: NanoClaw does not run plugin hooks yet; ignored']
+      : [];
 
   return {
     name: manifest.name,
@@ -82,6 +87,6 @@ export function parseTemplate(dir: string): Template {
     skills,
     tasks: extension.tasks,
     dir: path.resolve(dir),
-    report: [...manifest.report, ...skillsReport, ...mcpReport, ...extension.report],
+    report: [...manifest.report, ...skillsReport, ...mcpReport, ...hooksReport, ...extension.report],
   };
 }
