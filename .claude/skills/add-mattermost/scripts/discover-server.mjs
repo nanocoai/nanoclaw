@@ -2,6 +2,9 @@ import { readFile } from 'node:fs/promises';
 import { execFileSync } from 'node:child_process';
 
 const PING_PATH = '/api/v4/system/ping';
+// Per local command (mmctl, docker). Tests raise it: a loaded machine can take longer than 3s
+// just to start a fake mmctl.
+const COMMAND_TIMEOUT_MS = Number(process.env.MATTERMOST_DISCOVERY_COMMAND_TIMEOUT_MS) || 3000;
 
 function normalize(value) {
   try {
@@ -44,7 +47,7 @@ async function isMattermost(baseUrl) {
 
 function commandWorks(command, args) {
   try {
-    execFileSync(command, args, { stdio: 'ignore', timeout: 3000 });
+    execFileSync(command, args, { stdio: 'ignore', timeout: COMMAND_TIMEOUT_MS });
     return true;
   } catch {
     return false;
@@ -75,7 +78,7 @@ function localConfigAccess(baseUrl) {
   try {
     const names = execFileSync('docker', ['ps', '--format', '{{.Names}}\t{{.Image}}\t{{.Ports}}'], {
       encoding: 'utf8',
-      timeout: 3000,
+      timeout: COMMAND_TIMEOUT_MS,
     });
     for (const row of names.split(/\r?\n/)) {
       const [name, image = '', ports = ''] = row.split('\t');
