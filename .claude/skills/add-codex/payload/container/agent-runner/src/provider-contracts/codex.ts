@@ -28,8 +28,9 @@ const RUNTIME_SEAM_VERSION = 1;
 // files would be written twice per query.
 codexRuntimeOwnership.contractOwnsRuntimeFiles = true;
 
-// Keep the payload compatible with cores that predate the optional tone field.
+// Keep the payload compatible with cores that predate the optional tone and memory budget fields.
 export const codexRuntimeContract: ProviderRuntimeContract & {
+  memoryBudgetChars: number;
   configuration: { tone: typeof codexTone };
 } = {
   seamVersion: RUNTIME_SEAM_VERSION,
@@ -45,6 +46,8 @@ export const codexRuntimeContract: ProviderRuntimeContract & {
   lifecycle: { beforeQuery: writeCodexRuntimeFiles },
   history: { afterExchange: archiveCodexExchange },
   textDelivery: 'result',
+  // reconcileCodexHooksJson lifts Codex's own hook output cap.
+  memoryBudgetChars: 32_000,
   commands: { formatting: 'xml' },
 };
 

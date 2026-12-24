@@ -41,6 +41,7 @@ import type {
 
 import { memoryContextForSessionStart, type MemorySessionHookRegistration } from '../memory/session-hook.js';
 import { archiveProviderExchange } from '../provider-contracts/exchange-archive.js';
+import { CURSOR_MEMORY_BUDGET_CHARS } from './cursor-hook.js';
 import { registerProvider } from './provider-registry.js';
 import type {
   AgentProvider,
@@ -854,7 +855,9 @@ export class CursorProvider implements AgentProvider {
       // it reports no source to tell the two apart. Resumes already have that
       // context, and follow-up pushes skip it.
       if (!injectedMemory) {
-        const memory = memoryContextForSessionStart(input.continuation ? 'resume' : 'startup', input.cwd);
+        const memory = memoryContextForSessionStart(input.continuation ? 'resume' : 'startup', input.cwd, {
+          budgetChars: CURSOR_MEMORY_BUDGET_CHARS,
+        });
         if (memory) parts.push(memory);
         injectedMemory = true;
       }

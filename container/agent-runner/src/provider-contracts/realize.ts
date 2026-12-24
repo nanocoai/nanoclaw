@@ -5,7 +5,7 @@ import {
   type RuntimeCallbackEffects,
   type RuntimeConfigurationInputs,
 } from './registry.js';
-import type { MemorySessionHookRegistration } from '../memory/session-hook.js';
+import { withMemoryBudget, type MemorySessionHookRegistration } from '../memory/session-hook.js';
 import { getProviderRuntimeContract } from '../providers/provider-registry.js';
 import type { AgentProvider, ProviderExchange } from '../providers/types.js';
 
@@ -66,10 +66,11 @@ export function registerProviderMemorySessionHook(
   provider: AgentProvider,
   hook: MemorySessionHookRegistration,
 ): void {
+  const contract = getProviderRuntimeContract(providerName);
+  hook = withMemoryBudget(hook, contract?.memoryBudgetChars);
   const inputs = providerInputs.get(provider) ?? {};
   inputs.memory = hook;
   providerInputs.set(provider, inputs);
-  const contract = getProviderRuntimeContract(providerName);
   contract?.lifecycle?.memorySessionHookRegistration?.(hook);
   // The memory capability's input is the hook itself, so it is resolved here
   // — the one moment core has it — and handed to the provider alongside.

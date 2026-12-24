@@ -191,7 +191,7 @@ describe('Codex config TOML', () => {
     expect(hooks.hooks.SessionStart).toEqual([
       {
         matcher: 'startup|clear|compact',
-        hooks: [{ type: 'command', command: 'bun /app/src/memory/hook.ts', timeout: 10 }],
+        hooks: [{ type: 'command', command: 'bun /app/src/memory/hook.ts', timeout: 10, additionalContextLimit: 0 }],
       },
     ]);
     expect(CODEX_APP_SERVER_ARGS).toContain('--dangerously-bypass-hook-trust');
@@ -279,6 +279,7 @@ describe('Codex config TOML', () => {
               matcher: '.*',
               hooks: [
                 { type: 'command', command: 'bun /app/src/memory-hook.ts' },
+                { type: 'command', command: 'bun /app/src/memory/hook.ts /workspace/agent 16000' },
                 { type: 'command', command: 'custom-start' },
               ],
             },
@@ -304,7 +305,7 @@ describe('Codex config TOML', () => {
     ).toEqual([
       {
         matcher: 'startup|clear|compact',
-        hooks: [{ type: 'command', command: 'bun /app/src/memory/hook.ts', timeout: 10 }],
+        hooks: [{ type: 'command', command: 'bun /app/src/memory/hook.ts', timeout: 10, additionalContextLimit: 0 }],
       },
     ]);
   });

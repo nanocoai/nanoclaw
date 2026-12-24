@@ -15,6 +15,9 @@ import fs from 'fs';
 
 import { memoryContextForSessionStart, type MemorySessionStartSource } from '../memory/session-hook.js';
 
+/** Memory goes into the prompt here, and Cursor does not cap it. */
+export const CURSOR_MEMORY_BUDGET_CHARS = 32_000;
+
 export function resolveSource(argv: string[], stdin: string): MemorySessionStartSource {
   if (argv.includes('--compact')) return 'compact';
   try {
@@ -36,7 +39,7 @@ export function hookPayload(
   baseDir?: string,
 ): { user_message?: string } {
   if (source !== 'compact') return {};
-  const context = memoryContextForSessionStart(source, baseDir);
+  const context = memoryContextForSessionStart(source, baseDir, { budgetChars: CURSOR_MEMORY_BUDGET_CHARS });
   // Cursor's preCompact response copies only user_message into the compaction request.
   return context ? { user_message: context } : {};
 }
