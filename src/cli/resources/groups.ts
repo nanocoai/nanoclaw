@@ -33,7 +33,7 @@ import {
   restampAgentFromTemplate,
   type RestampResult,
 } from '../../templates/restamp.js';
-import { isValidTimezone } from '../../timezone.js';
+import { isIanaTimezone } from '../../timezone.js';
 import type { AgentGroup, ContainerConfigRow } from '../../types.js';
 import { registerResource } from '../crud.js';
 import { localizeIsoTimestamps } from '../format.js';
@@ -49,7 +49,7 @@ function parseTimezoneFlag(value: unknown): string | null | undefined {
   if (value === undefined) return undefined;
   const tz = String(value);
   if (tz === '') return null;
-  if (!isValidTimezone(tz)) {
+  if (!isIanaTimezone(tz)) {
     throw new Error(
       `invalid --timezone: "${tz}" is not an IANA timezone id (e.g. "Europe/Lisbon"); pass "" to follow the install default`,
     );

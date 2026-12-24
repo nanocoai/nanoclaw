@@ -42,6 +42,7 @@ import { getSession } from './db/sessions.js';
 import { deliverSessionMessages, registerPostDeliveryHook, setDeliveryAdapter } from './delivery.js';
 import { inboundDbPath, outboundDbPath } from './mailbox/sqlite/paths.js';
 import { createDestination } from './modules/agent-to-agent/db/agent-destinations.js';
+import { notifyAgent } from './modules/approvals/primitive.js';
 import { createScheduledTask, prepareScheduledTask } from './modules/scheduling/create.js';
 import { parseTaskContent } from './modules/scheduling/task-content.js';
 import { resolveSession, sessionDir, withMailboxSession } from './session-manager.js';
@@ -204,6 +205,16 @@ describe('ncl tasks create records the thread it was asked from', () => {
     const { session } = await resolveSession('ag-1', 'mg-1', 'T-origin', 'per-thread');
     inbound(session, 'in-other', 'slack:C2', 'T-other');
     expect((await createTaskFrom(session, 'in-other')).originThreadId).toBeNull();
+  });
+
+  it('a per-thread session answering a host note, such as an approval result, records its own thread', async () => {
+    const { session } = await resolveSession('ag-1', 'mg-1', 'T-origin', 'per-thread');
+    await notifyAgent(session, 'Approved and sent');
+    const db = new Database(inboundDbPath(session.agent_group_id, session.id));
+    const note = db.prepare("SELECT id FROM messages_in WHERE channel_type = 'agent'").get() as { id: string };
+    db.close();
+    const task = await createTaskFrom(session, note.id);
+    expect(task).toMatchObject({ originThreadId: 'T-origin', originMessagingGroupId: 'mg-1' });
   });
 
   it('a made-up message id gives no thread', async () => {

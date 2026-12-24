@@ -14,12 +14,16 @@ From the host, pass the agent group that should own the task:
 ncl tasks create \
   --group <agent-group-id> \
   --name "weekday briefing" \
+  --timezone Asia/Tokyo \
   --recurrence "0 9 * * 1-5" \
   --prompt "Prepare the weekday briefing and send it to telegram"
 ```
 
-The first run is calculated from the cron schedule. Cron expressions use the
-NanoClaw installation timezone.
+The example runs at 9 AM on Tokyo weekdays. The first run comes from the cron
+schedule unless you supply `--process-after`. Use an IANA name with its exact
+capitalization. Without `--timezone`, a new task saves a session-specific zone
+when available. Otherwise it follows the group's timezone, which defaults to
+the installation timezone.
 
 Inside an agent container, `--group` is filled in automatically with that
 agent's group.
@@ -36,8 +40,10 @@ ncl tasks create \
   --prompt "Remind me to call Dana"
 ```
 
-`--process-after` accepts an ISO 8601 timestamp or a local time interpreted in
-the installation timezone.
+`--process-after` accepts a local time in the task's timezone or an ISO 8601
+timestamp with `Z` or an explicit offset. The latter identifies an exact instant.
+If the session timezone is unknown, a local time or cron schedule requires
+`--timezone <IANA>`. An absolute one-time reminder still works.
 
 ## Delivery and run logs
 
@@ -57,11 +63,18 @@ ncl tasks get <task-id> --group <agent-group-id>
 ```bash
 ncl tasks list --group <agent-group-id>
 ncl tasks update <task-id> --group <agent-group-id> --prompt "New prompt"
+ncl tasks update <task-id> --group <agent-group-id> --timezone Europe/Lisbon
 ncl tasks pause <task-id> --group <agent-group-id>
 ncl tasks resume <task-id> --group <agent-group-id>
 ncl tasks cancel <task-id> --group <agent-group-id>
 ncl tasks delete <task-id> --group <agent-group-id>
 ```
+
+Changing the timezone of a recurring task recalculates the next run unless
+you supply `--process-after`. Editing only the cron expression keeps the next
+run in place. Editing only `--process-after` uses the saved zone, then the
+session or group default, without changing the series timezone. Check
+`next_run_local` and `timezone` in the result when confirming the schedule.
 
 `cancel` stops the live task but keeps its history. `delete` permanently removes
 the whole task series and its history.

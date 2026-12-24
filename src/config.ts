@@ -4,7 +4,7 @@ import path from 'path';
 
 import { readEnvFile } from './env.js';
 import { getContainerImageBase, getDefaultContainerImage, getInstallSlug } from './install-slug.js';
-import { isValidTimezone } from './timezone.js';
+import { normalizeStoredTimezone } from './timezone.js';
 
 // Read config values from .env (falls back to process.env).
 const envConfig = readEnvFile([
@@ -142,11 +142,11 @@ export function getWebhookHost(): string {
 }
 
 // Timezone for scheduled tasks, message formatting, etc.
-// Validates each candidate is a real IANA identifier before accepting.
 function resolveConfigTimezone(): string {
   const candidates = [process.env.TZ, envConfig.TZ, Intl.DateTimeFormat().resolvedOptions().timeZone];
   for (const tz of candidates) {
-    if (tz && isValidTimezone(tz)) return tz;
+    const timezone = normalizeStoredTimezone(tz);
+    if (timezone) return timezone;
   }
   return 'UTC';
 }

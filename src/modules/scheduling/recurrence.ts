@@ -20,6 +20,7 @@ import { log } from '../../log.js';
 import type { Session } from '../../types.js';
 import type { InboundMailbox } from '../../mailbox/index.js';
 import { appendRunLog } from './run-log.js';
+import { parseTaskContent } from './task-content.js';
 
 // Consecutive pre-task-script failures (the series' trailing FAILED runs —
 // derived from occurrence rows, no stored counter) throttle a broken monitor
@@ -50,14 +51,15 @@ async function appendHostTaskNote(agentGroupId: string, seriesId: string, note: 
 
 export async function handleRecurrence(inDb: InboundMailbox, session: Session): Promise<void> {
   const recurring = inDb.getCompletedRecurring();
-  // Resolved per call, not cached at module load: a group timezone change
-  // (approved `groups config update --timezone`) must shift the series from
-  // the very next re-arm.
-  const tz = await resolveGroupTimezone(session.agent_group_id);
+  // Unpinned series follow group changes on their next run.
+  let groupTimezone: string | undefined;
 
   for (const msg of recurring) {
     try {
-      // Interpret the cron expression in the user's timezone. v1 did this
+      const tz =
+        parseTaskContent(msg.content).scheduleTimezone ??
+        (groupTimezone ??= await resolveGroupTimezone(session.agent_group_id));
+      // Interpret the cron expression in the schedule's or group's timezone. v1 did this
       // (src/v1/task-scheduler.ts:20-49); without it, a task written "0 9 * * *"
       // by an agent running in a user's local TZ fires at 09:00 UTC instead of
       // 09:00 user-local.

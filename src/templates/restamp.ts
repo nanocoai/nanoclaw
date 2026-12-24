@@ -26,7 +26,7 @@ import { findTaskSessions } from '../db/sessions.js';
 import { resolveGroupFolderPath } from '../group-folder.js';
 import { PERSONA_PREPEND_FILE, readGroupPersona } from '../group-persona.js';
 import { log } from '../log.js';
-import { createScheduledTask, taskNameSlug } from '../modules/scheduling/create.js';
+import { createScheduledTask, nextCronRun, taskNameSlug } from '../modules/scheduling/create.js';
 import { parseTaskContent } from '../modules/scheduling/task-content.js';
 import { withExistingMailboxSession } from '../session-manager.js';
 import type { AgentGroup } from '../types.js';
@@ -378,14 +378,17 @@ export async function restampAgentFromTemplate(
       ...(customized ? { customized: true } : {}),
       note: `series ${match.seriesId}; status "${match.status}" kept`,
     });
+    const scheduleChanged = match.recurrence !== prepared.recurrence;
+    const processAfter =
+      scheduleChanged && match.scheduleTimezone
+        ? nextCronRun(task.schedule, match.scheduleTimezone)
+        : prepared.processAfter;
     ops.push(async () => {
       await withExistingMailboxSession(group.id, match.sessionId, (mailbox) =>
         mailbox.updateTask(match.seriesId, {
           prompt: prepared.prompt,
           script: prepared.script,
-          ...(match.recurrence !== prepared.recurrence
-            ? { recurrence: prepared.recurrence, processAfter: prepared.processAfter }
-            : {}),
+          ...(scheduleChanged ? { recurrence: prepared.recurrence, processAfter } : {}),
         }),
       );
     });
@@ -507,6 +510,7 @@ interface TaskSeriesMatch {
   live: boolean;
   status: string;
   recurrence: string | null;
+  scheduleTimezone?: string | null;
   prompt: string;
   script: string | null;
 }
@@ -533,6 +537,7 @@ async function findTaskSeriesBySlug(agentGroupId: string, slug: string): Promise
       live: row.status === 'pending' || row.status === 'paused',
       status: row.status,
       recurrence: row.recurrence,
+      scheduleTimezone: content.scheduleTimezone,
       prompt: content.prompt,
       script: content.script,
     };

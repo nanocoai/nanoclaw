@@ -71,6 +71,7 @@ export type Task = TaskWrite;
 export interface TaskUpdate {
   prompt?: string;
   script?: string | null;
+  scheduleTimezone?: string;
   recurrence?: string | null;
   processAfter?: string;
 }

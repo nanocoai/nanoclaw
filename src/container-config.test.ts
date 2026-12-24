@@ -15,7 +15,9 @@ import {
   CONTAINER_PLUGINS_DIR,
   configFromDb,
   parseMcpServerConfig,
+  registerSessionTimezoneResolver,
   resolveGroupTimezone,
+  resolveSessionTimezone,
   sanitizeStoredMcpServers,
   validateMcpServerName,
 } from './container-config.js';
@@ -40,6 +42,7 @@ describe('resolveGroupTimezone', () => {
     await ensureContainerConfig(GROUP.id);
   });
   afterEach(async () => {
+    registerSessionTimezoneResolver(null);
     await closeDb();
   });
 
@@ -48,12 +51,59 @@ describe('resolveGroupTimezone', () => {
     expect(await resolveGroupTimezone('ag-no-such-group')).toBe(TIMEZONE);
   });
 
+  it('uses the session result or falls back to the validated group and install defaults', async () => {
+    const ctx = { agentGroupId: GROUP.id, sessionId: 'chat' };
+    expect(await resolveSessionTimezone(ctx)).toEqual({ timezone: TIMEZONE, source: 'install' });
+    await updateContainerConfigScalars(GROUP.id, { timezone: 'Asia/Tokyo' });
+    registerSessionTimezoneResolver(async () => null);
+    expect(await resolveSessionTimezone(ctx)).toEqual({ timezone: 'Asia/Tokyo', source: 'group' });
+    for (const timezone of ['Not/AZone', 'asia/jerusalem', 'asia/kolkata', '+02:00']) {
+      registerSessionTimezoneResolver(async () => ({ timezone, source: 'session' }));
+      expect(await resolveSessionTimezone(ctx)).toEqual({ timezone: 'Asia/Tokyo', source: 'group' });
+    }
+    registerSessionTimezoneResolver(async () => ({ timezone: null, source: 'unknown' }));
+    expect(await resolveSessionTimezone(ctx)).toEqual({ timezone: null, source: 'unknown' });
+    registerSessionTimezoneResolver(null);
+    await updateContainerConfigScalars(GROUP.id, { timezone: 'Not/AZone' });
+    expect(await resolveSessionTimezone(ctx)).toEqual({ timezone: TIMEZONE, source: 'install' });
+  });
+
+  it('keeps stored offsets returned by the resolver for group and install clocks', async () => {
+    for (const source of ['group', 'install'] as const) {
+      const clock = { timezone: '+02:00', source };
+      registerSessionTimezoneResolver(async () => clock);
+      expect(await resolveSessionTimezone({ agentGroupId: GROUP.id })).toEqual(clock);
+    }
+  });
+
+  it('falls back to the group or install clock when the resolver throws', async () => {
+    const ctx = { agentGroupId: GROUP.id };
+    registerSessionTimezoneResolver(async () => {
+      throw new Error('lookup unavailable');
+    });
+    expect(await resolveSessionTimezone(ctx)).toEqual({ timezone: TIMEZONE, source: 'install' });
+    await updateContainerConfigScalars(GROUP.id, { timezone: '+02:00' });
+    expect(await resolveSessionTimezone(ctx)).toEqual({ timezone: '+02:00', source: 'group' });
+  });
+
   it('returns a valid override, and falls back to global on an invalid stored value', async () => {
     await updateContainerConfigScalars(GROUP.id, { timezone: 'Asia/Tokyo' });
     expect(await resolveGroupTimezone(GROUP.id)).toBe('Asia/Tokyo');
 
     await updateContainerConfigScalars(GROUP.id, { timezone: 'Not/AZone' });
     expect(await resolveGroupTimezone(GROUP.id)).toBe(TIMEZONE);
+  });
+
+  it('uses the correct case for a saved group zone on the host and in the container', async () => {
+    await updateContainerConfigScalars(GROUP.id, { timezone: 'america/new_york' });
+    expect(await resolveGroupTimezone(GROUP.id)).toBe('America/New_York');
+    expect(await resolveSessionTimezone({ agentGroupId: GROUP.id })).toEqual({
+      timezone: 'America/New_York',
+      source: 'group',
+    });
+    const row = (await getContainerConfig(GROUP.id))!;
+    expect(configFromDb(row, GROUP).timezone).toBe('America/New_York');
+    expect(row.timezone).toBe('america/new_york');
   });
 
   it('configFromDb ships a valid timezone to the container and drops an invalid one', async () => {

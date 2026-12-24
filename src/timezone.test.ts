@@ -1,6 +1,6 @@
 import { describe, it, expect } from 'vitest';
 
-import { formatLocalTime, isValidTimezone, parseZonedToUtc, resolveTimezone } from './timezone.js';
+import { formatLocalTime, isIanaTimezone, isValidTimezone, parseZonedToUtc, resolveTimezone } from './timezone.js';
 
 // --- formatLocalTime ---
 
@@ -33,7 +33,43 @@ describe('formatLocalTime', () => {
   });
 });
 
+describe('isIanaTimezone', () => {
+  it('accepts supported names and exact-case aliases', () => {
+    const aliases = `UTC Etc/UTC GMT Etc/GMT Etc/GMT+12 Etc/GMT-14 America/Port-au-Prince
+      US/Eastern US/Central US/Mountain US/Pacific US/Alaska US/Hawaii US/Arizona
+      Europe/Kyiv Europe/Kiev Asia/Kolkata Asia/Calcutta Asia/Ho_Chi_Minh Asia/Saigon
+      America/Argentina/Buenos_Aires America/Buenos_Aires Canada/Eastern Canada/Central Canada/Mountain Canada/Pacific
+      Africa/Asmera America/Catamarca America/Coral_Harbour America/Cordoba America/Godthab
+      America/Indianapolis America/Jujuy America/Louisville America/Mendoza Asia/Katmandu Asia/Rangoon
+      Atlantic/Faeroe Pacific/Enderbury Pacific/Ponape Pacific/Truk`;
+    expect(
+      [...Intl.supportedValuesOf('timeZone'), ...aliases.split(/\s+/)].filter((tz) => !isIanaTimezone(tz)),
+    ).toEqual([]);
+  });
+
+  it('rejects case changes and raw offsets for new clocks', () => {
+    const invalid = `us/pacific Us/Pacific US/pacific gmt etc/utc ETC/UTC asia/kolkata europe/kyiv
+      America/New_york America/Argentina/buenos_aires +02:00`;
+    expect(invalid.split(/\s+/).filter(isIanaTimezone)).toEqual([]);
+  });
+
+  it('repairs saved names and keeps offsets on read', () => {
+    expect(resolveTimezone('america/new_york')).toBe('America/New_York');
+    expect(['Asia/Kolkata', 'Asia/Calcutta']).toContain(resolveTimezone('asia/kolkata'));
+    expect(['US/Pacific', 'America/Los_Angeles']).toContain(resolveTimezone('us/pacific'));
+    expect(resolveTimezone('+02:00')).toBe('+02:00');
+  });
+});
+
 describe('isValidTimezone', () => {
+  it('rejects case changes but accepts aliases and stored offsets', () => {
+    expect(isValidTimezone('asia/jerusalem')).toBe(false);
+    expect(isValidTimezone('America/New_york')).toBe(false);
+    expect(isValidTimezone('Asia/Kolkata')).toBe(true);
+    expect(isValidTimezone('US/Pacific')).toBe(true);
+    expect(isValidTimezone('+02:00')).toBe(true);
+  });
+
   it('accepts valid IANA identifiers', () => {
     expect(isValidTimezone('America/New_York')).toBe(true);
     expect(isValidTimezone('UTC')).toBe(true);
@@ -53,6 +89,11 @@ describe('isValidTimezone', () => {
 });
 
 describe('resolveTimezone', () => {
+  it('repairs saved casing while preserving correctly spelled aliases', () => {
+    expect(resolveTimezone('America/New_york')).toBe('America/New_York');
+    expect(resolveTimezone('US/Pacific')).toBe('US/Pacific');
+  });
+
   it('returns the timezone if valid', () => {
     expect(resolveTimezone('America/New_York')).toBe('America/New_York');
   });

@@ -12,6 +12,7 @@ import '../modules/index.js';
 import { getCurrentInReplyTo } from '../db/session-state.js';
 import { getAgentMailbox, readMailboxContext } from '../mailbox/index.js';
 import type { AgentMailbox } from '../mailbox/types.js';
+import { formatLocalStamp, getTimezone } from '../timezone.js';
 
 import { readStdinJsonArgs, StdinJsonInputError } from './stdin-json.js';
 
@@ -159,30 +160,12 @@ function printUsage(): void {
 // Formatting (mirrors src/cli/format.ts on the host)
 // ---------------------------------------------------------------------------
 
-// Mirrors localizeIsoTimestamps in src/cli/format.ts (self-contained — no
-// imports from agent-runner). Human display shows local time (container TZ
-// env = install timezone); --json keeps the ISO machine contract. Only whole
-// ISO-instant strings convert — embedded occurrences may be machine payloads.
+// Human output uses the session clock. JSON keeps UTC instants unchanged.
 const ISO_UTC_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d+)?)?Z$/;
-
-// "YYYY-MM-DD HH:mm" — round-trips through parseZonedToUtc (naive = local
-// wall-clock), so a value copied from human output into --process-after
-// means what it shows.
-function localTime(iso: string): string {
-  return new Date(iso).toLocaleString('sv-SE', {
-    timeZone: process.env.TZ || 'UTC',
-    year: 'numeric',
-    month: '2-digit',
-    day: '2-digit',
-    hour: '2-digit',
-    minute: '2-digit',
-    hour12: false,
-  });
-}
 
 function localizeIsoTimestamps(value: unknown): unknown {
   if (typeof value === 'string') {
-    return ISO_UTC_RE.test(value) ? localTime(value) : value;
+    return ISO_UTC_RE.test(value) ? formatLocalStamp(new Date(value), getTimezone()) : value;
   }
   if (Array.isArray(value)) return value.map(localizeIsoTimestamps);
   if (value && typeof value === 'object') {

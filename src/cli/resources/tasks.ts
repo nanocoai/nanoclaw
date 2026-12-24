@@ -1,7 +1,7 @@
 import fs from 'fs';
 
-import { TIMEZONE } from '../../config.js';
-import { resolveGroupTimezone } from '../../container-config.js';
+import { resolveGroupTimezone, resolveSessionTimezone } from '../../container-config.js';
+import { formatLocalTime, hasExplicitOffset, isIanaTimezone } from '../../timezone.js';
 import {
   deleteSession,
   findTaskSessions,
@@ -106,8 +106,9 @@ function withInbound<T>(session: ScopedSession, fn: (mailbox: InboundMailbox) =>
   return withExistingMailboxSession(session.agent_group_id, session.id, fn);
 }
 
-function toOutput(session: ScopedSession, row: TaskRow) {
+function toOutput(session: ScopedSession, row: TaskRow, effectiveTz: string) {
   const content = parseTaskContent(row.content);
+  const timezone = content.scheduleTimezone ?? effectiveTz;
   return {
     agent_group_id: session.agent_group_id,
     session_id: session.id,
@@ -115,6 +116,8 @@ function toOutput(session: ScopedSession, row: TaskRow) {
     row_id: row.id,
     status: row.status,
     process_after: row.processAfter,
+    timezone,
+    next_run_local: row.processAfter ? formatLocalTime(row.processAfter, timezone) : null,
     recurrence: row.recurrence,
     prompt: content.prompt.length > 120 ? content.prompt.slice(0, 117) + '...' : content.prompt,
     has_script: content.script ? 1 : 0,
@@ -138,6 +141,40 @@ function taskId(args: Record<string, unknown>): string {
   return id;
 }
 
+async function taskTimezone(
+  agentGroupId: string,
+  ctx: CallerContext,
+  args: Record<string, unknown>,
+  recurrence: string | null | undefined,
+  stored?: string | null,
+): Promise<{ timezone: string; scheduleTimezone?: string }> {
+  if (args.timezone !== undefined) {
+    if (!isIanaTimezone(args.timezone)) throw new Error('--timezone must be an IANA timezone id, e.g. Europe/Lisbon');
+    return { timezone: args.timezone, scheduleTimezone: args.timezone };
+  }
+  if (stored) return { timezone: stored };
+
+  const { timezone, source } = await resolveSessionTimezone(
+    ctx.caller === 'agent'
+      ? { agentGroupId, sessionId: ctx.sessionId, threadId: ctx.threadId, messagingGroupId: ctx.messagingGroupId }
+      : { agentGroupId },
+  );
+  const after = str(args.process_after);
+  if (source === 'unknown' && (recurrence || (after && !hasExplicitOffset(after)))) {
+    throw new Error(
+      'Timezone is unknown for this session. Ask the user for their timezone first (save it for them if available, or pass --timezone <IANA id> on the task). Do not guess.',
+    );
+  }
+  // Only pin a task when its clock is independent of the group default.
+  if (
+    timezone &&
+    (source === 'session' || source === 'explicit' || timezone !== (await resolveGroupTimezone(agentGroupId)))
+  ) {
+    return { timezone, scheduleTimezone: timezone };
+  }
+  return { timezone: timezone ?? (await resolveGroupTimezone(agentGroupId)) };
+}
+
 async function createTask(args: Record<string, unknown>, ctx: CallerContext) {
   const group = groupArg(args, ctx);
   if (!group) throw new Error('--group is required');
@@ -145,6 +182,7 @@ async function createTask(args: Record<string, unknown>, ctx: CallerContext) {
   if (!prompt) throw new Error('--prompt is required');
   const recurrence = normalizeNullableString(args.recurrence) ?? null;
   const script = normalizeNullableString(args.script) ?? null;
+  const { timezone, scheduleTimezone } = await taskTimezone(group, ctx, args, recurrence);
   const prepared = prepareScheduledTask({
     name: str(args.name),
     prompt,
@@ -152,18 +190,18 @@ async function createTask(args: Record<string, unknown>, ctx: CallerContext) {
     processAfter: str(args.process_after),
     script,
     dangerouslyOverrideRecurrenceLimit: bool(args.dangerously_override_recurrence_limit),
-    timezone: await resolveGroupTimezone(group),
+    timezone,
   });
   const { session, row } = await createScheduledTask(
     group,
     prepared,
-    { originSessionId: ctx.caller === 'agent' ? ctx.sessionId : null },
+    { originSessionId: ctx.caller === 'agent' ? ctx.sessionId : null, scheduleTimezone },
     // Its replies to this chat go back into the thread it was asked in, unless asked for at the top level.
     ctx.caller === 'agent'
       ? { threadId: bool(args.top_level) ? null : ctx.threadId, messagingGroupId: ctx.messagingGroupId || null }
       : undefined,
   );
-  return toOutput(session, row);
+  return toOutput(session, row, timezone);
 }
 
 /**
@@ -235,9 +273,13 @@ function enrichListRow(db: InboundMailbox, base: ReturnType<typeof toOutput>) {
 async function listTasks(args: Record<string, unknown>, ctx: CallerContext) {
   const status = statusFilter(args);
   const rows = [];
+  const timezones = new Map<string, string>();
   for (const session of await selectedSessions(args, ctx)) {
+    const group = session.agent_group_id;
+    const timezone = timezones.get(group) ?? (await resolveGroupTimezone(group));
+    timezones.set(group, timezone);
     const sessionRows = await withInbound(session, (db) =>
-      selectLiveTasks(db, status).map((row) => enrichListRow(db, toOutput(session, row))),
+      selectLiveTasks(db, status).map((row) => enrichListRow(db, toOutput(session, row, timezone))),
     );
     if (sessionRows) rows.push(...sessionRows);
   }
@@ -247,14 +289,14 @@ async function listTasks(args: Record<string, unknown>, ctx: CallerContext) {
 async function getTask(args: Record<string, unknown>, ctx: CallerContext) {
   const id = taskId(args);
   for (const session of await selectedSessions(args, ctx)) {
-    const found = await withInbound(session, (db) => {
+    const found = await withInbound(session, async (db) => {
       const row = selectTask(db, id);
       if (!row) return undefined;
       const seriesKey = row.seriesId ?? row.id;
       const stats = seriesStats(db, seriesKey);
       const content = parseTaskContent(row.content);
       return {
-        ...toOutput(session, row),
+        ...toOutput(session, row, content.scheduleTimezone ?? (await resolveGroupTimezone(session.agent_group_id))),
         prompt: content.prompt,
         script: content.script,
         origin_session_id: content.originSessionId,
@@ -329,50 +371,59 @@ async function updateTaskCommand(args: Record<string, unknown>, ctx: CallerConte
   const recurrence = normalizeNullableString(args.recurrence);
   const script = normalizeNullableString(args.script);
 
-  // Wall-clock fields (--process-after, cron grid) are interpreted in the
-  // owning group's timezone, so the task's group must be resolved before
-  // parsing. The same lookup yields the task's current script for the
-  // recurrence-limit check.
-  let ownerGroup: string | undefined;
-  let currentScript: string | null = null;
-  let currentRecurrence: string | null = null;
-  if (args.process_after !== undefined || recurrence !== undefined) {
-    for (const session of await selectedSessions(args, ctx)) {
-      const row = await withInbound(session, (db) => selectTask(db, id));
-      if (row) {
-        ownerGroup = session.agent_group_id;
-        currentScript = parseTaskContent(row.content).script;
-        currentRecurrence = row.recurrence;
-        break;
-      }
-    }
-  }
-  const tz = ownerGroup ? await resolveGroupTimezone(ownerGroup) : TIMEZONE;
-
-  if (args.process_after !== undefined) update.processAfter = parseProcessAfter(args.process_after, tz);
-  if (recurrence !== undefined) {
-    validateRecurrence(recurrence, tz);
-    // Effective script AFTER this update: the new value when provided
-    // (including an explicit clear), else whatever the task already has.
-    const scriptAfter: string | null = script !== undefined ? script : currentScript;
-    enforceRecurrenceLimit(recurrence, bool(args.dangerously_override_recurrence_limit), scriptAfter != null, tz);
-    update.recurrence = recurrence;
-    // A changed schedule moves the next run onto its own grid; without this
-    // the task would still fire at the time the old schedule had set.
-    if (recurrence && recurrence !== currentRecurrence && args.process_after === undefined) {
-      update.processAfter = nextCronRun(recurrence, tz);
-    }
-  }
   if (script !== undefined) update.script = script;
-  const fields = Object.keys(update);
-  if (fields.length === 0) throw new Error('nothing to update');
+  const hasScheduleArgs = args.process_after !== undefined || recurrence !== undefined || args.timezone !== undefined;
+  if (!hasScheduleArgs && !Object.keys(update).length) throw new Error('nothing to update');
 
   let touched = 0;
+  let saved;
   for (const session of await selectedSessions(args, ctx)) {
-    touched += (await withInbound(session, (mailbox) => mailbox.updateTask(id, update))) ?? 0;
+    const row = await withInbound(session, (db) => selectTask(db, id));
+    if (!row) continue;
+    // A session resolver may itself need the mailbox. Release it before calling out.
+    const content = parseTaskContent(row.content);
+    const changes = { ...update };
+    const group = session.agent_group_id;
+    const currentZone = content.scheduleTimezone ?? (await resolveGroupTimezone(group));
+    const recurrenceChanged = recurrence !== undefined && recurrence !== row.recurrence;
+    const changesSeries = args.timezone !== undefined || recurrenceChanged;
+    const { timezone, scheduleTimezone } =
+      changesSeries || args.process_after !== undefined
+        ? await taskTimezone(group, ctx, args, recurrence, content.scheduleTimezone)
+        : { timezone: currentZone };
+
+    // A one-off next-run edit uses the caller's clock without pinning the series.
+    if (changesSeries && scheduleTimezone) changes.scheduleTimezone = scheduleTimezone;
+    if (recurrence !== undefined) {
+      validateRecurrence(recurrence, timezone);
+      const scriptAfter = script !== undefined ? script : content.script;
+      enforceRecurrenceLimit(
+        recurrence,
+        bool(args.dangerously_override_recurrence_limit),
+        scriptAfter != null,
+        timezone,
+      );
+      changes.recurrence = recurrence;
+    }
+    const cron = recurrence === undefined ? row.recurrence : recurrence;
+    const timezoneChanged = changes.scheduleTimezone !== undefined && timezone !== currentZone;
+    if (args.process_after !== undefined) {
+      changes.processAfter = parseProcessAfter(args.process_after, timezone);
+    } else if (cron && (recurrenceChanged || timezoneChanged)) {
+      changes.processAfter = nextCronRun(cron, timezone);
+    }
+
+    const result = await withInbound(session, (db) => {
+      const count = db.updateTask(id, changes);
+      if (!count) return;
+      touched += count;
+      const output = toOutput(session, selectTask(db, id)!, currentZone);
+      return { fields: Object.keys(changes), timezone: output.timezone, next_run_local: output.next_run_local };
+    });
+    if (result) saved = result;
   }
-  if (touched === 0) throw new Error(`no live task matched: ${id}`);
-  return { series_id: id, touched, fields };
+  if (!saved) throw new Error(`no live task matched: ${id}`);
+  return { series_id: id, touched, ...saved };
 }
 
 async function cancelTaskCommand(args: Record<string, unknown>, ctx: CallerContext) {
@@ -518,7 +569,12 @@ registerResource({
           name: 'recurrence',
           type: 'string',
           description:
-            'Cron expression (instance TZ). First run derives from the cron grid when --process-after is omitted.',
+            'Cron expression in the task timezone. First run derives from the cron grid when --process-after is omitted.',
+        },
+        {
+          name: 'timezone',
+          type: 'string',
+          description: 'IANA timezone for local times and cron, e.g. Europe/Lisbon.',
         },
         {
           name: 'dangerously_override_recurrence_limit',
@@ -549,7 +605,7 @@ registerResource({
       ],
       examples: [
         `# Recurring — --recurrence alone is enough; the first run comes off the cron grid:\nncl tasks create --name "sales briefing" --prompt "Send the weekday sales briefing" --recurrence "0 9 * * 1-5"`,
-        `# One-shot — --process-after required (UTC, offset, or naive-local in the instance TZ):\nncl tasks create --name "ping" --prompt "Remind me to call Dana" --process-after "tomorrow 18:00"`,
+        `# One-shot — --process-after required (UTC, offset, or local in the task timezone):\nncl tasks create --name "ping" --prompt "Remind me to call" --process-after "2030-06-01T18:00" --timezone Europe/Lisbon`,
         `# Monitor — script gates the run; the agent wakes only when something matters:\nncl tasks create --name "alert watch" --recurrence "*/15 * * * *" \\\n  --prompt "Investigate the alerts in the script data and notify me if serious" \\\n  --script 'c=$(curl -sf https://example.com/api/alerts | jq length) || exit 0\necho "{\\"wakeAgent\\": $([ "$c" -gt 0 ] && echo true || echo false), \\"data\\": {\\"alerts\\": $c}}"'`,
       ],
       handler: async (args, ctx) => createTask(args, ctx),
@@ -590,6 +646,11 @@ registerResource({
         { name: 'prompt', type: 'string', description: 'Replace the task prompt.' },
         { name: 'process_after', type: 'string', description: 'New next-run time (ISO 8601 or naive local).' },
         { name: 'recurrence', type: 'string', description: 'New cron expression; "null"/"none" clears it (one-shot).' },
+        {
+          name: 'timezone',
+          type: 'string',
+          description: 'IANA timezone for local times and cron, e.g. Europe/Lisbon.',
+        },
         {
           name: 'dangerously_override_recurrence_limit',
           type: 'boolean',

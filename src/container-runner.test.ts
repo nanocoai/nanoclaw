@@ -12,8 +12,8 @@ import os from 'os';
 import path from 'path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
-import { CONTAINER_CPU_LIMIT, CONTAINER_MEMORY_LIMIT } from './config.js';
-import type { ContainerConfig } from './container-config.js';
+import { CONTAINER_CPU_LIMIT, CONTAINER_MEMORY_LIMIT, TIMEZONE } from './config.js';
+import type { ContainerConfig, ResolvedSessionTimezone } from './container-config.js';
 import {
   armSessionLifecycle,
   composeSessionSpec,
@@ -109,6 +109,7 @@ function compose(
     gateway?: Record<string, unknown>;
     contribution?: Record<string, unknown>;
     containerConfig?: ContainerConfig;
+    sessionTimezone?: ResolvedSessionTimezone;
   } = {},
 ) {
   return composeSessionSpec({
@@ -117,6 +118,7 @@ function compose(
     containerName: 'nanoclaw-v2-agent-one-1700000000000',
     mounts,
     containerConfig: overrides.containerConfig ?? containerConfig,
+    sessionTimezone: overrides.sessionTimezone,
     mailboxEnvironment: { NANOCLAW_MAILBOX_BACKEND: 'sqlite' },
     contribution: (overrides.contribution ?? {}) as never,
     gateway: {
@@ -140,6 +142,24 @@ function composeWithFolder(folder: string) {
 }
 
 describe('composeSessionSpec', () => {
+  it('always sends the clock and its source, including the fallback for unknown sessions', () => {
+    const config = { ...containerConfig, timezone: 'Asia/Tokyo' };
+    const env = (sessionTimezone?: ResolvedSessionTimezone) =>
+      compose({ containerConfig: config, sessionTimezone }).containers[0].env;
+    expect(compose().containers[0].env).toMatchObject({ TZ: TIMEZONE, NANOCLAW_TIMEZONE_SOURCE: 'install' });
+    expect(env()).toMatchObject({ TZ: 'Asia/Tokyo', NANOCLAW_TIMEZONE_SOURCE: 'group' });
+    for (const source of ['session', 'group', 'install'] as const) {
+      expect(env({ timezone: 'Europe/Lisbon', source })).toMatchObject({
+        TZ: 'Europe/Lisbon',
+        NANOCLAW_TIMEZONE_SOURCE: source,
+      });
+    }
+    expect(env({ timezone: null, source: 'unknown' })).toMatchObject({
+      TZ: TIMEZONE,
+      NANOCLAW_TIMEZONE_SOURCE: 'unknown',
+    });
+  });
+
   it('carries gateway lineage without overriding reserved host labels', () => {
     const spec = compose({
       gateway: {

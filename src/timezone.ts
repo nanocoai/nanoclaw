@@ -1,21 +1,46 @@
-/**
- * Check whether a timezone string is a valid IANA identifier
- * that Intl.DateTimeFormat can use.
- */
-export function isValidTimezone(tz: string): boolean {
+// Linux TZ is case-sensitive. Intl accepts wrong-case input and lists only one spelling of some zones.
+const aliases = `UTC Etc/UTC GMT Etc/GMT
+  US/Eastern US/Central US/Mountain US/Pacific US/Alaska US/Hawaii US/Arizona
+  Canada/Eastern Canada/Central Canada/Mountain Canada/Pacific
+  Europe/Kyiv Europe/Kiev Asia/Kolkata Asia/Calcutta Asia/Ho_Chi_Minh Asia/Saigon
+  America/Argentina/Buenos_Aires America/Buenos_Aires America/Argentina/Cordoba America/Argentina/Jujuy
+  America/Argentina/Catamarca America/Argentina/Mendoza America/Atikokan America/Nuuk
+  America/Kentucky/Louisville America/Indiana/Indianapolis Africa/Asmara Atlantic/Faroe
+  Asia/Kathmandu Asia/Yangon Pacific/Chuuk Pacific/Pohnpei Pacific/Kanton
+  Africa/Asmera America/Catamarca America/Coral_Harbour America/Cordoba America/Godthab
+  America/Indianapolis America/Jujuy America/Louisville America/Mendoza Asia/Katmandu Asia/Rangoon
+  Atlantic/Faeroe Pacific/Enderbury Pacific/Ponape Pacific/Truk`;
+const namedZones = new Set([...Intl.supportedValuesOf('timeZone'), ...aliases.split(/\s+/)]);
+// Bun lists these named zones, while Node omits them.
+for (let hour = 1; hour <= 14; hour++) {
+  namedZones.add(`Etc/GMT-${hour}`);
+  if (hour <= 12) namedZones.add(`Etc/GMT+${hour}`);
+}
+
+export function isIanaTimezone(value: unknown): value is string {
+  return typeof value === 'string' && namedZones.has(value);
+}
+
+// Keep exact aliases intact. Older settings and tasks may have different casing or a numeric offset.
+export function normalizeStoredTimezone(tz: unknown): string | undefined {
+  if (typeof tz !== 'string' || !tz) return undefined;
+  if (namedZones.has(tz)) return tz;
   try {
-    Intl.DateTimeFormat(undefined, { timeZone: tz });
-    return true;
+    return Intl.DateTimeFormat(undefined, { timeZone: tz }).resolvedOptions().timeZone;
   } catch {
-    return false;
+    return undefined;
   }
+}
+
+export function isValidTimezone(tz: string): boolean {
+  return !!tz && normalizeStoredTimezone(tz) === tz;
 }
 
 /**
  * Return the given timezone if valid IANA, otherwise fall back to UTC.
  */
 export function resolveTimezone(tz: string): string {
-  return isValidTimezone(tz) ? tz : 'UTC';
+  return normalizeStoredTimezone(tz) ?? 'UTC';
 }
 
 /**
@@ -52,14 +77,17 @@ export function formatLocalStamp(date: Date, timezone: string): string {
   });
 }
 
+export function hasExplicitOffset(input: string): boolean {
+  return /Z$|[+-]\d{2}:?\d{2}$/.test(input.trim());
+}
+
 /**
  * Interpret a naive ISO-like timestamp (no trailing `Z`, no offset) as wall-clock
  * time in `tz` and return the corresponding UTC Date. Strings that already carry
  * offset info (`Z` or `+-HH:MM`) are passed through to the Date constructor.
  */
 export function parseZonedToUtc(input: string, tz: string): Date {
-  const hasOffset = /Z$|[+-]\d{2}:?\d{2}$/.test(input.trim());
-  if (hasOffset) return new Date(input);
+  if (hasExplicitOffset(input)) return new Date(input);
 
   const zone = resolveTimezone(tz);
   const asIfUtc = new Date(input + 'Z');

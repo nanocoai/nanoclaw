@@ -14,7 +14,7 @@ import path from 'path';
 import { DEFAULT_MODEL, FAST_MODE, GROUPS_DIR, TIMEZONE } from './config.js';
 import { getContainerConfig } from './db/container-configs.js';
 import { getAgentGroup } from './db/agent-groups.js';
-import { isValidTimezone } from './timezone.js';
+import { isIanaTimezone, normalizeStoredTimezone } from './timezone.js';
 import { log } from './log.js';
 import type { AgentGroup, ContainerConfigRow, ContainerSpeed } from './types.js';
 
@@ -268,8 +268,56 @@ export interface ContainerConfig {
  * same as no override.
  */
 export async function resolveGroupTimezone(agentGroupId: string): Promise<string> {
-  const tz = (await getContainerConfig(agentGroupId))?.timezone;
-  return tz && isValidTimezone(tz) ? tz : TIMEZONE;
+  return (await groupTimezone(agentGroupId)).timezone;
+}
+
+export type SessionTimezoneSource = 'explicit' | 'session' | 'group' | 'install' | 'unknown';
+export interface ResolvedSessionTimezone {
+  timezone: string | null;
+  source: SessionTimezoneSource;
+}
+export interface SessionTimezoneContext {
+  agentGroupId: string;
+  sessionId?: string | null;
+  threadId?: string | null;
+  messagingGroupId?: string | null;
+}
+export type SessionTimezoneResolver = (
+  ctx: SessionTimezoneContext,
+) => Promise<ResolvedSessionTimezone | null | undefined>;
+
+let sessionTimezoneResolver: SessionTimezoneResolver | null = null;
+
+export function registerSessionTimezoneResolver(resolver: SessionTimezoneResolver | null): void {
+  sessionTimezoneResolver = resolver;
+}
+
+async function groupTimezone(agentGroupId: string) {
+  const timezone = normalizeStoredTimezone((await getContainerConfig(agentGroupId))?.timezone);
+  return timezone ? { timezone, source: 'group' as const } : { timezone: TIMEZONE, source: 'install' as const };
+}
+
+export async function resolveSessionTimezone(ctx: SessionTimezoneContext): Promise<ResolvedSessionTimezone> {
+  let result;
+  try {
+    result = await sessionTimezoneResolver?.(ctx);
+    // eslint-disable-next-line no-catch-all/no-catch-all -- an optional timezone lookup must never block startup
+  } catch (err) {
+    log.warn('Session timezone lookup failed, using group default', {
+      agentGroupId: ctx.agentGroupId,
+      sessionId: ctx.sessionId,
+      err,
+    });
+  }
+  if (result) {
+    if (result.source === 'group' || result.source === 'install') {
+      const timezone = normalizeStoredTimezone(result.timezone);
+      if (timezone) return { timezone, source: result.source };
+    }
+    if (isIanaTimezone(result.timezone) || (result.source === 'unknown' && result.timezone === null)) return result;
+    log.warn('Ignoring invalid session timezone', { agentGroupId: ctx.agentGroupId, sessionId: ctx.sessionId });
+  }
+  return groupTimezone(ctx.agentGroupId);
 }
 
 /**
@@ -381,7 +429,7 @@ export function configFromDb(row: ContainerConfigRow, group: AgentGroup): Contai
     effort: row.effort ?? undefined,
     // A cleared group value falls back to the install-wide default.
     ...speedFields(parseContainerSpeed(row.speed) ?? (FAST_MODE ? 'fast' : undefined)),
-    timezone: row.timezone && isValidTimezone(row.timezone) ? row.timezone : undefined,
+    timezone: normalizeStoredTimezone(row.timezone),
     runtimeTier: parseRuntimeTier(row.runtime_tier, group.name),
   };
 }
