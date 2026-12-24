@@ -52,6 +52,11 @@ function requestedAgo(name: string, hours: number): void {
   fs.utimesSync(path.join(base, '.upkeep', name), at, at);
 }
 
+function hoursUntilNextRequest(): number {
+  const { mtimeMs } = fs.statSync(path.join(base, '.upkeep', 'tidy-memory'));
+  return 24 - (Date.now() - mtimeMs) / 3_600_000;
+}
+
 interface Task {
   name: string;
   at: string;
@@ -119,11 +124,15 @@ describe('requestUpkeep', () => {
     expect(await tasks(1)).toHaveLength(1);
     requestUpkeep(base);
     expect(await tasks(0)).toEqual([]);
+    expect(hoursUntilNextRequest()).toBeCloseTo(1, 1);
+  });
 
-    const { mtimeMs } = fs.statSync(path.join(base, '.upkeep', 'tidy-memory'));
-    const hoursLeft = 24 - (Date.now() - mtimeMs) / 3_600_000;
-    expect(hoursLeft).toBeGreaterThan(0.9);
-    expect(hoursLeft).toBeLessThanOrEqual(1);
+  it('asks again within the hour when the request could not be started', async () => {
+    write(MEMORY_INDEX_FILE, 12_000);
+    process.env.PATH = base;
+    requestUpkeep(base);
+    await Bun.sleep(300);
+    expect(hoursUntilNextRequest()).toBeCloseTo(1, 1);
   });
 
   it('waits the full day after a timeout, because the task may exist', async () => {
@@ -132,8 +141,7 @@ describe('requestUpkeep', () => {
     requestUpkeep(base);
     await tasks(1);
     await Bun.sleep(300);
-    const { mtimeMs } = fs.statSync(path.join(base, '.upkeep', 'tidy-memory'));
-    expect(Date.now() - mtimeMs).toBeLessThan(60_000);
+    expect(hoursUntilNextRequest()).toBeCloseTo(24, 1);
   });
 
   it('starts the request outside the workspace, where a conversation could leave settings for bun', async () => {

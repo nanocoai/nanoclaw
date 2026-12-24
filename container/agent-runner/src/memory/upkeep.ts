@@ -46,12 +46,18 @@ function createTask(baseDir: string, name: string, everyMs: number, prompt: stri
   const args = ['tasks', 'create', '--name', name, '--process-after', new Date().toISOString(), '--top-level'];
   // From '/': bun reads its settings from the folder it starts in, and conversations can write to the workspace.
   const child = spawn('ncl', [...args, '--prompt', prompt], { cwd: '/', stdio: ['ignore', 'ignore', 'inherit'] });
-  child.on('error', (err) => console.error(`[upkeep] Could not request ${name}: ${err.message}`));
-  child.on('exit', (code) => {
-    // 1 is a refusal, so there is no task: ask again in an hour. After a timeout (2) there may be one.
-    if (code !== 1) return;
+  // There is no task, so ask again in an hour.
+  const retrySoon = (): void => {
     const at = new Date(Date.now() - everyMs + HOUR_MS);
     fs.utimes(path.join(baseDir, RECORD_DIR, name), at, at, () => {});
+  };
+  child.on('error', (err) => {
+    console.error(`[upkeep] Could not request ${name}: ${err.message}`);
+    retrySoon();
+  });
+  // 1 is a refusal. After a timeout (2) there may be a task.
+  child.on('exit', (code) => {
+    if (code === 1) retrySoon();
   });
 }
 

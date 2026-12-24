@@ -26,6 +26,11 @@ beforeEach(() => {
 afterEach(() => fs.rmSync(BASE, { recursive: true, force: true }));
 
 describe('renderMemorySection', () => {
+  it('shows headings only when the budget leaves no room for the files', () => {
+    writeMemoryTree('i'.repeat(500), 'd'.repeat(500));
+    expect(renderMemorySection(BASE, { budgetChars: 1 })).not.toContain('d'.repeat(10));
+  });
+
   it('inlines existing untyped memory with minimal headings only', () => {
     writeMemoryTree('# Memory Index\n- [Casa](projects/casa.md)\n', 'custom doctrine\n');
 
