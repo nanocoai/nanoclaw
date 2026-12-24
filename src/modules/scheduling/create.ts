@@ -1,4 +1,5 @@
 import { randomUUID } from 'crypto';
+import { CronExpressionParser } from 'cron-parser';
 
 import { TIMEZONE } from '../../config.js';
 import type { TaskRecord } from '../../mailbox/index.js';
@@ -67,7 +68,7 @@ export function parseProcessAfter(value: unknown, tz: string = TIMEZONE): string
 export function validateRecurrence(value: string | null | undefined, tz: string = TIMEZONE): void {
   if (!value) return;
   try {
-    parseCronExpression(value, { tz });
+    CronExpressionParser.parse(value, { tz });
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     throw new Error(`invalid --recurrence: ${msg}`, { cause: err });
@@ -90,7 +91,7 @@ export function enforceRecurrenceLimit(
   // tokens, so scripted tasks may poll faster without the explicit override.
   if (!recurrence || override || hasScript) return;
   const horizon = Date.now() + 24 * 60 * 60 * 1000;
-  const interval = parseCronExpression(recurrence, { tz });
+  const interval = CronExpressionParser.parse(recurrence, { tz });
   let fires = 0;
   while (fires <= MAX_DAILY_FIRES) {
     const next = interval.next();

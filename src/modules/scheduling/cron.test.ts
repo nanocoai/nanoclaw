@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
+import { nextCronRun, validateRecurrence } from './create.js';
 import { parseCronExpression } from './cron.js';
 
 const REF = new Date('2026-06-01T00:00:00.000Z'); // Monday
@@ -23,7 +24,7 @@ describe('parseCronExpression', () => {
     ['0 9 * * SUN-THU,7', '0 9 * * 0,1,2,3,4'],
     ['0 9 * * THU,0,7', '0 9 * * 0,4'],
     ['0 9 * * THUL,0,7', '0 9 * * 0,4L'],
-    ['0 9 * * THU,/2', '0 9 * * 0,2,4,6'],
+    ['0 9 * * THU,/2', '0 9 * * 0,4'],
     ['0 9 * * 0/2,0', '0 9 * * 0,2,4,6'],
     ['0 9 * * 7/2,0', '0 9 * * 0'],
     ['0 9 * * SUNL,0L', '0 9 * * 0L'],
@@ -35,11 +36,11 @@ describe('parseCronExpression', () => {
     ['0 0-12,0 * * *', '0 0-12 * * *'],
     ['0 0,*/15 * * * *', '0 */15 * * * *'],
     ['0 9 1,1,L * *', '0 9 1,L * *'],
-    ['/15 * * * *', '*/15 * * * *'],
-    ['0 /6 * * *', '0 */6 * * *'],
-    ['0 9 * * /2', '0 9 * * */2'],
-    ['/10 * * * * *', '*/10 * * * * *'],
-    ['5,/15 * * * *', '0,5,15,30,45 * * * *'],
+    ['/15 * * * *', '0 * * * *'],
+    ['0 /6 * * *', '0 0 * * *'],
+    ['0 9 * * /2', '0 9 * * 0'],
+    ['/10 * * * * *', '0 * * * * *'],
+    ['5,/15 * * * *', '0,5 * * * *'],
     ['  0   9   *   *   0,7  ', '0 9 * * 0'],
   ])('normalizes legacy %s to match %s', (legacy, canonical) => {
     for (const tz of ['UTC', 'America/New_York', 'Asia/Jerusalem', 'Asia/Tokyo']) {
@@ -101,5 +102,12 @@ describe('parseCronExpression', () => {
     `${'0,'.repeat(600)}0 * * * *`,
   ])('still rejects genuinely invalid schedule: %s', (invalid) => {
     expect(() => parseCronExpression(invalid, { tz: 'UTC' })).toThrow();
+  });
+
+  it('keeps new schedule validation strict while nextCronRun still reads legacy schedules', () => {
+    expect(() => validateRecurrence('/15 * * * *', 'UTC')).toThrow(/invalid --recurrence/);
+    expect(() => validateRecurrence('0 9 * * 0,7', 'UTC')).toThrow(/invalid --recurrence/);
+    expect(() => nextCronRun('/15 * * * *', 'UTC')).not.toThrow();
+    expect(() => nextCronRun('0 9 * * 0,7', 'UTC')).not.toThrow();
   });
 });

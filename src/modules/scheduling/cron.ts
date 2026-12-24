@@ -76,7 +76,7 @@ function normalizeField(raw: string, spec: FieldSpec): string | null {
   const atoms = replaced.split(',');
   if (atoms.some((a) => a.length === 0)) return null;
 
-  const rewritten = atoms.map((atom) => (spec.min === 0 && /^\/\d+$/.test(atom) ? `*${atom}` : atom));
+  const rewritten = atoms.map((atom) => (spec.min === 0 && /^\/0*[1-9]\d*$/.test(atom) ? '0' : atom));
   if (rewritten.length === 1) return rewritten[0] === atoms[0] ? raw : rewritten[0];
 
   const nums = new Set<number>();
@@ -155,11 +155,11 @@ function normalizeLegacyCron(expression: string): string | null {
 }
 
 // Parse a cron expression with `cron-parser`, falling back only on error to
-// normalize forms that older schedules may contain:
-// - duplicate values in a field (e.g. `0,7`, `SUN,0`, `0,*/15`, `0,15,30,45,0`),
-//   which `cron-parser` 5.5.0 accepted when `0` was duplicated
-// - missing wildcard before a step on zero-based fields (e.g. `/15` -> `*/15`,
-//   interpreting the intended step rather than `5.5.0`'s broken `0`-only parse)
+// normalize legacy forms accepted by `cron-parser` 5.5.0 with the exact same
+// schedule times:
+// - duplicate values in a field (e.g. `0,7`, `SUN,0`, `0,*/15`, `0,15,30,45,0`)
+// - missing wildcard before a step on zero-based fields (e.g. `/15` -> `0`,
+//   matching `5.5.0`'s `0`-only evaluation so existing jobs never change cadence)
 //
 // Valid expressions return directly from `CronExpressionParser.parse` untouched.
 export function parseCronExpression(expression: string, options?: CronExpressionOptions): CronExpression {
