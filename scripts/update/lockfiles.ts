@@ -3,6 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 
 import { pinnedBunVersion } from '../provider-contract-verifier.js';
+import { MANIFESTS, mergeManifest } from './manifests.js';
 import type { CommandRunner } from './service.js';
 
 /** Lockfiles the update can rebuild from the merged manifest, and where. */
@@ -91,18 +92,50 @@ const MANUAL_STEPS =
   'git add it, commit, then resume. Never merge a lockfile by hand.';
 
 /**
+ * Resolve and stage each conflicted manifest where the install only added
+ * dependencies: one a skill added sorts next to ones upstream bumped, which
+ * git reads as one changed block. Returns the manifests it staged.
+ */
+export function stageMergedManifests(runner: CommandRunner, root: string): string[] {
+  if (!runner.tryRun('git', ['rev-parse', '-q', '--verify', 'MERGE_HEAD'], root).ok) return [];
+  const unmerged = lines(runner.run('git', ['diff', '--name-only', '--diff-filter=U'], root));
+  const staged: string[] = [];
+  for (const file of unmerged.filter((name) => MANIFESTS.includes(name))) {
+    const [base, ours, theirs] = [1, 2, 3].map((stage) => runner.tryRun('git', ['show', `:${stage}:${file}`], root));
+    if (!base.ok || !ours.ok || !theirs.ok) continue;
+    const text = mergeManifest(base.stdout, ours.stdout, theirs.stdout);
+    if (text === undefined) continue;
+    fs.writeFileSync(path.join(root, file), text);
+    runner.run('git', ['add', '--', file], root);
+    staged.push(file);
+  }
+  return staged;
+}
+
+/**
  * Finish a merge whose only conflicts are lockfiles: take upstream's copy (it
  * carries upstream's lockfile-only security bumps), let the package manager add
- * back local dependencies from the merged manifest, and commit. A failure before
- * the commit puts the conflict back as git left it.
+ * back local dependencies from the merged manifest, and commit. The lockfile
+ * beside each of `manifests` (merged by stageMergedManifests) is handled the
+ * same way even when git merged it cleanly. A failure before the commit puts
+ * the conflict back as git left it.
  */
-export function resolveLockfileConflicts(runner: CommandRunner, root: string): LockfileOutcome {
+export function resolveLockfileConflicts(
+  runner: CommandRunner,
+  root: string,
+  manifests: string[] = [],
+): LockfileOutcome {
   if (!runner.tryRun('git', ['rev-parse', '-q', '--verify', 'MERGE_HEAD'], root).ok) return { kind: 'none' };
   const unmerged = lines(runner.run('git', ['diff', '--name-only', '--diff-filter=U'], root));
   const conflicted = unmerged.filter(isLockfile);
   // A `git add` with markers still in a lockfile drops it from the list above,
   // but upstream's copy fixes it the same way.
-  const files = [...conflicted, ...markedLockfiles(runner, root).filter((file) => !conflicted.includes(file))];
+  const beside = Object.keys(LOCKFILES).filter(
+    (file) =>
+      manifests.includes(path.posix.join(LOCKFILES[file].dir, 'package.json')) &&
+      runner.tryRun('git', ['cat-file', '-e', `MERGE_HEAD:${file}`], root).ok,
+  );
+  const files = [...new Set([...conflicted, ...markedLockfiles(runner, root), ...beside])];
   if (files.length === 0) return { kind: 'none' };
   if (conflicted.length < unmerged.length) return { kind: 'mixed', files };
 
