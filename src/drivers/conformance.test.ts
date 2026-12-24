@@ -32,7 +32,13 @@ vi.mock('../log.js', () => ({
 // (anchored-dir) read open flags at load time.
 vi.mock('fs', async (importOriginal) => {
   const actual = await importOriginal<typeof import('fs')>();
-  return { default: { constants: actual.constants, existsSync: (): boolean => true } };
+  return {
+    default: {
+      constants: actual.constants,
+      existsSync: (): boolean => true,
+      lstatSync: (): { isSymbolicLink: () => boolean } => ({ isSymbolicLink: () => false }),
+    },
+  };
 });
 
 /**
@@ -442,6 +448,36 @@ describe('conformance: admission judges the path the runtime mounts', () => {
       groupScope: 'g1',
     });
     await expect(h.driver.prepare(spec)).resolves.toBeDefined();
+  });
+
+  eachDriver("accepts this group's host-only project document only when read-only and single-level", async (h) => {
+    const spec = fixtureSpec();
+    spec.containers[0].mounts.push({
+      class: 'group-state',
+      hostPath: '/install/data/v2-project-docs/g1/CLAUDE.md',
+      containerPath: '/workspace/agent/CLAUDE.md',
+      mode: 'ro',
+      groupScope: 'g1',
+    });
+    await expect(h.driver.prepare(spec)).resolves.toBeDefined();
+
+    const deniedCases = [
+      { hostPath: '/install/data/v2-project-docs/g1/CLAUDE.md', mode: 'rw' as const },
+      { hostPath: '/install/data/v2-project-docs/g2/CLAUDE.md', mode: 'ro' as const },
+      { hostPath: '/install/data/v2-project-docs/g1', mode: 'ro' as const },
+      { hostPath: '/install/data/v2-project-docs/g1/sub/CLAUDE.md', mode: 'ro' as const },
+    ];
+    for (const candidate of deniedCases) {
+      const bad = fixtureSpec();
+      bad.containers[0].mounts.push({
+        class: 'group-state',
+        hostPath: candidate.hostPath,
+        containerPath: '/workspace/agent/CLAUDE.md',
+        mode: candidate.mode,
+        groupScope: 'g1',
+      });
+      await expect(h.driver.prepare(bad)).rejects.toMatchObject({ kind: 'denied-by-policy' });
+    }
   });
 
   eachDriver('refuses two mounts claiming one containerPath', async (h) => {

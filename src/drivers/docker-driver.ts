@@ -989,12 +989,36 @@ export function normalizeDockerError(error: unknown): Error & SessionFailure {
 /**
  * Docker mounts a missing hostPath as a fresh empty directory, which silently
  * turns a typo'd file mount into an empty dir inside the container. Composition
- * already existsSync-gates these; the driver re-checks so a realization
- * cannot silently invent a mount source that composition never saw.
+ * already checks these; the driver re-checks so a realization cannot silently
+ * invent a mount source that composition never saw, and refuses symlinked
+ * group-state sources as defense in depth.
  */
 export function assertMountSourcesExist(mounts: readonly MountSpec[]): void {
   for (const mount of mounts) {
-    if (!fs.existsSync(mount.hostPath)) {
+    let stat: fs.Stats | undefined;
+    let statError: unknown;
+    try {
+      stat = fs.lstatSync(mount.hostPath);
+    } catch (err) {
+      statError = err;
+    }
+    if (!stat) {
+      const missing =
+        typeof statError === 'object' && statError !== null && 'code' in statError && statError.code === 'ENOENT';
+      throw asFailureError({
+        kind: 'spec-invalid',
+        retryable: false,
+        detail: missing ? `mount source missing: ${mount.hostPath}` : `mount source unavailable: ${mount.hostPath}`,
+      });
+    }
+    if (mount.class === 'group-state' && stat.isSymbolicLink()) {
+      throw asFailureError({
+        kind: 'denied-by-policy',
+        retryable: false,
+        detail: `group-state mount source must not be a symlink: ${mount.hostPath}`,
+      });
+    }
+    if (stat.isSymbolicLink() && !fs.existsSync(mount.hostPath)) {
       throw asFailureError({
         kind: 'spec-invalid',
         retryable: false,

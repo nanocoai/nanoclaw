@@ -33,7 +33,7 @@ import {
 import { getAllContainerConfigs, getContainerConfig } from './db/container-configs.js';
 import { updateContainerConfigScalars } from './db/container-configs.js';
 import { CONTAINER_RUNTIME_BIN } from './container-runtime.js';
-import { composeGroupProjectDoc, DEFAULT_PROJECT_DOC } from './project-doc-compose.js';
+import { composeGroupProjectDoc, DEFAULT_PROJECT_DOC, projectDocHostPath } from './project-doc-compose.js';
 import { getAgentGroup } from './db/agent-groups.js';
 import {
   getLiveHostInstance,
@@ -1181,6 +1181,33 @@ export async function resolveProviderContribution(
   return { provider, contribution: surfaces.contribution, surfaces };
 }
 
+function assertRegularProjectDocIfExists(docPath: string): boolean {
+  const projectDocsRoot = path.join(DATA_DIR, 'v2-project-docs');
+  for (const dir of [projectDocsRoot, path.dirname(docPath)]) {
+    let dirStat: fs.Stats;
+    try {
+      dirStat = fs.lstatSync(dir);
+    } catch (err) {
+      if (typeof err === 'object' && err !== null && 'code' in err && err.code === 'ENOENT') return false;
+      throw err;
+    }
+    if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) {
+      throw new Error(`Refusing project document mount from non-directory path: ${dir}`);
+    }
+  }
+  let stat: fs.Stats;
+  try {
+    stat = fs.lstatSync(docPath);
+  } catch (err) {
+    if (typeof err === 'object' && err !== null && 'code' in err && err.code === 'ENOENT') return false;
+    throw err;
+  }
+  if (stat.isSymbolicLink() || !stat.isFile()) {
+    throw new Error(`Refusing project document mount from non-regular file: ${docPath}`);
+  }
+  return true;
+}
+
 export async function buildMounts(
   agentGroup: AgentGroup,
   session: Session,
@@ -1283,10 +1310,14 @@ export async function buildMounts(
   });
 
   // The composed project document — one nested RO mount on top of the RW group
-  // dir, holding the full text of every instruction source. `container/CLAUDE.md`
+  // dir, sourced from a host-only directory outside every container mount so
+  // a concurrent session cannot swap it for a symlink. `container/CLAUDE.md`
   // is read on the host at compose time, so nothing needs it inside the container.
-  const composedProjectDocument = path.join(groupDir, projectDocument?.fileName ?? DEFAULT_PROJECT_DOC.fileName);
-  if ((projectDocument || defaultSurfaces) && fs.existsSync(composedProjectDocument)) {
+  const composedProjectDocument =
+    projectDocument || defaultSurfaces
+      ? projectDocHostPath(agentGroup.id, projectDocument?.fileName ?? DEFAULT_PROJECT_DOC.fileName)
+      : undefined;
+  if (composedProjectDocument && assertRegularProjectDocIfExists(composedProjectDocument)) {
     const mount = {
       hostPath: composedProjectDocument,
       containerPath: projectDocument?.containerPath ?? '/workspace/agent/CLAUDE.md',

@@ -19,6 +19,8 @@ import { randomUUID } from 'crypto';
 import fs from 'fs';
 import path from 'path';
 
+import { isSafeAttachmentName } from './attachment-safety.js';
+import { DATA_DIR } from './config.js';
 import { parseSkillSelection, sanitizeStoredMcpServers } from './container-config.js';
 import { getContainerConfig } from './db/container-configs.js';
 import { readGroupPersona } from './group-persona.js';
@@ -69,7 +71,7 @@ export interface ProviderInstructionFacts {
 
 /** Everything that differs between providers. The composition itself does not. */
 export interface ProjectDocSpec {
-  /** File written into the group directory, e.g. `CLAUDE.md`. */
+  /** File name for the composed project document, e.g. `CLAUDE.md`. */
   fileName: string;
   /** Provider variables for the canonical instruction template. */
   instructions?: ProviderInstructionFacts;
@@ -160,8 +162,24 @@ const MCP_TOOLS_HOST_SUBPATH = path.join('container', 'agent-runner', 'src', 'mc
 const SKILLS_HOST_SUBPATH = path.join('container', 'skills');
 
 /**
- * Regenerate `groups/<folder>/<spec.fileName>` from every instruction source
- * the group has switched on. Deterministic: same inputs, same file.
+ * Host-only path for a group's composed project document. Kept outside the
+ * agent-writable group and session directories so a concurrent same-group
+ * session cannot swap the temp file or document path for a symlink.
+ */
+export function projectDocHostPath(agentGroupId: string, fileName: string): string {
+  if (!isSafeAttachmentName(agentGroupId)) {
+    throw new Error(`Unsafe agent group id for project document path: ${JSON.stringify(agentGroupId)}`);
+  }
+  if (!isSafeAttachmentName(fileName)) {
+    throw new Error(`Unsafe project document file name: ${JSON.stringify(fileName)}`);
+  }
+  return path.join(DATA_DIR, 'v2-project-docs', agentGroupId, fileName);
+}
+
+/**
+ * Regenerate `data/v2-project-docs/<group.id>/<spec.fileName>` from every
+ * instruction source the group has switched on. Deterministic: same inputs,
+ * same file.
  *
  * Reads nothing the agent can author except `instructions.prepend.md`, which
  * `readGroupPersona` opens with O_NOFOLLOW | O_NONBLOCK.
@@ -172,6 +190,7 @@ export async function composeGroupProjectDoc(
   spec: ProjectDocSpec,
   runtimeSkills?: readonly string[],
 ): Promise<void> {
+  const docPath = projectDocHostPath(group.id, spec.fileName);
   if (!fs.existsSync(groupDir)) fs.mkdirSync(groupDir, { recursive: true });
 
   const configRow = await getContainerConfig(group.id);
@@ -247,7 +266,7 @@ export async function composeGroupProjectDoc(
 
   const content =
     spec.maxBytes === undefined ? render(sections) : fitToCap(sections, spec.maxBytes, spec.fileName, group.name);
-  writeAtomic(path.join(groupDir, spec.fileName), content);
+  writeAtomic(docPath, content);
 }
 
 function block(section: ProjectDocSection): string {
@@ -323,30 +342,71 @@ function fitToCap(sections: ProjectDocSection[], maxBytes: number, fileName: str
   return content;
 }
 
+function ensureSafeHostDir(dir: string): void {
+  fs.mkdirSync(dir, { recursive: true, mode: 0o755 });
+  const stat = fs.lstatSync(dir);
+  if (stat.isSymbolicLink() || !stat.isDirectory()) {
+    throw new Error(`Project document directory is not a real directory: ${dir}`);
+  }
+  fs.chmodSync(dir, 0o755);
+}
+
+function assertRegularFileIfExists(filePath: string): void {
+  let stat: fs.Stats;
+  try {
+    stat = fs.lstatSync(filePath);
+  } catch (err) {
+    if (typeof err === 'object' && err !== null && 'code' in err && err.code === 'ENOENT') return;
+    throw err;
+  }
+  if (stat.isSymbolicLink() || !stat.isFile()) {
+    throw new Error(`Refusing to overwrite non-regular project document path: ${filePath}`);
+  }
+}
+
 /**
- * LOAD-BEARING, both halves. The group directory is mounted read-write at
- * `/workspace/agent`, so the agent can create entries beside the document the
- * host is about to write. A predictable temp name (the old `.tmp-<pid>`, and
- * the host pid is stable for the life of the process) is therefore a path the
- * agent can pre-plant: a symlink there redirects this write to any file the
- * host user can reach, and a directory there fails the spawn on every retry.
- *
- * The random name means there is nothing to pre-plant; `wx` (O_CREAT|O_EXCL)
- * refuses an existing path, symlink included, so a lucky guess fails closed;
- * and the cleanup cannot throw, because a leftover temp file must never be
- * able to dark a group. Mirrors `migrate-claude-memory-settings.ts`, which
- * runs once at startup and so can use pid+time where this needs randomness.
+ * Write the composed project document atomically into its host-only directory
+ * (never mounted read-write into any container). Verifies both host-only parent
+ * directories and any existing target with `lstatSync`, creates the random temp
+ * file with `O_CREAT | O_EXCL | O_NOFOLLOW`, keeps modes `0o755`/`0o644` so a
+ * non-root container user can read a root-host composed file, and only unlinks
+ * a temp file this call actually created.
  */
 function writeAtomic(filePath: string, content: string): void {
+  const projectDocsRoot = path.join(DATA_DIR, 'v2-project-docs');
+  ensureSafeHostDir(projectDocsRoot);
+  ensureSafeHostDir(path.dirname(filePath));
+  assertRegularFileIfExists(filePath);
+
   const tmp = `${filePath}.tmp-${randomUUID()}`;
+  let fd: number | undefined;
+  let created = false;
   try {
-    fs.writeFileSync(tmp, content, { flag: 'wx' });
+    const flags = fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_NOFOLLOW;
+    fd = fs.openSync(tmp, flags, 0o644);
+    created = true;
+    if (!fs.fstatSync(fd).isFile()) {
+      throw new Error(`Project document temp file is not a regular file: ${tmp}`);
+    }
+    fs.writeFileSync(fd, content, 'utf-8');
+    fs.fchmodSync(fd, 0o644);
+    fs.closeSync(fd);
+    fd = undefined;
     fs.renameSync(tmp, filePath);
   } finally {
-    try {
-      fs.unlinkSync(tmp);
-    } catch {
-      // The rename consumed the temp file, or creation failed before it existed.
+    if (fd !== undefined) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // Best-effort close after a write failure.
+      }
+    }
+    if (created) {
+      try {
+        fs.unlinkSync(tmp);
+      } catch {
+        // The rename consumed the temp file, or cleanup failed after an earlier error.
+      }
     }
   }
 }
