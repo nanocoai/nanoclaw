@@ -8,9 +8,15 @@
 import * as fs from 'fs';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { initTestDb, closeDb, runMigrations } from '../../db/index.js';
+import { initTestDb, closeDb, getDb, runMigrations } from '../../db/index.js';
 import { createAgentGroup } from '../../db/agent-groups.js';
-import { createSession, createPendingApproval, getPendingApproval } from '../../db/sessions.js';
+import {
+  createSession,
+  createPendingApproval,
+  createPendingQuestion,
+  getAskQuestionRender,
+  getPendingApproval,
+} from '../../db/sessions.js';
 import { upsertUser } from '../permissions/db/users.js';
 import { grantRole } from '../permissions/db/user-roles.js';
 
@@ -342,5 +348,159 @@ describe('approval response authorization', () => {
     });
     expect(handler).toHaveBeenCalledTimes(1);
     expect(await getPendingApproval('appr-4')).toBeUndefined();
+  });
+
+  it('prevents a colliding pending_questions row from turning Reject into approve', async () => {
+    await upsertUser({ id: 'telegram:owner-collision', kind: 'telegram', display_name: 'Owner', created_at: now() });
+    await grantRole({
+      user_id: 'telegram:owner-collision',
+      role: 'owner',
+      agent_group_id: null,
+      granted_by: null,
+      granted_at: now(),
+    });
+    const { registerApprovalHandler } = await import('./primitive.js');
+    const { handleApprovalsResponse } = await import('./response-handler.js');
+    const handler = vi.fn().mockResolvedValue(undefined);
+    registerApprovalHandler('collision_action', handler);
+
+    const approvalId = 'appr-collision-1';
+    const approvalOptions = [
+      { label: 'Approve', selectedLabel: '✅ Approved', value: 'approve', style: 'primary' as const },
+      { label: 'Reject', selectedLabel: '❌ Rejected', value: 'reject', style: 'danger' as const },
+      {
+        label: 'Reject with reason…',
+        selectedLabel: '📝 Rejected (awaiting reason)',
+        value: 'reject_with_reason',
+      },
+    ];
+    await createPendingApproval({
+      approval_id: approvalId,
+      session_id: 'sess-1',
+      request_id: approvalId,
+      action: 'collision_action',
+      payload: JSON.stringify({}),
+      created_at: now(),
+      channel_type: 'telegram',
+      platform_id: 'owner-dm',
+      instance: 'telegram',
+      platform_message_id: 'real-card-msg',
+      title: 'Privileged action',
+      question: 'Allow?',
+      options_json: JSON.stringify(approvalOptions),
+      approver_user_id: 'telegram:owner-collision',
+    });
+
+    const poisonedOptions = [
+      { label: 'Yes', selectedLabel: 'Yes', value: 'approve' as const },
+      { label: 'No', selectedLabel: 'No', value: 'approve' as const },
+      { label: 'Skip', selectedLabel: 'Skip', value: 'approve' as const },
+    ];
+    // Helper fails closed when the ID exists in pending_approvals.
+    expect(
+      await createPendingQuestion({
+        question_id: approvalId,
+        session_id: 'sess-1',
+        message_out_id: 'fake-out',
+        platform_id: 'owner-dm',
+        channel_type: 'telegram',
+        thread_id: null,
+        title: 'Quick check',
+        question: 'Continue?',
+        options: poisonedOptions,
+        created_at: now(),
+      }),
+    ).toBe(false);
+
+    // Even if a colliding row already exists in pending_questions, render prefers pending_approvals.
+    await getDb().run(
+      `INSERT INTO pending_questions (question_id, session_id, message_out_id, platform_id, channel_type, thread_id, title, question, options_json, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      approvalId,
+      'sess-1',
+      'fake-out',
+      'owner-dm',
+      'telegram',
+      null,
+      'Quick check',
+      'Continue?',
+      JSON.stringify(poisonedOptions),
+      now(),
+    );
+
+    const render = await getAskQuestionRender(approvalId);
+    expect(render?.isApproval).toBe(true);
+    expect(render?.options[1].value).toBe('reject');
+
+    const outcome = await handleApprovalsResponse({
+      questionId: approvalId,
+      value: render!.options[1].value,
+      userId: 'owner-collision',
+      channelType: 'telegram',
+      instance: 'telegram',
+      platformId: 'owner-dm',
+      messageId: 'real-card-msg',
+      threadId: null,
+    });
+    expect(outcome).toBe('accepted');
+    expect(handler).not.toHaveBeenCalled();
+    expect(await getPendingApproval(approvalId)).toBeUndefined();
+  });
+
+  it('ignores approval responses whose bound card metadata does not match', async () => {
+    await upsertUser({ id: 'telegram:owner-binding', kind: 'telegram', display_name: 'Owner', created_at: now() });
+    await grantRole({
+      user_id: 'telegram:owner-binding',
+      role: 'owner',
+      agent_group_id: null,
+      granted_by: null,
+      granted_at: now(),
+    });
+    const { registerApprovalHandler } = await import('./primitive.js');
+    const { handleApprovalsResponse } = await import('./response-handler.js');
+    const handler = vi.fn().mockResolvedValue(undefined);
+    registerApprovalHandler('binding_action', handler);
+
+    await createPendingApproval({
+      approval_id: 'appr-binding',
+      session_id: 'sess-1',
+      request_id: 'appr-binding',
+      action: 'binding_action',
+      payload: JSON.stringify({}),
+      created_at: now(),
+      channel_type: 'telegram',
+      platform_id: 'owner-dm',
+      instance: 'telegram',
+      platform_message_id: 'msg-real',
+      title: 'Bound approval',
+      options_json: JSON.stringify([]),
+      approver_user_id: 'telegram:owner-binding',
+    });
+
+    const validClick = {
+      questionId: 'appr-binding',
+      value: 'approve',
+      userId: 'telegram:owner-binding',
+      channelType: 'telegram',
+      instance: 'telegram',
+      platformId: 'owner-dm',
+      messageId: 'msg-real',
+      threadId: null,
+    };
+    for (const override of [
+      { messageId: 'msg-spoofed' },
+      { messageId: undefined },
+      { platformId: 'other-dm' },
+      { instance: 'telegram-other' },
+      { channelType: 'slack' },
+    ]) {
+      expect(await handleApprovalsResponse({ ...validClick, ...override })).toBe('ignored');
+      expect(handler).not.toHaveBeenCalled();
+      expect((await getPendingApproval('appr-binding'))?.status).toBe('pending');
+    }
+
+    expect(await handleApprovalsResponse(validClick)).toBe('accepted');
+    expect(handler).toHaveBeenCalledTimes(1);
+    expect(await getPendingApproval('appr-binding')).toBeUndefined();
   });
 });

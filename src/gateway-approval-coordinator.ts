@@ -29,7 +29,7 @@ import {
 } from './gateway-providers/index.js';
 import { log } from './log.js';
 import { pickApprovalDelivery, pickApprover } from './modules/approvals/primitive.js';
-import { isAuthorizedApprovalClick } from './modules/approvals/response-handler.js';
+import { isAuthorizedApprovalClick, matchesApprovalCardBinding } from './modules/approvals/response-handler.js';
 import { registerResponseHandler, type ResponseOutcome, type ResponsePayload } from './response-registry.js';
 import type { PendingApproval } from './types.js';
 
@@ -569,12 +569,13 @@ export async function handleGatewayApprovalResponse(payload: ResponsePayload): P
     if (!approval || approval.action !== GATEWAY_APPROVAL_ACTION) return false;
     state = pending.get(payload.questionId);
     if (!(await isAuthorizedApprovalClick(approval, payload))) return 'refused';
+    const durable = Boolean(approvalSource?.durable);
     if (
-      approvalSource?.durable &&
-      (payload.instance !== (approval.instance ?? approval.channel_type) ||
-        payload.channelType !== approval.channel_type ||
-        (payload.messageId !== undefined && payload.messageId !== approval.platform_message_id) ||
-        (payload.platformId && payload.platformId !== approval.platform_id))
+      (durable && !approval.channel_type) ||
+      !matchesApprovalCardBinding(approval, payload, {
+        requireInstance: durable,
+        strictNullMessageId: durable,
+      })
     )
       return 'ignored';
     if (!approval.expires_at || Date.parse(approval.expires_at) <= Date.now()) {
