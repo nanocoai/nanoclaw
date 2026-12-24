@@ -32,7 +32,7 @@ beforeEach(() => {
   fs.mkdirSync(calls);
   fs.writeFileSync(
     path.join(bin, 'ncl'),
-    `#!/bin/sh\nprintf '%s\\0' "$@" > "${calls}/$$.tmp" && mv "${calls}/$$.tmp" "${calls}/$$"\n`,
+    `#!/bin/sh\npwd > "${base}/cwd"\nprintf '%s\\0' "$@" > "${calls}/$$.tmp" && mv "${calls}/$$.tmp" "${calls}/$$"\nexit $(cat "${base}/exit-code" 2>/dev/null || echo 0)\n`,
     { mode: 0o755 },
   );
   process.env.PATH = `${bin}:${PATH}`;
@@ -109,6 +109,38 @@ describe('requestUpkeep', () => {
     requestedAgo('tidy-memory', 24);
     for (let session = 0; session < 8; session++) requestUpkeep(base);
     expect(await tasks(1)).toHaveLength(1);
+  });
+
+  it('asks again within the hour when the task was refused', async () => {
+    write(MEMORY_INDEX_FILE, 12_000);
+    fs.writeFileSync(path.join(base, 'exit-code'), '1');
+    requestUpkeep(base);
+    requestUpkeep(base);
+    expect(await tasks(1)).toHaveLength(1);
+    requestUpkeep(base);
+    expect(await tasks(0)).toEqual([]);
+
+    const { mtimeMs } = fs.statSync(path.join(base, '.upkeep', 'tidy-memory'));
+    const hoursLeft = 24 - (Date.now() - mtimeMs) / 3_600_000;
+    expect(hoursLeft).toBeGreaterThan(0.9);
+    expect(hoursLeft).toBeLessThanOrEqual(1);
+  });
+
+  it('waits the full day after a timeout, because the task may exist', async () => {
+    write(MEMORY_INDEX_FILE, 12_000);
+    fs.writeFileSync(path.join(base, 'exit-code'), '2');
+    requestUpkeep(base);
+    await tasks(1);
+    await Bun.sleep(300);
+    const { mtimeMs } = fs.statSync(path.join(base, '.upkeep', 'tidy-memory'));
+    expect(Date.now() - mtimeMs).toBeLessThan(60_000);
+  });
+
+  it('starts the request outside the workspace, where a conversation could leave settings for bun', async () => {
+    write(MEMORY_INDEX_FILE, 12_000);
+    requestUpkeep(base);
+    await tasks(1);
+    expect(fs.readFileSync(path.join(base, 'cwd'), 'utf-8').trim()).toBe('/');
   });
 
   it('asks again at once when memory fit in between', async () => {

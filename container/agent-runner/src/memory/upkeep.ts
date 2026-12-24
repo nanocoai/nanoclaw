@@ -14,7 +14,8 @@ import {
 
 /** In the workspace, because every session of the agent shares it. */
 const RECORD_DIR = '.upkeep';
-const DAY_MS = 24 * 60 * 60_000;
+const HOUR_MS = 60 * 60_000;
+const DAY_MS = 24 * HOUR_MS;
 
 /**
  * Ask the agent to look after an always-loaded file that outgrew its budget.
@@ -29,22 +30,29 @@ export function requestUpkeep(baseDir: string, memoryBudget = MEMORY_HOOK_BUDGET
   const memoryIsOver = index + definition + MEMORY_SECTION_OVERHEAD_CHARS > memoryBudget;
   // Memory is being cut meanwhile, so this one comes back daily.
   if (isDue(baseDir, 'tidy-memory', memoryIsOver, DAY_MS)) {
-    createTask('tidy-memory', memoryPrompt(index, definition, memoryBudget));
+    createTask(baseDir, 'tidy-memory', DAY_MS, memoryPrompt(index, definition, memoryBudget));
   }
 
   // This one writes to memory too, so it waits until memory fits.
   if (memoryIsOver) return;
   const instructions = chars(INSTRUCTIONS_PREPEND_FILE);
   if (isDue(baseDir, 'review-instructions', instructions > INSTRUCTIONS_BUDGET_CHARS, 7 * DAY_MS)) {
-    createTask('review-instructions', instructionsPrompt(instructions));
+    createTask(baseDir, 'review-instructions', 7 * DAY_MS, instructionsPrompt(instructions));
   }
 }
 
-function createTask(name: string, prompt: string): void {
+function createTask(baseDir: string, name: string, everyMs: number, prompt: string): void {
   // --top-level: it is not about the thread whose answer happened to come before it.
   const args = ['tasks', 'create', '--name', name, '--process-after', new Date().toISOString(), '--top-level'];
-  const child = spawn('ncl', [...args, '--prompt', prompt], { stdio: ['ignore', 'ignore', 'inherit'] });
+  // From '/': bun reads its settings from the folder it starts in, and conversations can write to the workspace.
+  const child = spawn('ncl', [...args, '--prompt', prompt], { cwd: '/', stdio: ['ignore', 'ignore', 'inherit'] });
   child.on('error', (err) => console.error(`[upkeep] Could not request ${name}: ${err.message}`));
+  child.on('exit', (code) => {
+    // 1 is a refusal, so there is no task: ask again in an hour. After a timeout (2) there may be one.
+    if (code !== 1) return;
+    const at = new Date(Date.now() - everyMs + HOUR_MS);
+    fs.utimes(path.join(baseDir, RECORD_DIR, name), at, at, () => {});
+  });
 }
 
 /**
