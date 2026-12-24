@@ -150,7 +150,7 @@ function firstReasonLine(res: Awaited<ReturnType<typeof runSkill>>): string | un
     .find(Boolean);
 }
 
-interface WireArgs {
+export interface WireArgs {
   channel: string;
   userId: string;
   platformId: string;

@@ -13,6 +13,7 @@
     "start": "node dist/index.js",
     "dev": "tsx src/index.ts",
     "typecheck": "tsc --noEmit",
+    "typecheck:tools": "tsc -p tsconfig.tools.json",
     "mailbox-model:generate": "cp src/mailbox/model.ts container/agent-runner/src/mailbox/model.generated.ts",
     "mailbox-model:check": "cmp src/mailbox/model.ts container/agent-runner/src/mailbox/model.generated.ts",
     "slash-command:generate": "cp src/slash-command.ts container/agent-runner/src/slash-command.generated.ts",

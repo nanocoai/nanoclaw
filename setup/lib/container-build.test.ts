@@ -63,7 +63,7 @@ describe('buildContainerImageWindowed', () => {
     [{ exitCode: -2, error: new Error('spawn ENOENT') }, `Couldn't run ${SCRIPT}: spawn ENOENT`, 'executable'],
   ])('turns %o into the same failure the terminal build reports, plus the raw log', async (exit, message, hint) => {
     windowedExit(exit);
-    fixture.spawnSync.mockReturnValue({ status: exit.signal ? null : exit.exitCode, ...exit });
+    fixture.spawnSync.mockReturnValue({ status: 'signal' in exit ? null : exit.exitCode, ...exit });
 
     const windowed = await buildContainerImageWindowed(LABELS, ROOT);
     expect(windowed).toEqual({ ...buildContainerImage(ROOT), rawLog: RAW_LOG });

@@ -405,7 +405,7 @@ async function testSkill(
 
   for (const branch of meta.branches) pinRegistryRef(root, branch, refs[branch]);
   const byLine = new Map(directives.map((directive) => [directive.line, directive]));
-  let current = directives[0];
+  let current: (typeof directives)[number] | undefined = directives[0];
 
   const apply = (effects = skipEffects) =>
     applySkill(meta.dir, root, {
@@ -440,7 +440,9 @@ async function testSkill(
   }
   if (roundTrip) {
     const installed = before ? snapshot(root) : undefined;
-    await removeSkill(root, result.journal, (cmd) => command(cmd, root));
+    await removeSkill(root, result.journal, async (cmd) => {
+      await command(cmd, root);
+    });
     if (before && installed) {
       assertSnapshot('provider removal did not restore the exact checkout', before, snapshot(root));
       const verification = await verifyProviderContracts(root, { exec: (cmd, cwd) => command(cmd, cwd) });
@@ -663,6 +665,8 @@ async function testCombinedChannels(skills: RegistrySkill[]): Promise<void> {
     await check(problems, 'container typecheck', () =>
       command('pnpm exec tsc -p container/agent-runner/tsconfig.json --noEmit', root),
     );
+    // Trunk types skill-installed imports loosely (setup/skill-installed-modules.d.ts); here the real types apply.
+    await check(problems, 'setup and scripts typecheck', () => command('pnpm run typecheck:tools', root));
     // About 550 more tests than trunk's suite on the same runner: a slow git fixture is not an adapter break.
     await check(problems, 'host tests', () =>
       command('pnpm exec vitest run --testTimeout=20000 --hookTimeout=40000', root),

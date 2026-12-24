@@ -219,7 +219,7 @@ export async function runUninstallFlow(opts: {
 }
 
 /** Unwrap a confirm result; Ctrl-C / Esc cancels the whole uninstall — nothing deleted. */
-function answered<T>(value: T | symbol): T {
+function answered<T>(value: T | typeof p.CANCEL_SYMBOL): T {
   if (p.isCancel(value)) {
     p.cancel('Uninstall cancelled. Nothing was deleted.');
     process.exit(0);

@@ -28,7 +28,7 @@ const state = vi.hoisted(() => ({
   brokerListWorkspaces: vi.fn(async () => [
     { team_id: 'T0TEAM123', team_name: 'NanoCo', status: 'active', connected_as: 'U0OWNER12' },
   ]),
-  brokerProvision: vi.fn(async () => ({
+  brokerProvision: vi.fn(async (): Promise<ProvisionedApp> => ({
     appId: 'A0APP123',
     appToken: 'xapp-test',
     botToken: 'xoxb-test',
@@ -40,7 +40,7 @@ vi.mock('../portal.js', () => ({ portalEnabled: state.portalEnabled, runSlackPor
 
 vi.mock('@clack/prompts', () => ({
   note: vi.fn((message: string, title: string) => state.notes.push({ message, title })),
-  spinner: vi.fn(() => ({ start: vi.fn(), stop: vi.fn() })),
+  spinner: vi.fn(() => ({ start: vi.fn(), stop: vi.fn(), error: vi.fn() })),
   log: {
     info: vi.fn((message: string) => state.infos.push(message)),
     warn: vi.fn((message: string) => state.warns.push(message)),
@@ -82,6 +82,7 @@ import {
   loadProvisioningCore,
   maybeAutoProvisionSlack,
   type ProvisioningCore,
+  type ProvisionedApp,
 } from './slack-auto.js';
 
 /**
