@@ -67,6 +67,16 @@ function archivedPaths(): string[] {
   return match[1].trim().split(/\s+/);
 }
 
+/** SKILL.md's `git log` arguments for the upstream commits, with its `<field>` placeholders filled from the result. */
+function upstreamLogArgs(result: Record<string, unknown>): string[] {
+  const match = fs.readFileSync(SKILL, 'utf8').match(/^git (log .+)$/m);
+  if (!match) throw new Error('SKILL.md no longer contains the upstream commits command');
+  return match[1]
+    .replace(/"/g, '')
+    .replace(/<(\w+)>/g, (_, field: string) => String(result[field]))
+    .split(/\s+/);
+}
+
 /** What `git archive <this tree> <paths>` would hold: tracked plus not-yet-committed files. */
 function extract(into: string, paths: string[]): void {
   const files = git(REPO_ROOT, ['ls-files', '-z', '--cached', '--others', '--exclude-standard', '--', ...paths])
@@ -219,7 +229,14 @@ describe('update-nanoclaw controller archive', { timeout: 60_000 }, () => {
       );
       expect(resumed.stderr).not.toMatch(MODULE_NOT_FOUND);
       expect(resumed.status, resumed.stderr).toBe(0);
-      expect(JSON.parse(resumed.stdout)).toMatchObject({ id: conflict.id, phase: 'prepared' });
+      const result = JSON.parse(resumed.stdout) as Record<string, unknown>;
+      expect(result).toMatchObject({
+        id: conflict.id,
+        phase: 'prepared',
+        changedFiles: ['NOTES.md'],
+        requirements: [],
+      });
+      expect(git(install, upstreamLogArgs(result))).toMatch(/^[0-9a-f]+ upstream change$/);
     }
   });
 });
