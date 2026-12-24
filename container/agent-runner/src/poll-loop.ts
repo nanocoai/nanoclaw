@@ -423,6 +423,9 @@ export async function processQuery(
   // this?" truth lives in the outbound DB the door already writes to — no
   // in-process delivery ledger. Reset alongside midTurnSent at each result.
   let turnStartSeq = maxOutboundSeq();
+  // Outbound seq at the last end-of-turn check. Unlike turnStartSeq it holds
+  // across a nudge retry: the retry finishes the same turn.
+  let turnEndSeq = turnStartSeq;
   // Cross-segment assembly buffer: the unresolved TAIL of the previous text
   // event — an unclosed <message …> block (or a bare open-tag prefix like
   // "<mess" literally split mid-token), or an unclosed <internal span. Frame-
@@ -685,6 +688,7 @@ export async function processQuery(
             .join(', ');
           pushRetry(buildNoAnswerNudge(names), { after: turnStartSeq, upto: maxOutboundSeq() });
         };
+        let retrying = false;
         if (resultText || failed) {
           const { hasUnwrapped, taskBlocks, undelivered } = await dispatchResultText(resultText, routing, {
             midTurnSent,
@@ -768,6 +772,7 @@ export async function processQuery(
               { after: turnStartSeq, upto: maxOutboundSeq() },
             );
           }
+          retrying = willRetryWrapping || willRetryTaskBlocks || willNudgeNoAnswer;
           if (willRetryTaskBlocks) {
             taskBlockNudged = true;
             const names = getAllDestinations()
@@ -780,8 +785,16 @@ export async function processQuery(
           // user prompt at their own position in the FIFO queue.
           archivePrompts.shift();
         } else {
-          if (needsAnswerNudge()) pushAnswerNudge();
+          if (needsAnswerNudge()) {
+            pushAnswerNudge();
+            retrying = true;
+          }
           archivePrompts.shift();
+        }
+        // A nudge retry finishes the same turn; end open turns only once it is over.
+        if (!retrying) {
+          await endOpenTurns(turnEndSeq);
+          turnEndSeq = maxOutboundSeq();
         }
         // Turn boundary: reset the per-turn sent count after the result's
         // nudge decision has used it. A nudge retry re-counts via its own
@@ -1136,6 +1149,43 @@ function trailingTagPrefixStart(masked: string): number {
     if (tailK.toLowerCase() === '<internal'.slice(0, k)) return masked.length - k;
   }
   return -1;
+}
+
+/**
+ * End the turn on each channel thread whose last message since `afterSeq` is
+ * a mid-turn (`interim`) one: no reply followed it, so a channel that holds
+ * a turn open across mid-turn messages (Linear agent sessions) closes it and
+ * shows that message as the reply. Agent destinations have no turns.
+ */
+async function endOpenTurns(afterSeq: number): Promise<void> {
+  const last = new Map<string, { row: MessageOutRow; interim: boolean }>();
+  const rows = chatRowsInWindow(afterSeq).sort((a, b) => (a.seq ?? 0) - (b.seq ?? 0));
+  for (const row of rows) {
+    if (!row.channel_type || !row.platform_id || row.channel_type === 'agent') continue;
+    let content: { operation?: unknown; interim?: unknown };
+    try {
+      content = JSON.parse(row.content);
+    } catch {
+      continue;
+    }
+    // Edits and reactions change earlier messages; they are not the turn's last message.
+    if (content.operation) continue;
+    last.set(`${row.channel_type}\0${row.platform_id}\0${row.thread_id ?? ''}`, {
+      row,
+      interim: content.interim === true,
+    });
+  }
+  for (const { row, interim } of last.values()) {
+    if (!interim) continue;
+    await writeMessageOut({
+      id: generateId(),
+      kind: 'chat',
+      platform_id: row.platform_id,
+      channel_type: row.channel_type,
+      thread_id: row.thread_id,
+      content: JSON.stringify({ operation: 'end_turn' }),
+    });
+  }
 }
 
 /** Current outbound seq high-water mark (0 when the table is empty). */

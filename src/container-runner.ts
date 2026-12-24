@@ -59,6 +59,7 @@ import { releaseGatewaySession, type GatewaySessionControl } from './gateway-ses
 import { initGroupFilesystem } from './group-init.js';
 import { getAgentMailbox } from './mailbox/index.js';
 import { stopTypingRefresh } from './modules/typing/index.js';
+import { endSessionTurns } from './delivery.js';
 import { log } from './log.js';
 import { validateAdditionalMounts } from './modules/mount-security/index.js';
 // Provider contracts use a separate barrel so update-skills identity detection
@@ -840,10 +841,11 @@ async function finish(sessionId: string, runtime: ActiveSessionRuntime, failure?
     log.error('Failed to record stopped container', { sessionId, containerName, err });
   }
   try {
-    stopTypingRefresh(sessionId);
+    void stopTypingRefresh(sessionId);
   } catch (err) {
     log.error('Failed to stop typing refresh', { sessionId, containerName, err });
   }
+  void endSessionTurns(sessionId);
 
   if (failure && failure.kind !== 'started-then-died') {
     log.error('Session failed', { sessionId, containerName, kind: failure.kind, retryable: failure.retryable });
