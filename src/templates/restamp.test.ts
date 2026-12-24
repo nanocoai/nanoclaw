@@ -22,12 +22,17 @@ vi.mock('../log.js', () => ({
 import { closeDb, initTestDb, runMigrations } from '../db/index.js';
 import { AnchoredDir } from '../anchored-dir.js';
 import { createAgentGroup } from '../db/agent-groups.js';
-import { ensureContainerConfig, getContainerConfig, updateContainerConfigJson } from '../db/container-configs.js';
+import {
+  ensureContainerConfig,
+  getContainerConfig,
+  updateContainerConfigJson,
+  updateContainerConfigScalars,
+} from '../db/container-configs.js';
 import { configFromDb, type McpServerConfig } from '../container-config.js';
 import { findTaskSessions } from '../db/sessions.js';
 import { PERSONA_PREPEND_FILE } from '../group-persona.js';
 import { createScheduledTask, prepareScheduledTask } from '../modules/scheduling/create.js';
-import { resumeTask } from '../mailbox/sqlite/tasks.js';
+import { resumeTask, updateTask } from '../mailbox/sqlite/tasks.js';
 import { inboundDbPath } from '../mailbox/sqlite/paths.js';
 import type { AgentGroup } from '../types.js';
 import { NANOCLAW_EXTENSION_NS } from './extension.js';
@@ -580,6 +585,28 @@ describe('restampAgentFromTemplate', () => {
 
     expect(change(result.changes, 'task', 'weekday-briefing').action).toBe('remove');
     expect(await allTaskSeries(g.id)).toEqual([]);
+  });
+
+  it('computes a changed template schedule in the pinned task timezone', async () => {
+    const g = await stamp();
+    await updateContainerConfigScalars(g.id, { timezone: 'UTC' });
+    const [session] = await findTaskSessions(g.id);
+    const [{ series_id }] = await liveTasks(g.id);
+    withInboundDb(g.id, session.id, (db) => updateTask(db, series_id, { scheduleTimezone: 'Asia/Tokyo' }));
+    writeTemplateV2();
+    await restampAgentFromTemplate('sales/sdr', g.id, { apply: true });
+    const row = withInboundDb(g.id, session.id, (db) =>
+      db
+        .prepare(
+          "SELECT process_after, recurrence, json_extract(content, '$.scheduleTimezone') AS zone FROM messages_in WHERE series_id = ?",
+        )
+        .get(series_id),
+    );
+    expect(row).toMatchObject({
+      recurrence: '0 8 * * 1-5',
+      process_after: expect.stringContaining('T23:00:00'),
+      zone: 'Asia/Tokyo',
+    });
   });
 
   it('updates the stamped series, not a newer user task with the same name', async () => {
