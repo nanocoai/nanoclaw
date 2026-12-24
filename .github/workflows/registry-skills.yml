@@ -103,7 +103,16 @@ jobs:
         env:
           REGISTRY_PROVIDERS_SHA: ${{ inputs.providers_sha }}
           IMAGE_CACHE_HIT: ${{ steps.image-cache.outputs.cache-hit }}
-        run: pnpm exec tsx scripts/test-registry-skills.ts "${{ matrix.skill }}"
+        # A skill's own tests gate its install on the user's machine. Debian and
+        # Ubuntu users get umask 002, and the runner's 022 hides a test that
+        # only passes there. Each run works in its own temporary clone, so the
+        # skill runs once per umask.
+        run: |
+          for mask in 022 002; do
+            echo "::group::umask $mask"
+            (umask "$mask" && pnpm exec tsx scripts/test-registry-skills.ts "${{ matrix.skill }}")
+            echo "::endgroup::"
+          done
 
   combined-providers:
     runs-on: ubuntu-26.04
