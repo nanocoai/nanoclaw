@@ -150,6 +150,29 @@ export async function getRunningSessions(): Promise<Session[]> {
   return getDb().all<Session>("SELECT * FROM sessions WHERE container_status IN ('running', 'idle')");
 }
 
+/**
+ * Mark a running/idle row stopped unless a live peer host holds its claim.
+ * Check and write are one statement, so a peer that claims the session (claim
+ * first, then spawn) cannot have its status overwritten in between. Returns
+ * whether the row changed.
+ */
+export async function clearStaleContainerStatus(id: string, selfClaimant: string, now: string): Promise<boolean> {
+  const result = await getDb().run(
+    `UPDATE sessions SET container_status = 'stopped'
+     WHERE id = ? AND container_status IN ('running', 'idle')
+       AND NOT EXISTS (
+         SELECT 1 FROM session_claims c
+         JOIN host_instances h ON h.instance_id = c.claimed_by
+         WHERE c.session_id = sessions.id AND c.claimed_by <> ?
+           AND h.stopped_at IS NULL AND h.lease_expires_at > ?
+       )`,
+    id,
+    selfClaimant,
+    now,
+  );
+  return result.changes > 0;
+}
+
 export async function updateSession(
   id: string,
   updates: Partial<Pick<Session, 'status' | 'container_status' | 'last_active' | 'agent_provider'>>,
