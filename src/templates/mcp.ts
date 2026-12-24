@@ -1,5 +1,5 @@
 /**
- * mcp.json reading per the Agent Plugins 1.0.0 and 1.1.0 MCP component schemas.
+ * mcp.json reading per the Agent Plugins MCP component schema.
  *
  * Failure boundaries follow the spec: a missing file is fine; a malformed
  * file (bad JSON, wrong $schema, extra top-level fields) invalidates only the
@@ -13,7 +13,7 @@ import path from 'path';
 
 import { parseMcpServerConfig, validateMcpServerName, type McpServerConfig } from '../container-config.js';
 import { SECRET_ENV_KEY_RE, SECRET_VALUE_RE } from '../modules/self-mod/request.js';
-import { isExtensionData, MCP_SCHEMA_URL, MCP_SCHEMA_URL_1_1, type SpecVersion } from './manifest.js';
+import { isExtensionData, schemaUrl, type PluginSpec } from './manifest.js';
 
 /** The one env/header value the stamp-time secret lint always accepts. */
 export const PLACEHOLDER_VALUE = 'placeholder';
@@ -47,7 +47,7 @@ export function pluginDataCwdSubpaths(servers: Record<string, McpServerConfig>):
 
 export function readPluginMcp(
   pluginDir: string,
-  specVersion: SpecVersion,
+  spec: PluginSpec,
 ): { servers: Record<string, McpServerConfig>; report: string[] } {
   const report: string[] = [];
   const file = path.join(pluginDir, 'mcp.json');
@@ -69,9 +69,9 @@ export function readPluginMcp(
     return { servers: {}, report };
   }
   // Spec §10.1: mcp.json must target the same version as plugin.json.
-  const schemaUrl = specVersion === '1.1.0' ? MCP_SCHEMA_URL_1_1 : MCP_SCHEMA_URL;
-  if (raw.$schema !== schemaUrl) {
-    report.push(`mcp.json: $schema must be "${schemaUrl}" to match plugin.json; MCP component skipped`);
+  const expected = schemaUrl('mcp', spec.version);
+  if (raw.$schema !== expected) {
+    report.push(`mcp.json: $schema must be "${expected}" to match plugin.json; MCP component skipped`);
     return { servers: {}, report };
   }
   const unknownTop = Object.keys(raw).filter((key) => key !== '$schema' && key !== 'mcpServers');
@@ -90,7 +90,7 @@ export function readPluginMcp(
       report.push(`mcp.json: server "${name}" skipped: ${reason}`);
     };
     try {
-      const server = readServerEntry(name, entry, specVersion, report);
+      const server = readServerEntry(name, entry, spec, report);
       if (typeof server === 'string') skip(server);
       else servers[name] = server;
     } catch (err) {
@@ -105,12 +105,7 @@ export function readPluginMcp(
  * Validate one server entry. Returns the parsed config, or a skip reason.
  * Throws only for smuggled secrets (whole-plugin rejection).
  */
-function readServerEntry(
-  name: string,
-  entry: unknown,
-  specVersion: SpecVersion,
-  report: string[],
-): McpServerConfig | string {
+function readServerEntry(name: string, entry: unknown, spec: PluginSpec, report: string[]): McpServerConfig | string {
   // Shared intake gate: names reach provider config writers with structural
   // syntax (codex TOML table headers), so the charset allowlist applies here
   // exactly as in the approval and ncl paths.
@@ -130,9 +125,9 @@ function readServerEntry(
 
   const allowed = type === 'stdio' ? STDIO_FIELDS : HTTP_FIELDS;
   for (const key of Object.keys(entry)) {
-    // 1.1.0 lets a server carry extension data; NanoClaw implements none, and
-    // parseMcpServerConfig leaves it out of the stored config.
-    if (key === 'extensions' && specVersion === '1.1.0') {
+    // NanoClaw implements no server extensions; parseMcpServerConfig leaves
+    // them out of the stored config.
+    if (key === 'extensions' && spec.serverExtensions) {
       if (!isExtensionData(entry.extensions)) return 'extensions must be an object whose values are objects';
     } else if (!allowed.has(key)) return `unknown field "${key}"`;
   }

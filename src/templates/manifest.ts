@@ -1,24 +1,53 @@
 /**
- * plugin.json validation — the Agent Plugins 1.0.0 and 1.1.0 manifests.
+ * plugin.json validation, and the Agent Plugins versions NanoClaw accepts.
  *
  * Hand-rolled against the published schemas
  * (https://agent-plugins.org/schemas/<version>/plugin.schema.json), no new
  * dependency. The manifest is a closed object: unknown top-level fields are
  * NON-fatal (report + ignore, the forward-compatibility valve); every other
- * schema violation rejects the whole plugin. The one difference between the
- * versions is `extensions`: malformed, 1.0.0 ignores it and 1.1.0 rejects.
+ * schema violation rejects the whole plugin.
  */
-export const PLUGIN_SCHEMA_URL = 'https://agent-plugins.org/schemas/1.0.0/plugin.schema.json';
-export const MCP_SCHEMA_URL = 'https://agent-plugins.org/schemas/1.0.0/mcp.schema.json';
-export const PLUGIN_SCHEMA_URL_1_1 = 'https://agent-plugins.org/schemas/1.1.0/plugin.schema.json';
-export const MCP_SCHEMA_URL_1_1 = 'https://agent-plugins.org/schemas/1.1.0/mcp.schema.json';
 export const PLUGIN_MANIFEST_FILE = 'plugin.json';
 
-/** The Agent Plugins version a plugin targets, declared by its plugin.json `$schema`. */
-export type SpecVersion = '1.0.0' | '1.1.0';
+/** What an Agent Plugins version allows, where the versions differ. */
+export interface PluginSpec {
+  version: string;
+  /** plugin.json string fields added since 1.0.0. */
+  extraFields: string[];
+  /** A malformed plugin.json `extensions` rejects the plugin instead of being ignored. */
+  strictExtensions: boolean;
+  /** An mcp.json server may carry `extensions`. */
+  serverExtensions: boolean;
+  /** The version defines hooks.json. */
+  hooks: boolean;
+}
+
+/**
+ * Every version NanoClaw accepts. Add a row only once the reader implements that
+ * version's rules: the spec has clients refuse versions they don't recognize.
+ */
+const PLUGIN_SPECS: PluginSpec[] = [
+  { version: '1.0.0', extraFields: [], strictExtensions: false, serverExtensions: false, hooks: false },
+  {
+    version: '1.1.0',
+    extraFields: ['displayName', 'privacyPolicyUrl', 'termsOfServiceUrl'],
+    strictExtensions: true,
+    serverExtensions: true,
+    hooks: true,
+  },
+];
+
+/** The `$schema` value a plugin.json or mcp.json of this version declares. */
+export function schemaUrl(file: 'plugin' | 'mcp', version: string): string {
+  return `https://agent-plugins.org/schemas/${version}/${file}.schema.json`;
+}
+
+export const PLUGIN_SCHEMA_URL = schemaUrl('plugin', '1.0.0');
+export const MCP_SCHEMA_URL = schemaUrl('mcp', '1.0.0');
 
 export interface PluginManifest {
-  specVersion: SpecVersion;
+  /** The version the plugin targets, declared by its `$schema`. */
+  spec: PluginSpec;
   name: string;
   version?: string;
   description?: string;
@@ -29,7 +58,6 @@ export interface PluginManifest {
 }
 
 const STRING_FIELDS = ['version', 'description', 'homepage', 'repository', 'license'];
-const STRING_FIELDS_1_1 = [...STRING_FIELDS, 'displayName', 'privacyPolicyUrl', 'termsOfServiceUrl'];
 const AUTHOR_FIELDS = new Set(['name', 'email', 'url']);
 
 // Published schema pattern: lowercase alphanumerics, hyphens, periods; must
@@ -44,7 +72,7 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-/** The shape every 1.1.0 `extensions` field shares: namespace → object, contents unchecked. */
+/** A well-formed `extensions` field: namespace → object, contents unchecked. */
 export function isExtensionData(value: unknown): value is Record<string, Record<string, unknown>> {
   return isPlainObject(value) && Object.values(value).every(isPlainObject);
 }
@@ -54,11 +82,12 @@ export function parsePluginManifest(raw: unknown): PluginManifest {
   if (!isPlainObject(raw)) throw new Error('plugin.json must be a JSON object');
   const report: string[] = [];
 
-  if (raw.$schema !== PLUGIN_SCHEMA_URL && raw.$schema !== PLUGIN_SCHEMA_URL_1_1) {
-    throw new Error(`plugin.json $schema must be "${PLUGIN_SCHEMA_URL}" or "${PLUGIN_SCHEMA_URL_1_1}"`);
+  const spec = PLUGIN_SPECS.find(({ version }) => raw.$schema === schemaUrl('plugin', version));
+  if (!spec) {
+    const accepted = PLUGIN_SPECS.map(({ version }) => `"${schemaUrl('plugin', version)}"`);
+    throw new Error(`plugin.json $schema must be ${accepted.join(' or ')}`);
   }
-  const specVersion: SpecVersion = raw.$schema === PLUGIN_SCHEMA_URL_1_1 ? '1.1.0' : '1.0.0';
-  const stringFields = specVersion === '1.1.0' ? STRING_FIELDS_1_1 : STRING_FIELDS;
+  const stringFields = [...STRING_FIELDS, ...spec.extraFields];
   const knownFields = new Set(['$schema', 'name', 'author', 'keywords', 'extensions', ...stringFields]);
   if (typeof raw.name !== 'string' || !isValidPluginName(raw.name)) {
     throw new Error(
@@ -89,7 +118,7 @@ export function parsePluginManifest(raw: unknown): PluginManifest {
   // ignore namespaces you don't implement).
   let extensions: Record<string, unknown> = {};
   if (raw.extensions !== undefined) {
-    if (specVersion === '1.1.0' && !isExtensionData(raw.extensions)) {
+    if (spec.strictExtensions && !isExtensionData(raw.extensions)) {
       throw new Error('plugin.json extensions must be an object whose values are objects');
     }
     if (isPlainObject(raw.extensions)) {
@@ -104,7 +133,7 @@ export function parsePluginManifest(raw: unknown): PluginManifest {
   }
 
   return {
-    specVersion,
+    spec,
     name: raw.name,
     ...(typeof raw.version === 'string' ? { version: raw.version } : {}),
     ...(typeof raw.description === 'string' ? { description: raw.description } : {}),

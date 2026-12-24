@@ -4,9 +4,14 @@ import path from 'path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 import { NANOCLAW_EXTENSION_NS } from './extension.js';
-import { MCP_SCHEMA_URL, MCP_SCHEMA_URL_1_1, PLUGIN_SCHEMA_URL, PLUGIN_SCHEMA_URL_1_1 } from './manifest.js';
 import { parseTemplate } from './parse.js';
 import { readPluginSkills } from './skills.js';
+
+// The published identifiers, spelled out so a wrongly built one fails here.
+const PLUGIN_SCHEMA_URL = 'https://agent-plugins.org/schemas/1.0.0/plugin.schema.json';
+const MCP_SCHEMA_URL = 'https://agent-plugins.org/schemas/1.0.0/mcp.schema.json';
+const PLUGIN_SCHEMA_URL_1_1 = 'https://agent-plugins.org/schemas/1.1.0/plugin.schema.json';
+const MCP_SCHEMA_URL_1_1 = 'https://agent-plugins.org/schemas/1.1.0/mcp.schema.json';
 
 let dir: string;
 
