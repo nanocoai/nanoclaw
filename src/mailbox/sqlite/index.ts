@@ -1,14 +1,15 @@
-import fs from 'fs';
 import type Database from 'better-sqlite3';
 
+import { AnchoredDir } from '../../anchored-dir.js';
+import { DATA_DIR } from '../../config.js';
 import { log } from '../../log.js';
-import { sessionMailboxDir, sessionMailboxPath } from './paths.js';
+import { sessionMailboxPath } from './paths.js';
 export { inboundDbPath, outboundDbPath, sessionMailboxDir, sessionMailboxPath } from './paths.js';
 import {
   countDueMessages,
   getDueInboundMessages,
   deleteOrphanProcessingClaims,
-  ensureSchema,
+  ensureSchemaInDir,
   getContainerState,
   getDeliveredIds,
   getDueOutboundMessages,
@@ -17,14 +18,15 @@ import {
   getMostRecentPeerSourceSessionId,
   getProcessingClaims,
   insertMessage,
+  inspectSessionDbInDir,
   markDelivered,
   markDeliveryFailed,
   markMessageFailed,
   migrateDeliveredTable,
   migrateMessagesInTable,
-  openInboundDb,
-  openOutboundDb,
-  openOutboundDbRw,
+  openInboundDbInDir,
+  openOutboundDbInDir,
+  openOutboundDbRwInDir,
   replaceDestinations,
   retryWithBackoff,
   upsertSessionRouting,
@@ -474,28 +476,56 @@ export function wrapSqliteOutbound(
   };
 }
 
+function sessionSegments(key: MailboxSessionKey): readonly string[] {
+  return ['v2-sessions', key.agentGroupId, key.sessionId];
+}
+
 export class SqliteAgentMailbox implements AgentMailbox {
   /** Inbound DB paths whose legacy-shape migrations already ran this process. */
   private readonly migrated = new Set<string>();
 
   async exists(key: MailboxSessionKey): Promise<boolean> {
-    return fs.existsSync(sessionMailboxPath(key, 'inbound')) && fs.existsSync(sessionMailboxPath(key, 'outbound'));
+    const dir = AnchoredDir.open(DATA_DIR, sessionSegments(key));
+    if (!dir) return false;
+    try {
+      const hasInbound = inspectSessionDbInDir(dir, 'inbound.db');
+      const hasOutbound = inspectSessionDbInDir(dir, 'outbound.db');
+      return hasInbound && hasOutbound;
+    } finally {
+      dir.close();
+    }
   }
 
   prepare(key: MailboxSessionKey): void {
-    fs.mkdirSync(sessionMailboxDir(key), { recursive: true });
-    const inbound = sessionMailboxPath(key, 'inbound');
-    const outbound = sessionMailboxPath(key, 'outbound');
-    if (!fs.existsSync(inbound)) ensureSchema(inbound, 'inbound');
-    if (!fs.existsSync(outbound)) ensureSchema(outbound, 'outbound');
+    const dir = AnchoredDir.open(DATA_DIR, sessionSegments(key), true);
+    if (!dir) throw new Error(`Could not open mailbox directory: ${key.agentGroupId}/${key.sessionId}`);
+    try {
+      if (!inspectSessionDbInDir(dir, 'inbound.db')) ensureSchemaInDir(dir, 'inbound.db', 'inbound');
+      if (!inspectSessionDbInDir(dir, 'outbound.db')) ensureSchemaInDir(dir, 'outbound.db', 'outbound');
+    } finally {
+      dir.close();
+    }
   }
 
   async destroy(key: MailboxSessionKey): Promise<void> {
-    const inbound = sessionMailboxPath(key, 'inbound');
-    this.migrated.delete(inbound);
-    for (const side of ['inbound', 'outbound'] as const) {
-      const db = sessionMailboxPath(key, side);
-      for (const suffix of ['', '-journal', '-shm', '-wal']) fs.rmSync(`${db}${suffix}`, { force: true });
+    const dir = AnchoredDir.open(DATA_DIR, sessionSegments(key));
+    if (!dir) {
+      this.migrated.delete(sessionMailboxPath(key, 'inbound'));
+      return;
+    }
+    try {
+      for (const side of ['inbound', 'outbound'] as const) {
+        for (const suffix of ['', '-journal', '-shm', '-wal']) {
+          try {
+            dir.unlink(`${side}.db${suffix}`);
+          } catch (err) {
+            if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
+          }
+        }
+      }
+      this.migrated.delete(sessionMailboxPath(key, 'inbound'));
+    } finally {
+      dir.close();
     }
   }
 
@@ -508,18 +538,26 @@ export class SqliteAgentMailbox implements AgentMailbox {
   }
 
   async session<T>(key: MailboxSessionKey, action: (mailbox: MailboxSession) => T | Promise<T>): Promise<T> {
-    const inboundPath = sessionMailboxPath(key, 'inbound');
-    if (!(await this.exists(key))) throw new Error(`Mailbox is not prepared: ${key.agentGroupId}/${key.sessionId}`);
-    const inbound = openInboundDb(inboundPath);
+    const dir = AnchoredDir.open(DATA_DIR, sessionSegments(key));
+    if (!dir) throw new Error(`Mailbox is not prepared: ${key.agentGroupId}/${key.sessionId}`);
+    let inbound: Database.Database | undefined;
     let outbound: Database.Database | undefined;
     let outboundWriter: Database.Database | undefined;
-    const readableOutbound = () => (outbound ??= openOutboundDb(sessionMailboxPath(key, 'outbound')));
-    const writableOutbound = () => (outboundWriter ??= openOutboundDbRw(sessionMailboxPath(key, 'outbound')));
     try {
+      const hasInbound = inspectSessionDbInDir(dir, 'inbound.db');
+      const hasOutbound = inspectSessionDbInDir(dir, 'outbound.db');
+      if (!hasInbound || !hasOutbound) {
+        throw new Error(`Mailbox is not prepared: ${key.agentGroupId}/${key.sessionId}`);
+      }
+      const inboundPath = sessionMailboxPath(key, 'inbound');
+      const inboundDb = openInboundDbInDir(dir, 'inbound.db');
+      inbound = inboundDb;
+      const readableOutbound = () => (outbound ??= openOutboundDbInDir(dir, 'outbound.db'));
+      const writableOutbound = () => (outboundWriter ??= openOutboundDbRwInDir(dir, 'outbound.db'));
       if (!this.migrated.has(inboundPath)) {
-        migrateMessagesInTable(inbound);
-        const deliveredColumns = inbound.prepare("PRAGMA table_info('delivered')").all();
-        if (deliveredColumns.length > 0) migrateDeliveredTable(inbound);
+        migrateMessagesInTable(inboundDb);
+        const deliveredColumns = inboundDb.prepare("PRAGMA table_info('delivered')").all();
+        if (deliveredColumns.length > 0) migrateDeliveredTable(inboundDb);
         this.migrated.add(inboundPath);
       }
       // Sequences are allocated per file (inbound writes scan messages_in,
@@ -527,13 +565,17 @@ export class SqliteAgentMailbox implements AgentMailbox {
       // the container-owned outbound.db just to insert an inbound row; the
       // two-DB split exists to avoid exactly that cross-mount coupling.
       return await action({
-        ...wrapSqliteInbound(inbound),
-        ...wrapSqliteOutbound(readableOutbound, writableOutbound, undefined, inbound),
+        ...wrapSqliteInbound(inboundDb),
+        ...wrapSqliteOutbound(readableOutbound, writableOutbound, undefined, inboundDb),
       });
     } finally {
-      inbound.close();
-      outbound?.close();
-      outboundWriter?.close();
+      try {
+        inbound?.close();
+        outbound?.close();
+        outboundWriter?.close();
+      } finally {
+        dir.close();
+      }
     }
   }
 }

@@ -4,12 +4,26 @@
  * Task-specific DB tests (insertTask, cancel/pause/resume, updateTask,
  * insertRecurrence) live beside the SQLite task implementation.
  */
+import { execFileSync } from 'child_process';
 import Database from 'better-sqlite3';
 import fs from 'fs';
 import path from 'path';
 import { describe, it, expect, afterEach } from 'vitest';
 
-import { ensureSchema, getInboundSourceSessionId, migrateMessagesInTable, syncProcessingAcks } from './session-db.js';
+import { AnchoredDir } from '../../anchored-dir.js';
+import {
+  ensureSchema,
+  ensureSchemaInDir,
+  getInboundSourceSessionId,
+  migrateMessagesInTable,
+  openInboundDb,
+  openInboundDbInDir,
+  openOutboundDb,
+  openOutboundDbInDir,
+  openOutboundDbRw,
+  openOutboundDbRwInDir,
+  syncProcessingAcks,
+} from './session-db.js';
 
 const TEST_DIR = '/tmp/nanoclaw-session-db-test';
 const DB_PATH = path.join(TEST_DIR, 'inbound.db');
@@ -152,5 +166,222 @@ describe('syncProcessingAcks — script-skip counter', () => {
     syncProcessingAcks(inDb, outDb);
 
     expect(status(inDb, 't1')).toBe('completed');
+  });
+});
+
+describe('session-db symlink and non-regular file containment', () => {
+  function resetTestDir(): { sessionDir: string; victimDir: string; victimDb: string } {
+    if (fs.existsSync(TEST_DIR)) fs.rmSync(TEST_DIR, { recursive: true });
+    const sessionDir = path.join(TEST_DIR, 'session');
+    const victimDir = path.join(TEST_DIR, 'victim');
+    fs.mkdirSync(sessionDir, { recursive: true });
+    fs.mkdirSync(victimDir, { recursive: true });
+    const victimDb = path.join(victimDir, 'inbound.db');
+    ensureSchema(victimDb, 'inbound');
+    const seed = new Database(victimDb);
+    try {
+      seed
+        .prepare(
+          `INSERT INTO messages_in (id, seq, timestamp, kind, content)
+           VALUES ('victim-1', 2, '2026-01-01T00:00:00.000Z', 'chat', '{"text":"secret"}')`,
+        )
+        .run();
+    } finally {
+      seed.close();
+    }
+    return { sessionDir, victimDir, victimDb };
+  }
+
+  function victimIds(victimDb: string): string[] {
+    const db = new Database(victimDb, { readonly: true });
+    try {
+      return (db.prepare('SELECT id FROM messages_in ORDER BY seq').all() as Array<{ id: string }>).map((r) => r.id);
+    } finally {
+      db.close();
+    }
+  }
+
+  it('refuses symlinked DB files across all path helpers without modifying the victim', () => {
+    const { sessionDir, victimDb } = resetTestDir();
+    const linkDb = path.join(sessionDir, 'inbound.db');
+    fs.symlinkSync(victimDb, linkDb);
+
+    expect(() => ensureSchema(linkDb, 'inbound')).toThrow();
+    expect(() => openInboundDb(linkDb)).toThrow();
+    expect(() => openOutboundDb(linkDb)).toThrow();
+    expect(() => openOutboundDbRw(linkDb)).toThrow();
+    expect(victimIds(victimDb)).toEqual(['victim-1']);
+  });
+
+  it('ensureSchema refuses a dangling symlink without creating the target', () => {
+    const { sessionDir, victimDir } = resetTestDir();
+    const missingTarget = path.join(victimDir, 'never-created.db');
+    const linkDb = path.join(sessionDir, 'inbound.db');
+    fs.symlinkSync(missingTarget, linkDb);
+
+    expect(() => ensureSchema(linkDb, 'inbound')).toThrow();
+    expect(fs.existsSync(missingTarget)).toBe(false);
+  });
+
+  it.each(['-journal', '-wal', '-shm'])('refuses a symlinked %s sidecar across all path helpers', (suffix) => {
+    const { sessionDir, victimDir } = resetTestDir();
+    const dbPath = path.join(sessionDir, 'inbound.db');
+    ensureSchema(dbPath, 'inbound');
+    const target = path.join(victimDir, `target${suffix}`);
+    fs.writeFileSync(target, 'keep');
+    fs.symlinkSync(target, `${dbPath}${suffix}`);
+
+    expect(() => ensureSchema(dbPath, 'inbound')).toThrow(/not a regular file/);
+    expect(() => openInboundDb(dbPath)).toThrow(/not a regular file/);
+    expect(() => openOutboundDb(dbPath)).toThrow(/not a regular file/);
+    expect(() => openOutboundDbRw(dbPath)).toThrow(/not a regular file/);
+    expect(fs.readFileSync(target, 'utf8')).toBe('keep');
+  });
+
+  it('refuses a FIFO and a directory without blocking', () => {
+    const { sessionDir } = resetTestDir();
+    const fifoPath = path.join(sessionDir, 'fifo.db');
+    const dirPath = path.join(sessionDir, 'dir.db');
+    execFileSync('mkfifo', [fifoPath]);
+    fs.mkdirSync(dirPath);
+
+    for (const target of [fifoPath, dirPath]) {
+      expect(() => ensureSchema(target, 'inbound')).toThrow(/not a regular file/);
+      expect(() => openInboundDb(target)).toThrow(/not a regular file/);
+      expect(() => openOutboundDb(target)).toThrow(/not a regular file/);
+      expect(() => openOutboundDbRw(target)).toThrow(/not a regular file/);
+    }
+  });
+
+  it('refuses a hardlinked DB file across all path helpers', () => {
+    const { sessionDir, victimDb } = resetTestDir();
+    const hardlinkDb = path.join(sessionDir, 'inbound.db');
+    fs.linkSync(victimDb, hardlinkDb);
+
+    expect(() => ensureSchema(hardlinkDb, 'inbound')).toThrow(/single hard link/);
+    expect(() => openInboundDb(hardlinkDb)).toThrow(/single hard link/);
+    expect(() => openOutboundDb(hardlinkDb)).toThrow(/single hard link/);
+    expect(() => openOutboundDbRw(hardlinkDb)).toThrow(/single hard link/);
+  });
+
+  it('refuses symlinked parent components across all path helpers', () => {
+    const { sessionDir, victimDir } = resetTestDir();
+    const nestedVictim = path.join(victimDir, 'nested');
+    fs.mkdirSync(nestedVictim, { recursive: true });
+    ensureSchema(path.join(nestedVictim, 'inbound.db'), 'inbound');
+    const linkParent = path.join(sessionDir, 'link-dir');
+    fs.symlinkSync(victimDir, linkParent);
+
+    for (const candidate of [path.join(linkParent, 'inbound.db'), path.join(linkParent, 'nested', 'inbound.db')]) {
+      expect(() => ensureSchema(candidate, 'inbound')).toThrow(/not a real directory/);
+      expect(() => openInboundDb(candidate)).toThrow(/not a real directory/);
+      expect(() => openOutboundDb(candidate)).toThrow(/not a real directory/);
+      expect(() => openOutboundDbRw(candidate)).toThrow(/not a real directory/);
+    }
+  });
+
+  it('keeps journaled writes working through the owned AnchoredDir and tolerates repeated close', () => {
+    const { sessionDir } = resetTestDir();
+    const inPath = path.join(sessionDir, 'inbound.db');
+    const outPath = path.join(sessionDir, 'outbound.db');
+    ensureSchema(inPath, 'inbound');
+    ensureSchema(outPath, 'outbound');
+
+    const inDb = openInboundDb(inPath);
+    try {
+      inDb
+        .prepare(
+          `INSERT INTO messages_in (id, seq, timestamp, kind, content)
+           VALUES ('msg-1', 2, '2026-01-01T00:00:00.000Z', 'chat', '{}')`,
+        )
+        .run();
+      inDb
+        .prepare(
+          `INSERT INTO messages_in (id, seq, timestamp, kind, content)
+           VALUES ('msg-2', 4, '2026-01-01T00:00:01.000Z', 'chat', '{}')`,
+        )
+        .run();
+      expect((inDb.prepare('SELECT COUNT(*) AS count FROM messages_in').get() as { count: number }).count).toBe(2);
+    } finally {
+      inDb.close();
+      inDb.close();
+    }
+
+    const outRw = openOutboundDbRw(outPath);
+    try {
+      outRw
+        .prepare(
+          `INSERT INTO messages_out (id, seq, timestamp, kind, content)
+           VALUES ('out-1', 2, '2026-01-01T00:00:00.000Z', 'chat', '{}')`,
+        )
+        .run();
+    } finally {
+      outRw.close();
+    }
+
+    const outRo = openOutboundDb(outPath);
+    try {
+      expect((outRo.prepare('SELECT id FROM messages_out').all() as Array<{ id: string }>).map((r) => r.id)).toEqual([
+        'out-1',
+      ]);
+    } finally {
+      outRo.close();
+    }
+  });
+
+  it('anchored *InDir helpers stay on the opened directory and refuse swapped symlinks', () => {
+    const { sessionDir, victimDir, victimDb } = resetTestDir();
+    const dir = AnchoredDir.open(TEST_DIR, ['session']);
+    if (!dir) throw new Error('expected session dir');
+    try {
+      ensureSchemaInDir(dir, 'inbound.db', 'inbound');
+      ensureSchemaInDir(dir, 'outbound.db', 'outbound');
+      fs.renameSync(sessionDir, path.join(TEST_DIR, 'session-moved'));
+      fs.symlinkSync(victimDir, sessionDir);
+
+      const inDb = openInboundDbInDir(dir, 'inbound.db');
+      try {
+        inDb
+          .prepare(
+            `INSERT INTO messages_in (id, seq, timestamp, kind, content)
+             VALUES ('own-1', 2, '2026-01-01T00:00:00.000Z', 'chat', '{}')`,
+          )
+          .run();
+      } finally {
+        inDb.close();
+      }
+
+      const outRw = openOutboundDbRwInDir(dir, 'outbound.db');
+      try {
+        outRw
+          .prepare(
+            `INSERT INTO messages_out (id, seq, timestamp, kind, content)
+             VALUES ('own-out-1', 2, '2026-01-01T00:00:00.000Z', 'chat', '{}')`,
+          )
+          .run();
+      } finally {
+        outRw.close();
+      }
+
+      const outRo = openOutboundDbInDir(dir, 'outbound.db');
+      try {
+        expect((outRo.prepare('SELECT id FROM messages_out').all() as Array<{ id: string }>).map((r) => r.id)).toEqual([
+          'own-out-1',
+        ]);
+      } finally {
+        outRo.close();
+      }
+
+      expect(victimIds(victimDb)).toEqual(['victim-1']);
+
+      dir.unlink('inbound.db');
+      dir.symlink(victimDb, 'inbound.db');
+      expect(() => ensureSchemaInDir(dir, 'inbound.db', 'inbound')).toThrow();
+      expect(() => openInboundDbInDir(dir, 'inbound.db')).toThrow();
+      expect(() => openOutboundDbInDir(dir, 'inbound.db')).toThrow();
+      expect(() => openOutboundDbRwInDir(dir, 'inbound.db')).toThrow();
+    } finally {
+      dir.close();
+    }
   });
 });
