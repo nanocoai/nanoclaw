@@ -13,12 +13,11 @@
  * direct dynamic import. When scheduling moves to the modules branch in
  * PR #8, the install skill re-fills the marker on install.
  */
-import { CronExpressionParser } from 'cron-parser';
-
 import { resolveGroupTimezone } from '../../container-config.js';
 import { log } from '../../log.js';
 import type { Session } from '../../types.js';
 import type { InboundMailbox } from '../../mailbox/index.js';
+import { parseCronExpression } from './cron.js';
 import { appendRunLog } from './run-log.js';
 import { parseTaskContent } from './task-content.js';
 
@@ -66,7 +65,7 @@ export async function handleRecurrence(inDb: InboundMailbox, session: Session): 
       const newId = `task-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
       let cronNext: Date;
       try {
-        cronNext = CronExpressionParser.parse(msg.recurrence, { tz }).next().toDate();
+        cronNext = parseCronExpression(msg.recurrence, { tz }).next().toDate();
       } catch (err) {
         // A schedule that cannot produce a next run would fail again on every
         // sweep. Re-arm PAUSED so the series stays listed and
