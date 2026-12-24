@@ -123,6 +123,62 @@ registerProviderHostContract('partial-install-provider', {
   commands: { nativeAdmin: [], nativeFiltered: [] },
 });
 
+registerProviderHostContract('opencode-symlink-test', {
+  seamVersion: PROVIDER_HOST_CONTRACT_SEAM_VERSION,
+  projectDocument: {
+    fileName: 'AGENTS.md',
+    containerPath: '/workspace/agent/AGENTS.md',
+    mountClass: 'allowlisted-extra',
+  },
+  stateVolumes: [
+    {
+      id: 'opencode-xdg',
+      directory: 'opencode-xdg',
+      containerPath: '/opencode-xdg',
+      scope: 'session',
+      mode: 'rw',
+      mountClass: 'allowlisted-extra',
+    },
+  ],
+  skillBackings: [],
+  skillViews: [],
+  files: [],
+});
+
+registerProviderHostContract('codex-symlink-test', {
+  seamVersion: PROVIDER_HOST_CONTRACT_SEAM_VERSION,
+  projectDocument: {
+    fileName: 'AGENTS.md',
+    containerPath: '/workspace/agent/AGENTS.md',
+    mountClass: 'allowlisted-extra',
+  },
+  stateVolumes: [],
+  skillBackings: [
+    {
+      id: 'codex-skills',
+      location: { kind: 'group-directory', directory: '.agents', subdirectory: '' },
+      skillsSubdirectory: 'skills',
+      conflictDiagnostics: 'silent',
+      templateCopies: 'copy',
+    },
+  ],
+  skillViews: [
+    {
+      backingId: 'codex-skills',
+      containerPath: '/workspace/agent/.agents',
+      mode: 'ro',
+      mountClass: 'allowlisted-extra',
+    },
+    {
+      backingId: 'codex-skills',
+      containerPath: '/home/node/.agents',
+      mode: 'ro',
+      mountClass: 'allowlisted-extra',
+    },
+  ],
+  files: [],
+});
+
 function group(id: string, folder: string): AgentGroup {
   return { id, name: folder, folder, agent_provider: null, created_at: new Date().toISOString() } as AgentGroup;
 }
@@ -540,6 +596,86 @@ describe('buildMounts agent surfaces', () => {
       '/workspace/agent/AGENTS.md',
     ]);
   });
+
+  it('refuses a symlinked session state volume in resolveProviderContribution and buildMounts', async () => {
+    const ag = group('ag-opencode-link', 'opencode-link');
+    const sess = session('sess-opencode-link', ag.id);
+    await createAgentGroup(ag);
+    await ensureContainerConfig(ag.id);
+    const hostDir = path.join(TEST_ROOT, 'outside-opencode');
+    const sessDir = path.join(DATA_DIR, 'v2-sessions', ag.id, sess.id);
+    const linkedVolume = path.join(sessDir, 'opencode-xdg');
+    fs.mkdirSync(hostDir, { recursive: true });
+    fs.mkdirSync(sessDir, { recursive: true });
+    fs.symlinkSync(hostDir, linkedVolume);
+
+    const config = { ...containerConfig(), provider: 'opencode-symlink-test' };
+    await expect(resolveProviderContribution(sess, ag, config)).rejects.toThrow(
+      /refusing 'opencode-xdg': not a real directory/,
+    );
+    await expect(
+      buildMounts(
+        ag,
+        sess,
+        config,
+        'opencode-symlink-test',
+        {},
+        {
+          stateVolumePaths: new Map([['opencode-xdg', linkedVolume]]),
+          skillBackingPaths: new Map(),
+          contribution: {},
+        },
+      ),
+    ).rejects.toThrow(/Refusing mount source for provider 'opencode-symlink-test' state volume 'opencode-xdg'/);
+    expect(fs.readdirSync(hostDir)).toEqual([]);
+  });
+
+  it('omits a symlinked skill backing from realized mounts and refuses it if supplied directly', async () => {
+    const ag = group('ag-codex-link', 'codex-link');
+    const sess = session('sess-codex-link', ag.id);
+    await createAgentGroup(ag);
+    await ensureContainerConfig(ag.id);
+    const hostDir = path.join(TEST_ROOT, 'outside-codex');
+    const groupDir = path.join(GROUPS_DIR, ag.folder);
+    const linkedAgents = path.join(groupDir, '.agents');
+    fs.mkdirSync(hostDir, { recursive: true });
+    fs.mkdirSync(groupDir, { recursive: true });
+    fs.symlinkSync(hostDir, linkedAgents);
+
+    const config = { ...containerConfig(), provider: 'codex-symlink-test' };
+    const resolved = await resolveProviderContribution(sess, ag, config);
+    expect(resolved.surfaces?.skillBackingPaths.has('codex-skills')).toBe(false);
+    expect(log.warn).toHaveBeenCalledWith(
+      'Provider skill backing not mounted: unsafe directory',
+      expect.objectContaining({ path: linkedAgents }),
+    );
+
+    const mounts = await buildMounts(ag, sess, config, resolved.provider, resolved.contribution, resolved.surfaces);
+    const containerPaths = mounts.map((mount) => mount.containerPath);
+    expect(containerPaths).not.toContain('/workspace/agent/.agents');
+    expect(containerPaths).not.toContain('/home/node/.agents');
+    expect(log.warn).toHaveBeenCalledWith(
+      'Skipping provider skill view mount: unsafe skill backing',
+      expect.objectContaining({ provider: 'codex-symlink-test', backingId: 'codex-skills' }),
+    );
+
+    await expect(
+      buildMounts(
+        ag,
+        sess,
+        config,
+        'codex-symlink-test',
+        {},
+        {
+          stateVolumePaths: new Map(),
+          skillBackingPaths: new Map([['codex-skills', linkedAgents]]),
+          contribution: {},
+        },
+      ),
+    ).rejects.toThrow(/Refusing mount source for provider 'codex-symlink-test' skill backing 'codex-skills'/);
+    expect(fs.readdirSync(hostDir)).toEqual([]);
+    vi.mocked(log.warn).mockClear();
+  });
 });
 
 describe('derived provider spawn surfaces', () => {
@@ -732,6 +868,38 @@ describe('derived provider spawn surfaces', () => {
     expect(fs.readFileSync(victim, 'utf-8')).toBe('precious\n');
   });
 
+  it('refuses a symlinked intermediate subdirectory for an append-open-close file', async () => {
+    const sessionDirectory = path.join(DATA_DIR, 'v2-sessions', 'nested-link-session');
+    const outside = path.join(TEST_ROOT, 'outside-nested');
+    fs.mkdirSync(outside, { recursive: true });
+    fs.mkdirSync(path.join(sessionDirectory, '.state'), { recursive: true });
+    fs.symlinkSync(outside, path.join(sessionDirectory, '.state', 'nested'));
+    const contract: ProviderHostContract = {
+      ...appendOpenCloseContract(),
+      files: [
+        {
+          id: 'auth',
+          volumeId: 'state',
+          relativePath: 'nested/auth.json',
+          prepare: { operation: 'append-open-close', when: 'every-spawn' },
+        },
+      ],
+    };
+
+    await expect(
+      realizeProviderSpawnSurfaces(
+        'nestedlink',
+        contract,
+        'nested-group',
+        path.join(GROUPS_DIR, 'nested-group'),
+        sessionDirectory,
+        [],
+        { legacyOverlay: async () => ({}), composeProjectDocument: async () => {} },
+      ),
+    ).rejects.toThrow(/refusing 'nested': not a real directory/);
+    expect(fs.readdirSync(outside)).toEqual([]);
+  });
+
   it('ignores declared legacy callback mounts while retaining env', async () => {
     const realized = await realizeProviderSpawnSurfaces(
       'declared',
@@ -818,11 +986,20 @@ describe('derived provider spawn surfaces', () => {
       ],
     };
 
-    await realizeProviderSpawnSurfaces('linked', contract, 'linked-skills', GROUPS_DIR, DATA_DIR, ['welcome'], {
-      legacyOverlay: async () => ({}),
-      composeProjectDocument: async () => {},
-    });
+    const realized = await realizeProviderSpawnSurfaces(
+      'linked',
+      contract,
+      'linked-skills',
+      GROUPS_DIR,
+      DATA_DIR,
+      ['welcome'],
+      {
+        legacyOverlay: async () => ({}),
+        composeProjectDocument: async () => {},
+      },
+    );
 
+    expect(realized.skillBackingPaths.has('skills')).toBe(false);
     expect(fs.readdirSync(hostDir)).toEqual(['stale-link']);
     vi.mocked(log.warn).mockClear();
   });
@@ -856,17 +1033,35 @@ describe('derived provider spawn surfaces', () => {
       ],
     };
 
-    await realizeProviderSpawnSurfaces('sesslinked', contract, 'g', GROUPS_DIR, sessionDirectory, ['welcome'], {
-      legacyOverlay: async () => ({}),
-      composeProjectDocument: async () => {},
-    });
+    await expect(
+      realizeProviderSpawnSurfaces('sesslinked', contract, 'g', GROUPS_DIR, sessionDirectory, ['welcome'], {
+        legacyOverlay: async () => ({}),
+        composeProjectDocument: async () => {},
+      }),
+    ).rejects.toThrow(/refusing '\.sess-state': not a real directory/);
 
     expect(fs.readdirSync(hostDir)).toEqual(['stale-link']);
-    expect(log.warn).toHaveBeenCalledWith(
-      'Shared skills not synced: unsafe skills directory',
-      expect.objectContaining({ path: expect.stringContaining('skills') }),
-    );
     vi.mocked(log.warn).mockClear();
+  });
+
+  it('refuses a symlinked group-directory skill backing during group initialization', () => {
+    const hostDir = path.join(TEST_ROOT, 'host-outside-init');
+    const groupDir = path.join(GROUPS_DIR, 'init-linked-group');
+    fs.mkdirSync(hostDir, { recursive: true });
+    fs.mkdirSync(groupDir, { recursive: true });
+    fs.symlinkSync(hostDir, path.join(groupDir, '.agents'));
+    const contract = backingContract({
+      id: 'skills',
+      location: { kind: 'group-directory', directory: '.agents', subdirectory: '' },
+      skillsSubdirectory: 'skills',
+      conflictDiagnostics: 'silent',
+      templateCopies: 'copy',
+    });
+
+    expect(() => initializeProviderGroupSurfaces('initlinked', contract, 'init-linked-group', groupDir)).toThrow(
+      /refusing '\.agents': not a real directory/,
+    );
+    expect(fs.readdirSync(hostDir)).toEqual([]);
   });
 
   it('protects the shipped base document as a core fact, not a contract field', () => {

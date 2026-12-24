@@ -994,6 +994,16 @@ export function normalizeDockerError(error: unknown): Error & SessionFailure {
  */
 export function assertMountSourcesExist(mounts: readonly MountSpec[]): void {
   for (const mount of mounts) {
+    if (mount.class === 'group-state' || mount.class === 'allowlisted-extra') {
+      const stat = fs.lstatSync(mount.hostPath, { throwIfNoEntry: false });
+      if (stat?.isSymbolicLink()) {
+        throw asFailureError({
+          kind: 'denied-by-policy',
+          retryable: false,
+          detail: `mount source must not be a symlink: ${mount.hostPath}`,
+        });
+      }
+    }
     if (!fs.existsSync(mount.hostPath)) {
       throw asFailureError({
         kind: 'spec-invalid',

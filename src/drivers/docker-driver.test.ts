@@ -30,7 +30,13 @@ vi.mock('../log.js', () => ({
 // `constants` stays real: anchored-dir reads open flags at load time.
 vi.mock('fs', async (importOriginal) => {
   const actual = await importOriginal<typeof import('fs')>();
-  return { default: { constants: actual.constants, existsSync: vi.fn(() => true) } };
+  return {
+    default: {
+      constants: actual.constants,
+      existsSync: vi.fn(() => true),
+      lstatSync: vi.fn(() => ({ isSymbolicLink: () => false })),
+    },
+  };
 });
 
 import fs from 'fs';
@@ -246,6 +252,27 @@ describe('spec realization', () => {
     vi.mocked(fs.existsSync).mockReturnValueOnce(false);
     await expect(driver().prepare(fixtureSpec())).rejects.toMatchObject({ kind: 'spec-invalid', retryable: false });
     expect(cli.callMatching(/^create /)).toBeUndefined();
+  });
+
+  it('refuses a symlinked group-state or allowlisted-extra mount source', async () => {
+    const cases: Array<['group-state' | 'allowlisted-extra', string, string, 'rw' | 'ro']> = [
+      ['allowlisted-extra', '/install/data/v2-sessions/g1/s1/opencode-xdg', '/opencode-xdg', 'rw'],
+      ['group-state', '/install/data/v2-sessions/g1/s1/.sess-state', '/state', 'rw'],
+      ['allowlisted-extra', '/install/groups/agent-one/.agents', '/workspace/agent/.agents', 'ro'],
+    ];
+    try {
+      for (const [mountClass, hostPath, containerPath, mode] of cases) {
+        const spec = fixtureSpec();
+        spec.containers[0].mounts.push({ class: mountClass, hostPath, containerPath, mode, groupScope: 'g1' });
+        vi.mocked(fs.lstatSync).mockImplementation(((target: fs.PathLike) => ({
+          isSymbolicLink: () => String(target) === hostPath,
+        })) as typeof fs.lstatSync);
+        await expect(driver().prepare(spec)).rejects.toMatchObject({ kind: 'denied-by-policy', retryable: false });
+      }
+      expect(cli.callMatching(/^create /)).toBeUndefined();
+    } finally {
+      vi.mocked(fs.lstatSync).mockImplementation((() => ({ isSymbolicLink: () => false })) as typeof fs.lstatSync);
+    }
   });
 });
 
