@@ -89,7 +89,16 @@ it('dispatches the whole real upsert batch while two host decisions are pending'
     );
     await batch;
     expect(onInbound.mock.calls.map(([, , message]) => message)).toEqual(
-      ['hello', 'more', 'last'].map((text) => expect.objectContaining({ content: expect.objectContaining({ text }) })),
+      ['hello', 'more', 'last'].map((text) =>
+        expect.objectContaining({
+          // The JID stays in sender; senderId is the namespaced user handle.
+          content: expect.objectContaining({
+            text,
+            sender: 'owner@s.whatsapp.net',
+            senderId: 'whatsapp:owner@s.whatsapp.net',
+          }),
+        }),
+      ),
     );
     expect(onAction.mock.calls.map(([id]) => id)).toEqual(['a', 'b']);
     expect(fixture.send).not.toHaveBeenCalled();

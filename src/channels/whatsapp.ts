@@ -976,6 +976,10 @@ registerChannelAdapter('whatsapp', {
                 // bot-message matching above.
                 text: appendMediaFailureNote(content, failures),
                 sender,
+                // The user handle, namespaced as the resolver stores it. The
+                // resolver still reads `sender` for WhatsApp, so rows queued
+                // by an older build keep resolving the same way.
+                ...(sender && { senderId: `whatsapp:${sender}` }),
                 senderName,
                 ...(attachments.length > 0 && { attachments }),
                 fromMe,
