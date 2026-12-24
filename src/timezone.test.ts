@@ -118,6 +118,24 @@ describe('parseZonedToUtc', () => {
     expect(iso('2026-01-01T12:00:00', 'America/New_York')).toBe('2026-01-01T17:00:00.000Z'); // EST -5
   });
 
+  it.each([
+    ['America/New_York', '2027-03-14T03:30:00', '2027-03-14T07:30:00.000Z'],
+    ['America/New_York', '2027-11-07T02:30:00', '2027-11-07T07:30:00.000Z'],
+    ['Europe/Berlin', '2027-03-28T01:30:00', '2027-03-28T00:30:00.000Z'],
+  ])('uses the offset at the scheduled instant in %s for %s', (tz, input, expected) => {
+    expect(iso(input, tz)).toBe(expected);
+  });
+
+  it('preserves milliseconds without rolling into the next day', () => {
+    expect(iso('2027-06-01T23:59:59.500', 'UTC')).toBe('2027-06-01T23:59:59.500Z');
+    expect(iso('2027-03-14T09:00:00.750', 'Asia/Shanghai')).toBe('2027-03-14T01:00:00.750Z');
+  });
+
+  it('keeps the existing choice for skipped and repeated local times', () => {
+    expect(iso('2027-03-14T02:30:00', 'America/New_York')).toBe('2027-03-14T07:30:00.000Z');
+    expect(iso('2027-11-07T01:30:00', 'America/New_York')).toBe('2027-11-07T05:30:00.000Z');
+  });
+
   it('passes a trailing-Z timestamp through unchanged', () => {
     expect(iso('2026-06-20T09:00:00Z', 'Asia/Tokyo')).toBe('2026-06-20T09:00:00.000Z');
   });
