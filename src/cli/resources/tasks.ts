@@ -605,7 +605,7 @@ registerResource({
       ],
       examples: [
         `# Recurring — --recurrence alone is enough; the first run comes off the cron grid:\nncl tasks create --name "sales briefing" --prompt "Send the weekday sales briefing" --recurrence "0 9 * * 1-5"`,
-        `# One-shot — --process-after required (UTC, offset, or local in the task timezone):\nncl tasks create --name "ping" --prompt "Remind me to call" --process-after "2030-06-01T18:00" --timezone Europe/Lisbon`,
+        `# One-shot — --process-after required (UTC, offset, or local in the task timezone):\nncl tasks create --name "ping" --prompt "Remind me to call" --process-after "2030-06-01T18:00"`,
         `# Monitor — script gates the run; the agent wakes only when something matters:\nncl tasks create --name "alert watch" --recurrence "*/15 * * * *" \\\n  --prompt "Investigate the alerts in the script data and notify me if serious" \\\n  --script 'c=$(curl -sf https://example.com/api/alerts | jq length) || exit 0\necho "{\\"wakeAgent\\": $([ "$c" -gt 0 ] && echo true || echo false), \\"data\\": {\\"alerts\\": $c}}"'`,
       ],
       handler: async (args, ctx) => createTask(args, ctx),
