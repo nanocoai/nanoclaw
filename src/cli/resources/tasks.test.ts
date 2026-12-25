@@ -233,6 +233,36 @@ describe('tasks CLI resource', () => {
     });
   });
 
+  it.each(['Asia/Istanbul', 'America/Montreal', 'EST5EDT'])(
+    'keeps the next run when an update repeats the saved alias %s',
+    async (timezone) => {
+      const process_after = '2030-06-01T09:00:00.000Z';
+      const args = { prompt: 'digest', recurrence: '0 9 * * *', process_after, timezone };
+      const created = await task('create', args);
+      expect(created.ok).toBe(true);
+      if (!created.ok) return;
+      const { series_id: id, timezone: saved } = created.data as { series_id: string; timezone: string };
+      expect(await task('update', { id, timezone })).toMatchObject({ ok: true, data: { timezone: saved } });
+      expect(await task('get', { id })).toMatchObject({ data: { timezone: saved, process_after } });
+    },
+  );
+
+  it.each([
+    ['America/Fort_Wayne', 'America/Indianapolis'],
+    ['US/Eastern', 'America/New_York'],
+    ['Etc/UTC', 'UTC'],
+  ])('keeps the next run when the group clock %s is pinned as %s', async (saved, timezone) => {
+    await ensureContainerConfig('ag-1');
+    await updateContainerConfigScalars('ag-1', { timezone: saved });
+    const process_after = '2030-06-01T09:17:00.000Z';
+    const created = await task('create', { prompt: 'digest', recurrence: '0 9 * * *', process_after });
+    expect(created.ok).toBe(true);
+    if (!created.ok) return;
+    const { series_id: id } = created.data as { series_id: string };
+    expect(await task('update', { id, timezone })).toMatchObject({ ok: true, data: { timezone } });
+    expect(await task('get', { id })).toMatchObject({ data: { timezone, process_after } });
+  });
+
   it('resolves a one-off edit outside the mailbox and leaves the recurring series on the group clock', async () => {
     const created = await task('create', { prompt: 'digest', recurrence: '0 9 * * *' });
     expect(created.ok).toBe(true);

@@ -57,7 +57,19 @@ describe('resolveGroupTimezone', () => {
     await updateContainerConfigScalars(GROUP.id, { timezone: 'Asia/Tokyo' });
     registerSessionTimezoneResolver(async () => null);
     expect(await resolveSessionTimezone(ctx)).toEqual({ timezone: 'Asia/Tokyo', source: 'group' });
-    for (const timezone of ['Not/AZone', 'asia/jerusalem', 'asia/kolkata', '+02:00']) {
+    for (const [timezone, current] of [
+      ['US/Pacific', 'US/Pacific'],
+      ['Asia/Istanbul', 'Europe/Istanbul'],
+      ['America/Montreal', 'America/Toronto'],
+      ['Canada/Atlantic', 'America/Halifax'],
+      ['Australia/Canberra', 'Australia/Sydney'],
+      ['Asia/Tel_Aviv', 'Asia/Jerusalem'],
+    ]) {
+      registerSessionTimezoneResolver(async () => ({ timezone, source: 'session' }));
+      expect(await resolveSessionTimezone(ctx)).toEqual({ timezone: current, source: 'session' });
+    }
+    const invalid = ['Not/AZone', 'asia/jerusalem', 'asia/kolkata', 'asia/istanbul', 'america/new_york'];
+    for (const timezone of [...invalid, '+02:00', '-05:00', 'UTC+2', '../etc/passwd', '']) {
       registerSessionTimezoneResolver(async () => ({ timezone, source: 'session' }));
       expect(await resolveSessionTimezone(ctx)).toEqual({ timezone: 'Asia/Tokyo', source: 'group' });
     }

@@ -209,6 +209,10 @@ describe('task timestamps', () => {
   it.each([
     ['america/new_york', 'America/New_York'],
     ['+02:00', '+02:00'],
+    ['CST6CDT', 'America/Chicago'],
+    ['EST5EDT', 'America/New_York'],
+    ['MST7MDT', 'America/Denver'],
+    ['PST8PDT', 'America/Los_Angeles'],
   ])('displays the saved task clock for %s', (saved, timezone) => {
     const timestamp = '2026-01-05T12:00:00.000Z';
     insertMessage('t1', 'task', { prompt: 'brief', scheduleTimezone: saved }, { timestamp });
