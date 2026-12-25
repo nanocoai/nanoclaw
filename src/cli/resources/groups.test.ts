@@ -740,4 +740,93 @@ describe('groups config (host-only)', () => {
       expect(await speedOf()).toBe('turbo');
     });
   });
+
+  describe('groups-config-add-package', () => {
+    const GID = 'ag-pkg';
+    const addPkg = (args: Record<string, unknown>) =>
+      dispatch({ id: 'pkg-add', command: 'groups-config-add-package', args: { id: GID, ...args } }, { caller: 'host' });
+    const removePkg = (args: Record<string, unknown>) =>
+      dispatch(
+        { id: 'pkg-remove', command: 'groups-config-remove-package', args: { id: GID, ...args } },
+        { caller: 'host' },
+      );
+
+    beforeEach(async () => {
+      await createAgentGroup({ id: GID, name: 'p', folder: 'p', agent_provider: null, created_at: now() });
+      await ensureContainerConfig(GID);
+    });
+
+    it('accepts valid apt and npm package names including scoped npm packages', async () => {
+      for (const apt of ['curl', 'g++', 'python3.11-dev']) {
+        expect((await addPkg({ apt })).ok).toBe(true);
+      }
+      for (const npm of ['lodash', '@scope/pkg-name']) {
+        expect((await addPkg({ npm })).ok).toBe(true);
+      }
+
+      const row = (await getContainerConfig(GID))!;
+      expect(JSON.parse(row.packages_apt)).toEqual(['curl', 'g++', 'python3.11-dev']);
+      expect(JSON.parse(row.packages_npm)).toEqual(['lodash', '@scope/pkg-name']);
+    });
+
+    it.each(['curl\nRUN id', "pkg'", 'curl wget', 'curl;id', 'curl&&id', '--flag', '', true, 123])(
+      'rejects invalid apt package %j without modifying stored packages',
+      async (apt) => {
+        await addPkg({ apt: 'curl' });
+        const res = await addPkg({ apt });
+        expect(res.ok).toBe(false);
+        expect(errorMessage(res)).toContain('invalid apt package name');
+
+        const row = (await getContainerConfig(GID))!;
+        expect(JSON.parse(row.packages_apt)).toEqual(['curl']);
+        expect(JSON.parse(row.packages_npm)).toEqual([]);
+      },
+    );
+
+    it.each([
+      'lodash\nRUN id',
+      "pkg'",
+      'lodash chalk',
+      'lodash;id',
+      'lodash&&id',
+      '@scope/pkg@1.0.0',
+      '@/pkg',
+      '',
+      true,
+      123,
+    ])('rejects invalid npm package %j without modifying stored packages', async (npm) => {
+      await addPkg({ npm: 'lodash' });
+      const res = await addPkg({ npm });
+      expect(res.ok).toBe(false);
+      expect(errorMessage(res)).toContain('invalid npm package name');
+
+      const row = (await getContainerConfig(GID))!;
+      expect(JSON.parse(row.packages_apt)).toEqual([]);
+      expect(JSON.parse(row.packages_npm)).toEqual(['lodash']);
+    });
+
+    it('rejects atomically when one package flag is valid and the other is invalid', async () => {
+      const res = await addPkg({ apt: 'curl', npm: 'bad;id' });
+      expect(res.ok).toBe(false);
+      const row = (await getContainerConfig(GID))!;
+      expect(JSON.parse(row.packages_apt)).toEqual([]);
+      expect(JSON.parse(row.packages_npm)).toEqual([]);
+    });
+
+    it('still lets remove-package delete legacy invalid entries', async () => {
+      await getDb().run(
+        'UPDATE container_configs SET packages_apt = ?, packages_npm = ? WHERE agent_group_id = ?',
+        JSON.stringify(['curl', 'bad;id']),
+        JSON.stringify(['lodash', "bad'pkg"]),
+        GID,
+      );
+
+      expect((await removePkg({ apt: 'bad;id' })).ok).toBe(true);
+      expect((await removePkg({ npm: "bad'pkg" })).ok).toBe(true);
+
+      const row = (await getContainerConfig(GID))!;
+      expect(JSON.parse(row.packages_apt)).toEqual(['curl']);
+      expect(JSON.parse(row.packages_npm)).toEqual(['lodash']);
+    });
+  });
 });

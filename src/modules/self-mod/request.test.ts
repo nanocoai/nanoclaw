@@ -32,7 +32,12 @@ import { upsertUser } from '../permissions/db/users.js';
 import { upsertUserDm } from '../permissions/db/user-dms.js';
 import { grantRole } from '../permissions/db/user-roles.js';
 import type { Session } from '../../types.js';
-import { requestAddMcpServerHold, requestInstallPackagesHold, validateAddMcpServer } from './request.js';
+import {
+  requestAddMcpServerHold,
+  requestInstallPackagesHold,
+  validateAddMcpServer,
+  validateInstallPackages,
+} from './request.js';
 
 vi.mock('../../container-runner.js', () => ({
   wakeContainer: vi.fn().mockResolvedValue(undefined),
@@ -515,5 +520,24 @@ describe('add_mcp_server card through the chat-sdk bridge', () => {
     expect(text).toContain('\\u0060');
     expect(text).not.toContain('\u202e');
     expect(text).toContain('\\u202e');
+  });
+});
+
+describe('validateInstallPackages', () => {
+  it('accepts valid apt and npm package names including scoped npm packages', async () => {
+    expect(await validateInstallPackages({ apt: ['curl', 'g++'], npm: ['@scope/pkg-name'] }, session)).toBe(true);
+  });
+
+  it('rejects empty string, non-string, and malformed package names', async () => {
+    expect(await validateInstallPackages({ apt: [''] }, session)).toBe(false);
+    expect(await validateInstallPackages({ apt: ['curl\nRUN id'] }, session)).toBe(false);
+    expect(await validateInstallPackages({ npm: [''] }, session)).toBe(false);
+    expect(await validateInstallPackages({ npm: ["pkg'"] }, session)).toBe(false);
+    expect(await validateInstallPackages({ npm: [123] }, session)).toBe(false);
+  });
+
+  it('rejects non-array apt or npm fields', async () => {
+    expect(await validateInstallPackages({ apt: 'curl' }, session)).toBe(false);
+    expect(await validateInstallPackages({ npm: { name: 'lodash' } }, session)).toBe(false);
   });
 });
