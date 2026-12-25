@@ -122,6 +122,102 @@ describe('channel registry', () => {
   });
 });
 
+describe('channel registry — a configured adapter that cannot start fails startup', () => {
+  // Fresh module per test: these registrations must not reach later blocks.
+  beforeEach(() => {
+    vi.resetModules();
+  });
+
+  afterEach(async () => {
+    vi.useRealTimers();
+    const { teardownChannelAdapters } = await import('./channel-registry.js');
+    await teardownChannelAdapters();
+    vi.resetModules();
+  });
+
+  const mockSetup = () => ({
+    onInbound: () => {},
+    onInboundEvent: () => {},
+    onMetadata: () => {},
+    onAction: () => {},
+  });
+
+  function networkError(): Error {
+    const err = new Error('getaddrinfo ENOTFOUND api.example.com');
+    err.name = 'NetworkError';
+    return err;
+  }
+
+  it('throws when setup fails with a non-network error', async () => {
+    const reg = await import('./channel-registry.js');
+    const adapter = createMockAdapter('broken');
+    adapter.setup = async () => {
+      throw new Error('401 Unauthorized');
+    };
+    reg.registerChannelAdapter('broken', { factory: () => adapter });
+
+    await expect(reg.initChannelAdapters(mockSetup)).rejects.toThrow('401 Unauthorized');
+    expect(reg.getActiveAdapters()).toHaveLength(0);
+  });
+
+  it('throws when the factory itself throws', async () => {
+    const reg = await import('./channel-registry.js');
+    reg.registerChannelAdapter('bad-config', {
+      factory: () => {
+        throw new Error('invalid config');
+      },
+    });
+
+    await expect(reg.initChannelAdapters(mockSetup)).rejects.toThrow('invalid config');
+  });
+
+  it('throws once the NetworkError retries are exhausted', async () => {
+    vi.useFakeTimers();
+    const reg = await import('./channel-registry.js');
+    const adapter = createMockAdapter('flaky');
+    let attempts = 0;
+    adapter.setup = async () => {
+      attempts++;
+      throw networkError();
+    };
+    reg.registerChannelAdapter('flaky', { factory: () => adapter });
+
+    const init = reg.initChannelAdapters(mockSetup);
+    const settled = expect(init).rejects.toThrow('ENOTFOUND');
+    await vi.runAllTimersAsync();
+    await settled;
+    // One try plus one per SETUP_RETRY_DELAYS_MS entry.
+    expect(attempts).toBe(4);
+  });
+
+  it('still starts an adapter whose setup recovers within the retries', async () => {
+    vi.useFakeTimers();
+    const reg = await import('./channel-registry.js');
+    const adapter = createMockAdapter('recovers');
+    const realSetup = adapter.setup.bind(adapter);
+    let attempts = 0;
+    adapter.setup = async (config) => {
+      if (++attempts < 3) throw networkError();
+      return realSetup(config);
+    };
+    reg.registerChannelAdapter('recovers', { factory: () => adapter });
+
+    const init = reg.initChannelAdapters(mockSetup);
+    await vi.runAllTimersAsync();
+    await init;
+    expect(reg.getActiveAdapters().map((a) => a.channelType)).toEqual(['recovers']);
+  });
+
+  it('does not throw when a channel has no credentials', async () => {
+    const reg = await import('./channel-registry.js');
+    reg.registerChannelAdapter('no-creds', { factory: () => null });
+    reg.registerChannelAdapter('ok', { factory: () => createMockAdapter('ok') });
+
+    await expect(reg.initChannelAdapters(mockSetup)).resolves.toBeUndefined();
+    expect(reg.getActiveAdapters().map((a) => a.channelType)).toEqual(['ok']);
+  });
+});
+
 describe('channel registry — instance keying', () => {
   // Fresh module per test: the registry and activeAdapters maps are
   // module-level, and these arms register conflicting same-channelType
