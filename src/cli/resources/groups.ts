@@ -4,7 +4,9 @@ import { randomUUID } from 'crypto';
 import {
   mcpServerPluginOwner,
   parseMcpServerConfig,
+  validateAptPackageName,
   validateMcpServerName,
+  validateNpmPackageName,
   type AdditionalMountConfig,
   type McpServerConfig,
 } from '../../container-config.js';
@@ -579,18 +581,20 @@ registerResource({
         const row = await getContainerConfig(id);
         if (!row) throw new Error(`No container config for group: ${id}`);
 
-        const apt = args.apt as string | undefined;
-        const npm = args.npm as string | undefined;
-        if (!apt && !npm) throw new Error('Provide --apt <pkg> or --npm <pkg>');
+        const apt = args.apt;
+        const npm = args.npm;
+        if (apt === undefined && npm === undefined) throw new Error('Provide --apt <pkg> or --npm <pkg>');
+        if (apt !== undefined) validateAptPackageName(apt);
+        if (npm !== undefined) validateNpmPackageName(npm);
 
-        if (apt) {
+        if (apt !== undefined) {
           const existing = JSON.parse(row.packages_apt) as string[];
           if (!existing.includes(apt)) {
             existing.push(apt);
             await updateContainerConfigJson(id, 'packages_apt', existing);
           }
         }
-        if (npm) {
+        if (npm !== undefined) {
           const existing = JSON.parse(row.packages_npm) as string[];
           if (!existing.includes(npm)) {
             existing.push(npm);

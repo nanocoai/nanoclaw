@@ -14,7 +14,9 @@
 import {
   mcpServerPluginOwner,
   parseMcpServerConfig,
+  validateAptPackageName,
   validateMcpServerName,
+  validateNpmPackageName,
   type McpServerConfig,
 } from '../../container-config.js';
 import { buildAgentGroupImage, killContainer } from '../../container-runner.js';
@@ -52,26 +54,49 @@ export async function applyInstallPackages(payload: Record<string, unknown>, ses
     return;
   }
 
+  const rawApt = payload.apt ?? [];
+  const rawNpm = payload.npm ?? [];
+  if (!Array.isArray(rawApt) || !Array.isArray(rawNpm)) {
+    await notifyAgent(session, 'install_packages approved but package lists are invalid.');
+    return;
+  }
+  const aptToAdd: string[] = [];
+  const npmToAdd: string[] = [];
+  try {
+    for (const pkg of rawApt) {
+      validateAptPackageName(pkg);
+      aptToAdd.push(pkg);
+    }
+    for (const pkg of rawNpm) {
+      validateNpmPackageName(pkg);
+      npmToAdd.push(pkg);
+    }
+    // eslint-disable-next-line no-catch-all/no-catch-all -- approval payload validation must fail closed
+  } catch (err) {
+    await notifyAgent(
+      session,
+      `install_packages approved but package list is invalid: ${err instanceof Error ? err.message : String(err)}.`,
+    );
+    return;
+  }
+
   // Append new packages to existing lists in the DB (deduplicated)
-  if (payload.apt) {
+  if (aptToAdd.length > 0) {
     const existing = JSON.parse(configRow.packages_apt) as string[];
-    for (const pkg of payload.apt as string[]) {
+    for (const pkg of aptToAdd) {
       if (!existing.includes(pkg)) existing.push(pkg);
     }
     await updateContainerConfigJson(agentGroup.id, 'packages_apt', existing);
   }
-  if (payload.npm) {
+  if (npmToAdd.length > 0) {
     const existing = JSON.parse(configRow.packages_npm) as string[];
-    for (const pkg of payload.npm as string[]) {
+    for (const pkg of npmToAdd) {
       if (!existing.includes(pkg)) existing.push(pkg);
     }
     await updateContainerConfigJson(agentGroup.id, 'packages_npm', existing);
   }
 
-  const pkgs = [
-    ...((payload.apt as string[] | undefined) || []),
-    ...((payload.npm as string[] | undefined) || []),
-  ].join(', ');
+  const pkgs = [...aptToAdd, ...npmToAdd].join(', ');
   log.info('Package install approved', { agentGroupId: session.agent_group_id });
   try {
     await buildAgentGroupImage(session.agent_group_id);

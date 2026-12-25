@@ -114,6 +114,43 @@ export function validateMcpServerName(name: string): void {
   }
 }
 
+/**
+ * Package names are interpolated into per-group Dockerfile RUN instructions.
+ * Allowlist plain apt/npm identifiers (no version specs, flags, quotes,
+ * whitespace, or newlines) at every write and build entry point. Mirrored in
+ * container/agent-runner/src/mcp-tools/self-mod.ts; keep the two in sync.
+ */
+export const APT_PACKAGE_RE = /^[a-z0-9][a-z0-9._+-]*$/;
+export const NPM_PACKAGE_RE = /^(@[a-z0-9][a-z0-9._-]*\/)?[a-z0-9][a-z0-9._-]*$/;
+
+function describePackageValue(name: unknown): string {
+  return typeof name === 'string' ? `"${name}"` : `(${typeof name})`;
+}
+
+/** Returns true when `name` is a safe apt package name string. */
+export function isValidAptPackageName(name: unknown): name is string {
+  return typeof name === 'string' && APT_PACKAGE_RE.test(name);
+}
+
+/** Returns true when `name` is a safe npm package name string. */
+export function isValidNpmPackageName(name: unknown): name is string {
+  return typeof name === 'string' && NPM_PACKAGE_RE.test(name);
+}
+
+/** Throws unless `name` is a safe apt package name. */
+export function validateAptPackageName(name: unknown): asserts name is string {
+  if (!isValidAptPackageName(name)) {
+    throw new Error(`invalid apt package name ${describePackageValue(name)}`);
+  }
+}
+
+/** Throws unless `name` is a safe npm package name. */
+export function validateNpmPackageName(name: unknown): asserts name is string {
+  if (!isValidNpmPackageName(name)) {
+    throw new Error(`invalid npm package name ${describePackageValue(name)}`);
+  }
+}
+
 // The Agent Plugins fixed cwd shapes: ./p, ${PLUGIN_ROOT}[/p], ${PLUGIN_DATA}[/p].
 const CWD_FORM_RE = /^(?:\.\/|\$\{PLUGIN_ROOT\}(?:\/|$)|\$\{PLUGIN_DATA\}(?:\/|$))/;
 

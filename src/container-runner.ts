@@ -28,6 +28,8 @@ import {
   CONTAINER_PLUGINS_DIR,
   materializeContainerJson,
   resolveSessionTimezone,
+  validateAptPackageName,
+  validateNpmPackageName,
   type ResolvedSessionTimezone,
 } from './container-config.js';
 import { getAllContainerConfigs, getContainerConfig } from './db/container-configs.js';
@@ -1742,8 +1744,21 @@ async function buildAgentGroupImageNow(agentGroupId: string, { pin = true } = {}
 
   const configRow = await getContainerConfig(agentGroup.id);
   if (!configRow) throw new Error('Container config not found');
-  const aptPackages = JSON.parse(configRow.packages_apt) as string[];
-  const npmPackages = JSON.parse(configRow.packages_npm) as string[];
+  const rawApt: unknown = JSON.parse(configRow.packages_apt);
+  const rawNpm: unknown = JSON.parse(configRow.packages_npm);
+  if (!Array.isArray(rawApt) || !Array.isArray(rawNpm)) {
+    throw new Error('Invalid package configuration: packages_apt and packages_npm must be JSON arrays');
+  }
+  const aptPackages: string[] = [];
+  for (const pkg of rawApt) {
+    validateAptPackageName(pkg);
+    aptPackages.push(pkg);
+  }
+  const npmPackages: string[] = [];
+  for (const pkg of rawNpm) {
+    validateNpmPackageName(pkg);
+    npmPackages.push(pkg);
+  }
   if (aptPackages.length === 0 && npmPackages.length === 0) {
     throw new Error('No packages to install. Use install_packages first.');
   }
@@ -1791,17 +1806,20 @@ async function buildAgentGroupImageNow(agentGroupId: string, { pin = true } = {}
 
   log.info('Building per-agent-group image', { agentGroupId, imageTag, apt: aptPackages, npm: npmPackages });
 
-  const tmpDockerfile = path.join(DATA_DIR, `Dockerfile.${agentGroupId}`);
-  fs.writeFileSync(tmpDockerfile, dockerfile);
+  fs.mkdirSync(DATA_DIR, { recursive: true });
+  const buildContextDir = fs.mkdtempSync(path.join(DATA_DIR, '.image-build-'));
+  const tmpDockerfile = path.join(buildContextDir, 'Dockerfile');
   try {
+    fs.writeFileSync(tmpDockerfile, dockerfile);
+    fs.writeFileSync(path.join(buildContextDir, '.dockerignore'), '*\n');
     // Awaited async exec so the single-threaded host stays responsive during
     // the build (can take minutes) instead of blocking on execSync.
     await execFileAsync(CONTAINER_RUNTIME_BIN, ['build', '-t', imageTag, '-f', tmpDockerfile, '.'], {
-      cwd: DATA_DIR,
+      cwd: buildContextDir,
       timeout: 900_000,
     });
   } finally {
-    fs.unlinkSync(tmpDockerfile);
+    fs.rmSync(buildContextDir, { recursive: true, force: true });
   }
 
   // Store the image tag in the DB

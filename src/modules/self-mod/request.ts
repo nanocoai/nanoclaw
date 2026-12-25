@@ -15,7 +15,13 @@
 import { createHash } from 'node:crypto';
 
 import { escapeInvisibles, quoteForCard } from '../../card-text.js';
-import { mcpServerPluginOwner, parseMcpServerConfig, validateMcpServerName } from '../../container-config.js';
+import {
+  isValidAptPackageName,
+  isValidNpmPackageName,
+  mcpServerPluginOwner,
+  parseMcpServerConfig,
+  validateMcpServerName,
+} from '../../container-config.js';
 import { getAgentGroup } from '../../db/agent-groups.js';
 import { getContainerConfig } from '../../db/container-configs.js';
 import { log } from '../../log.js';
@@ -29,11 +35,18 @@ export async function validateInstallPackages(content: Record<string, unknown>, 
     return false;
   }
 
-  const apt = (content.apt as string[]) || [];
-  const npm = (content.npm as string[]) || [];
+  const rawApt = content.apt;
+  const rawNpm = content.npm;
+  if (
+    (rawApt !== undefined && rawApt !== null && !Array.isArray(rawApt)) ||
+    (rawNpm !== undefined && rawNpm !== null && !Array.isArray(rawNpm))
+  ) {
+    await notifyAgent(session, 'install_packages failed: apt and npm must be arrays of package names.');
+    return false;
+  }
+  const apt: unknown[] = rawApt ?? [];
+  const npm: unknown[] = rawNpm ?? [];
 
-  const APT_RE = /^[a-z0-9][a-z0-9._+-]*$/;
-  const NPM_RE = /^(@[a-z0-9][a-z0-9._-]*\/)?[a-z0-9][a-z0-9._-]*$/;
   const MAX_PACKAGES = 20;
   if (apt.length + npm.length === 0) {
     await notifyAgent(session, 'install_packages failed: at least one apt or npm package is required.');
@@ -43,15 +56,19 @@ export async function validateInstallPackages(content: Record<string, unknown>, 
     await notifyAgent(session, `install_packages failed: max ${MAX_PACKAGES} packages per request.`);
     return false;
   }
-  const invalidApt = apt.find((p) => !APT_RE.test(p));
-  if (invalidApt) {
-    await notifyAgent(session, `install_packages failed: invalid apt package name "${invalidApt}".`);
+  const invalidAptIndex = apt.findIndex((p) => !isValidAptPackageName(p));
+  if (invalidAptIndex !== -1) {
+    const invalidApt = apt[invalidAptIndex];
+    const displayPkg = typeof invalidApt === 'string' ? invalidApt : (JSON.stringify(invalidApt) ?? typeof invalidApt);
+    await notifyAgent(session, `install_packages failed: invalid apt package name "${displayPkg}".`);
     log.warn('install_packages: invalid apt package rejected', { pkg: invalidApt });
     return false;
   }
-  const invalidNpm = npm.find((p) => !NPM_RE.test(p));
-  if (invalidNpm) {
-    await notifyAgent(session, `install_packages failed: invalid npm package name "${invalidNpm}".`);
+  const invalidNpmIndex = npm.findIndex((p) => !isValidNpmPackageName(p));
+  if (invalidNpmIndex !== -1) {
+    const invalidNpm = npm[invalidNpmIndex];
+    const displayPkg = typeof invalidNpm === 'string' ? invalidNpm : (JSON.stringify(invalidNpm) ?? typeof invalidNpm);
+    await notifyAgent(session, `install_packages failed: invalid npm package name "${displayPkg}".`);
     log.warn('install_packages: invalid npm package rejected', { pkg: invalidNpm });
     return false;
   }
