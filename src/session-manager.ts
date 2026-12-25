@@ -336,6 +336,25 @@ export async function writeSessionMessage(
 }
 
 /**
+ * Number a name an earlier attachment of the same message already took.
+ * Telegram merges an album into one message of unnamed photos, whose
+ * time-derived names are equal when two are saved within a millisecond.
+ * A name with no room for the number is replaced: one over the filesystem's
+ * 255-byte limit would fail the write and lose the whole message.
+ */
+function uniqueAttachmentName(name: string, taken: ReadonlySet<string>): string {
+  const { name: stem, ext } = path.parse(name);
+  let candidate = name;
+  for (let n = 2; taken.has(candidate); n++) {
+    candidate = `${stem}-${n}${ext}`;
+    if (Buffer.byteLength(candidate) > 255) {
+      candidate = `attachment-${n}${Buffer.byteLength(ext) <= 16 ? ext : ''}`;
+    }
+  }
+  return candidate;
+}
+
+/**
  * If message content has attachments with base64 `data`, save them to
  * the session's inbox directory and replace with `localPath`.
  *
@@ -378,6 +397,7 @@ function extractAttachmentFiles(
   // Opened lazily on the first attachment that actually carries bytes, so a
   // message whose attachments have no inline `data` never creates an inbox dir.
   let inbox: AnchoredDir | null | undefined;
+  const written = new Set<string>();
 
   let changed = false;
   try {
@@ -385,14 +405,15 @@ function extractAttachmentFiles(
       if (typeof att.data !== 'string') continue;
 
       const rawName = deriveAttachmentName(att);
-      const filename = isSafeAttachmentName(rawName) ? rawName : `attachment-${Date.now()}`;
-      if (filename !== rawName) {
+      const safeName = isSafeAttachmentName(rawName) ? rawName : `attachment-${Date.now()}`;
+      if (safeName !== rawName) {
         log.warn('Refused unsafe attachment filename, would escape inbox', {
           messageId,
           rawName,
-          replacement: filename,
+          replacement: safeName,
         });
       }
+      const filename = uniqueAttachmentName(safeName, written);
 
       if (inbox === undefined) {
         try {
@@ -419,6 +440,7 @@ function extractAttachmentFiles(
         throw err;
       }
 
+      written.add(filename);
       att.name = filename;
       att.localPath = `inbox/${folder}/${filename}`;
       delete att.data;
