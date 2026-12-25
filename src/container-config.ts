@@ -310,11 +310,12 @@ export async function resolveSessionTimezone(ctx: SessionTimezoneContext): Promi
     });
   }
   if (result) {
-    if (result.source === 'group' || result.source === 'install') {
+    // Only group and install clocks may hold an older saved value.
+    if (result.source === 'group' || result.source === 'install' || isIanaTimezone(result.timezone)) {
       const timezone = normalizeStoredTimezone(result.timezone);
       if (timezone) return { timezone, source: result.source };
     }
-    if (isIanaTimezone(result.timezone) || (result.source === 'unknown' && result.timezone === null)) return result;
+    if (result.source === 'unknown' && result.timezone === null) return result;
     log.warn('Ignoring invalid session timezone', { agentGroupId: ctx.agentGroupId, sessionId: ctx.sessionId });
   }
   return groupTimezone(ctx.agentGroupId);

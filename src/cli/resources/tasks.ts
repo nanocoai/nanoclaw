@@ -1,7 +1,7 @@
 import fs from 'fs';
 
 import { resolveGroupTimezone, resolveSessionTimezone } from '../../container-config.js';
-import { formatLocalTime, hasExplicitOffset, isIanaTimezone } from '../../timezone.js';
+import { formatLocalTime, hasExplicitOffset, isIanaTimezone, isSameTimezone, resolveTimezone } from '../../timezone.js';
 import {
   deleteSession,
   findTaskSessions,
@@ -150,7 +150,8 @@ async function taskTimezone(
 ): Promise<{ timezone: string; scheduleTimezone?: string }> {
   if (args.timezone !== undefined) {
     if (!isIanaTimezone(args.timezone)) throw new Error('--timezone must be an IANA timezone id, e.g. Europe/Lisbon');
-    return { timezone: args.timezone, scheduleTimezone: args.timezone };
+    const timezone = resolveTimezone(args.timezone);
+    return { timezone, scheduleTimezone: timezone };
   }
   if (stored) return { timezone: stored };
 
@@ -406,7 +407,7 @@ async function updateTaskCommand(args: Record<string, unknown>, ctx: CallerConte
       changes.recurrence = recurrence;
     }
     const cron = recurrence === undefined ? row.recurrence : recurrence;
-    const timezoneChanged = changes.scheduleTimezone !== undefined && timezone !== currentZone;
+    const timezoneChanged = changes.scheduleTimezone !== undefined && !isSameTimezone(timezone, currentZone);
     if (args.process_after !== undefined) {
       changes.processAfter = parseProcessAfter(args.process_after, timezone);
     } else if (cron && (recurrenceChanged || timezoneChanged)) {

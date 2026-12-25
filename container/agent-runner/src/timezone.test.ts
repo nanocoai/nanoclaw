@@ -10,6 +10,7 @@ import {
   parseZonedToUtc,
   resolveTimezone,
   setSessionTimezone,
+  timezoneLinks,
 } from './timezone.js';
 
 it('switches the clock for the runner and its children, then restores the environment', () => {
@@ -89,11 +90,48 @@ it('accepts stored offsets on startup and when reusing a runner, but rejects new
     }
     setSessionTimezone('Asia/Kolkata', 'session');
     expect(getTimezone()).toBe('Asia/Kolkata');
+    setSessionTimezone('Asia/Istanbul', 'session');
+    expect(process.env.TZ).toBe('Europe/Istanbul');
     setSessionTimezone('+03:00', 'group');
     expect(getTimezone()).toBe('+03:00');
     expect(process.env.TZ).toBe('+03:00');
     expect(getTimezoneSource()).toBe('group');
     expect(formatLocalTime('2030-01-01T12:00:00Z', getTimezone())).toContain('3:00');
+  } finally {
+    setSessionTimezone(null);
+    process.env.TZ = previous;
+  }
+});
+
+it('moves the runner clock and its children to the right hour for every tzdata link', () => {
+  const previous = getTimezone();
+  const instants = ['2030-01-01T12:00:00Z', '2030-07-01T12:00:00Z'];
+  try {
+    for (const [link, current] of timezoneLinks) {
+      setSessionTimezone('Asia/Tokyo', 'session');
+      expect(new Date(instants[0]).getHours()).toBe(21);
+      setSessionTimezone(link, 'session');
+      expect(process.env.TZ).toBe(current);
+      for (const utc of instants) {
+        const local = new Date(utc).toLocaleString('en-US');
+        expect(`${link} ${local}`).toBe(`${link} ${new Date(utc).toLocaleString('en-US', { timeZone: current })}`);
+        expect(formatLocalTime(utc, link)).toBe(formatLocalTime(utc, current));
+      }
+    }
+    for (const [link, hours] of [
+      ['America/Argentina/ComodRivadavia', '9,9'],
+      ['Eire', '12,13'],
+      ['Asia/Istanbul', '15,15'],
+      ['America/Montreal', '7,8'],
+      ['Australia/Canberra', '23,22'],
+      ['EST5EDT', '7,8'],
+    ]) {
+      setSessionTimezone('Asia/Tokyo', 'session');
+      setSessionTimezone(link, 'session');
+      expect(`${link} ${instants.map((utc) => new Date(utc).getHours())}`).toBe(`${link} ${hours}`);
+      const script = `console.log(String(${JSON.stringify(instants)}.map((utc) => new Date(utc).getHours())))`;
+      expect(`${link} ${execFileSync('node', ['-e', script], { encoding: 'utf8' }).trim()}`).toBe(`${link} ${hours}`);
+    }
   } finally {
     setSessionTimezone(null);
     process.env.TZ = previous;
@@ -139,7 +177,8 @@ describe('isIanaTimezone', () => {
       America/Argentina/Buenos_Aires America/Buenos_Aires Canada/Eastern Canada/Central Canada/Mountain Canada/Pacific
       Africa/Asmera America/Catamarca America/Coral_Harbour America/Cordoba America/Godthab
       America/Indianapolis America/Jujuy America/Louisville America/Mendoza Asia/Katmandu Asia/Rangoon
-      Atlantic/Faeroe Pacific/Enderbury Pacific/Ponape Pacific/Truk`;
+      Atlantic/Faeroe Pacific/Enderbury Pacific/Ponape Pacific/Truk
+      Asia/Istanbul America/Montreal Canada/Atlantic Australia/Canberra Asia/Tel_Aviv Turkey GB-Eire EST5EDT`;
     expect(
       [...Intl.supportedValuesOf('timeZone'), ...aliases.split(/\s+/)].filter((tz) => !isIanaTimezone(tz)),
     ).toEqual([]);
@@ -147,8 +186,9 @@ describe('isIanaTimezone', () => {
 
   it('rejects case changes and raw offsets for new clocks', () => {
     const invalid = `us/pacific Us/Pacific US/pacific gmt etc/utc ETC/UTC asia/kolkata europe/kyiv
-      America/New_york America/Argentina/buenos_aires +02:00`;
-    expect(invalid.split(/\s+/).filter(isIanaTimezone)).toEqual([]);
+      America/New_york America/Argentina/buenos_aires america/new_york asia/istanbul Asia/istanbul
+      canada/atlantic australia/canberra asia/tel_aviv turkey +02:00 -05:00 UTC+2 ../etc/passwd Foo/Bar Factory`;
+    expect(['', ...invalid.split(/\s+/)].filter(isIanaTimezone)).toEqual([]);
   });
 
   it('repairs saved names and keeps offsets on read', () => {
@@ -165,6 +205,7 @@ describe('isValidTimezone', () => {
     expect(isValidTimezone('UTC')).toBe(true);
     expect(isValidTimezone('Asia/Tokyo')).toBe(true);
     expect(isValidTimezone('Asia/Jerusalem')).toBe(true);
+    expect(isValidTimezone('Asia/Istanbul')).toBe(true);
   });
 
   it('rejects invalid timezone strings', () => {
