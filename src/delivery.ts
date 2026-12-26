@@ -273,9 +273,11 @@ async function pollSweep(): Promise<void> {
  * STARTED, never before this one ended (ticks don't overlap — the same
  * promise chain arms the next). A tick that overran its interval re-arms
  * after a short breather (a tenth of the interval) rather than spinning.
+ * Never longer than the interval: a system clock set back during the tick
+ * makes the elapsed time negative, and the loop would sleep that long.
  */
 function nextTickDelay(startedAt: number, intervalMs: number): number {
-  return Math.max(Math.floor(intervalMs / 10), intervalMs - (Date.now() - startedAt));
+  return Math.min(intervalMs, Math.max(Math.floor(intervalMs / 10), intervalMs - (Date.now() - startedAt)));
 }
 
 /**
