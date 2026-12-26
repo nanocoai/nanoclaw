@@ -15,6 +15,7 @@ import { describe, it, expect, vi } from 'vitest';
 
 import {
   answerPendingQuestion,
+  optionForReply,
   appendMediaFailureNote,
   computeIsMention,
   computeWhatsappDefaults,
@@ -29,9 +30,36 @@ import {
 const BOT_PHONE_JID = '15550009999@s.whatsapp.net';
 const BOT_LID_USER = '987654321';
 
+describe('optionForReply', () => {
+  const option = (label: string) => ({ label, selectedLabel: label, value: label });
+  const pick = (labels: string[], text: string) => optionForReply(labels.map(option), text)?.value;
+
+  it('takes a command with or without the ellipsis its label ends in', () => {
+    const labels = ['Approve', 'Reject', 'Reject with reason…'];
+    expect(pick(labels, '/reject-with-reason')).toBe('Reject with reason…');
+    expect(pick(labels, ' /Reject-with-reason… ')).toBe('Reject with reason…');
+    expect(pick(labels, '/reject')).toBe('Reject');
+    expect(pick(labels, '/approve…')).toBeUndefined();
+    expect(pick(labels, '/reject-with')).toBeUndefined();
+  });
+
+  it('prefers an exact match when two labels differ only by the ellipsis', () => {
+    expect(pick(['Continue…', 'Continue'], '/continue')).toBe('Continue');
+    expect(pick(['Continue…', 'Continue'], '/continue…')).toBe('Continue…');
+  });
+});
+
 describe('answerPendingQuestion', () => {
   const approve = { label: 'Approve', selectedLabel: '✅ Approved', value: 'approve' };
   const fresh = () => new Map([['chat@g.us', { questionId: 'q1', options: [approve] }]]);
+
+  it('answers "Reject with reason…" typed without its ellipsis', async () => {
+    const reason = { label: 'Reject with reason…', selectedLabel: '📝 Rejected', value: 'reject_with_reason' };
+    const questions = new Map([['chat@g.us', { questionId: 'q1', options: [approve, reason] }]]);
+    const onAction = vi.fn(async () => 'accepted' as const);
+    const answered = await answerPendingQuestion(questions, 'chat@g.us', '/reject-with-reason', 'u', onAction, vi.fn());
+    expect(answered?.value).toBe('reject_with_reason');
+  });
 
   it('confirms and closes the question only once the host accepts the answer', async () => {
     const questions = fresh();

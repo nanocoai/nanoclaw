@@ -269,6 +269,17 @@ export function optionToCommand(option: string): string {
   return '/' + option.toLowerCase().replace(/\s+/g, '-');
 }
 
+/**
+ * The option a slash-command reply picks. "/reject-with-reason" also picks
+ * "Reject with reason…", unless another option matches the reply exactly.
+ */
+export function optionForReply(options: NormalizedOption[], text: string): NormalizedOption | undefined {
+  const cmd = text.trim().toLowerCase();
+  return (
+    options.find((o) => optionToCommand(o.label) === cmd) ?? options.find((o) => optionToCommand(o.label) === `${cmd}…`)
+  );
+}
+
 /** Convert NanoClaw's cross-channel emoji shortcodes to values iMessage accepts. */
 export function photonReactionEmoji(emoji: string): string {
   return REACTION_EMOJI_ALIASES[emoji] ?? emoji;
@@ -590,8 +601,7 @@ export function createPhotonAdapter(
     // onAction instead of waking the agent with the raw "/approve" text.
     const pending = pendingQuestions.get(platformId);
     if (pending && text.trim().startsWith('/')) {
-      const cmd = text.trim().toLowerCase();
-      const matched = pending.options.find((o) => optionToCommand(o.label) === cmd);
+      const matched = optionForReply(pending.options, text);
       if (matched) {
         answerQuestion(platformId, pending, matched, sender);
         return;
