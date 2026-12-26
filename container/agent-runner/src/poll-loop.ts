@@ -170,6 +170,14 @@ export async function runPollLoop(config: PollLoopConfig): Promise<void> {
     const batch = messages.some((m) => m.trigger === 1 && !isCommand(m)) ? messages : messages.filter(isCommand);
     const ids = batch.map((m) => m.id);
     markProcessing(ids);
+    // Cover the gap between claim and the first SDK stream event — cold
+    // resume + auto-compaction on a large transcript can take a while before
+    // query.events yields anything, and host-sweep's claim-stuck watchdog
+    // (src/host-sweep.ts) has no other signal during that window. Without
+    // this, a legitimately busy (not stuck) turn on a big session gets
+    // killed and retried forever, since retrying just repeats the same slow
+    // resume.
+    touchHeartbeat();
 
     // Each command replies in its own thread: a batch route would put the
     // reply, or the turn answering the rest of the batch, in another one.
