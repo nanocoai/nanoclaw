@@ -203,9 +203,9 @@ export function wrapSqliteInbound(db: Database.Database, nextSequence = () => ne
     countDueMessages: () => countDueMessages(db),
     getDueInboundMessages: () =>
       getDueInboundMessages(db).map((row) => {
-        const sent = sqliteTimestamp(row.timestamp);
+        const received = sqliteTimestamp(row.receivedAt);
         const due = row.processAfter === null ? null : sqliteTimestamp(row.processAfter);
-        return { messageId: row.id, dueSince: due !== null && Date.parse(due) > Date.parse(sent) ? due : sent };
+        return { messageId: row.id, dueSince: due !== null && Date.parse(due) > Date.parse(received) ? due : received };
       }),
     markMessageFailed: (messageId) => markMessageFailed(db, messageId),
     retryWithBackoff: (messageId, backoffSec) => retryWithBackoff(db, messageId, backoffSec),
