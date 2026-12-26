@@ -2,8 +2,9 @@
 set -euo pipefail
 
 # setup.sh — Bootstrap script for NanoClaw
-# Handles Node.js/pnpm setup, then hands off to the Node.js setup modules.
-# This is the only bash script in the setup flow.
+# Installs the basics (Node.js, jq, pnpm, project packages) and prints a status
+# block. nanoclaw.sh and migrate-v2.sh run it, then start the next step
+# themselves.
 
 PROJECT_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
