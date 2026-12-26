@@ -119,6 +119,17 @@ function optionToCommand(option: string): string {
   return '/' + option.toLowerCase().replace(/\s+/g, '-');
 }
 
+/**
+ * The option a slash-command reply picks. "/reject-with-reason" also picks
+ * "Reject with reason…", unless another option matches the reply exactly.
+ */
+export function optionForReply(options: NormalizedOption[], text: string): NormalizedOption | undefined {
+  const cmd = text.trim().toLowerCase();
+  return (
+    options.find((o) => optionToCommand(o.label) === cmd) ?? options.find((o) => optionToCommand(o.label) === `${cmd}…`)
+  );
+}
+
 type PendingQuestion = { questionId: string; options: NormalizedOption[] };
 /**
  * What the host did with an answer, read loosely: this file is copied onto cores
@@ -143,8 +154,7 @@ export function answerPendingQuestion(
 ): Promise<{ questionId: string; value: string; outcome: AnswerOutcome }> | undefined {
   const pending = pendingQuestions.get(chatJid);
   if (!pending || !text.startsWith('/')) return undefined;
-  const cmd = text.trim().toLowerCase();
-  const matched = pending.options.find((o) => optionToCommand(o.label) === cmd);
+  const matched = optionForReply(pending.options, text);
   if (!matched) return undefined;
   return (async () => {
     const result: unknown = await onAction(pending.questionId, matched.value, sender);

@@ -21,6 +21,7 @@ import {
   chunkText,
   createPhotonAdapter,
   normalizeContent,
+  optionForReply,
   optionToCommand,
   photonReactionEmoji,
   photonReactionTargetId,
@@ -78,6 +79,25 @@ describe('resolveSpaceIdentity', () => {
   });
   it('returns null when there is no id at all', () => {
     expect(resolveSpaceIdentity(undefined, {})).toBeNull();
+  });
+});
+
+describe('optionForReply', () => {
+  const option = (label: string) => ({ label, selectedLabel: label, value: label });
+  const pick = (labels: string[], text: string) => optionForReply(labels.map(option), text)?.value;
+
+  it('takes a command with or without the ellipsis its label ends in', () => {
+    const labels = ['Approve', 'Reject', 'Reject with reason…'];
+    expect(pick(labels, '/reject-with-reason')).toBe('Reject with reason…');
+    expect(pick(labels, ' /Reject-with-reason… ')).toBe('Reject with reason…');
+    expect(pick(labels, '/reject')).toBe('Reject');
+    expect(pick(labels, '/approve…')).toBeUndefined();
+    expect(pick(labels, '/reject-with')).toBeUndefined();
+  });
+
+  it('prefers an exact match when two labels differ only by the ellipsis', () => {
+    expect(pick(['Continue…', 'Continue'], '/continue')).toBe('Continue');
+    expect(pick(['Continue…', 'Continue'], '/continue…')).toBe('Continue…');
   });
 });
 
