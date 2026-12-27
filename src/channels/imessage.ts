@@ -328,6 +328,26 @@ export function photonReactionTargetId(messageId: string): string {
   return messageId.replace(/:ag-[A-Za-z0-9-]+$/, '');
 }
 
+/** Outbound types spectrum-ts cannot infer from the extension (mime-types has no entry). */
+const OUTBOUND_MIME: Record<string, string> = {
+  '.mobileconfig': 'application/x-apple-aspen-config',
+};
+
+/**
+ * Build an outbound attachment. spectrum-ts infers the MIME type from the
+ * file name and throws when it has none, so known gaps get an explicit type
+ * and anything else still unresolvable is sent as a generic file.
+ */
+export function attachmentBuilder(sdk: PhotonSdk, filePath: string, name: string): unknown {
+  const mimeType = OUTBOUND_MIME[path.extname(name).toLowerCase()];
+  try {
+    return sdk.spectrum.attachment(filePath, mimeType ? { name, mimeType } : { name });
+  } catch (err) {
+    if (!(err instanceof Error) || !/resolve MIME type/i.test(err.message)) throw err;
+    return sdk.spectrum.attachment(filePath, { name, mimeType: 'application/octet-stream' });
+  }
+}
+
 /** Pick a safe on-disk filename for an inbound attachment. */
 export function attachmentFilename(content: SpectrumContent): string {
   const raw = content.name ?? undefined;
@@ -866,6 +886,7 @@ export function createPhotonAdapter(
   async function deliverFiles(platformId: string, files: NonNullable<OutboundMessage['files']>): Promise<void> {
     if (!sdk) return;
     const space = await resolveSpace(platformId);
+    const failed: string[] = [];
     for (const file of files) {
       const safeName = file.filename.replace(/[/\\\0]/g, '_');
       const tempPath = path.join(
@@ -874,10 +895,10 @@ export function createPhotonAdapter(
       );
       try {
         fs.writeFileSync(tempPath, file.data);
-        const builder = sdk.spectrum.attachment(tempPath, { name: file.filename });
-        await space.send(builder);
+        await space.send(attachmentBuilder(sdk, tempPath, file.filename));
       } catch (err) {
         log.error('Photon: failed to send attachment', { platformId, filename: file.filename, err });
+        failed.push(file.filename);
       } finally {
         try {
           fs.unlinkSync(tempPath);
@@ -885,6 +906,11 @@ export function createPhotonAdapter(
           /* best-effort temp cleanup */
         }
       }
+    }
+    // Throw so delivery counts the attempt and retries, instead of recording
+    // a message whose attachment never left as delivered.
+    if (failed.length > 0) {
+      throw new Error(`Photon: ${failed.length} of ${files.length} attachment(s) failed to send: ${failed.join(', ')}`);
     }
   }
 

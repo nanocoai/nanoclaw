@@ -17,6 +17,7 @@ import { log } from '../log.js';
 import type { ChannelSetup, InboundMessage } from './adapter.js';
 import {
   appendMediaFailureNote,
+  attachmentBuilder,
   attachmentFilename,
   chunkText,
   createPhotonAdapter,
@@ -113,6 +114,47 @@ describe('attachmentFilename', () => {
   });
   it('defaults voice notes to .caf', () => {
     expect(attachmentFilename({ type: 'voice', id: 'v1' })).toBe('voice-v1.caf');
+  });
+});
+
+describe('attachmentBuilder', () => {
+  const resolveError = new Error('Unable to resolve MIME type for attachment "x". Pass options.mimeType explicitly.');
+  const fakeSdk = (attachment: (p: string, opts?: { name?: string; mimeType?: string }) => unknown) =>
+    ({ spectrum: { attachment } }) as unknown as PhotonSdk;
+
+  it('lets spectrum infer common types', () => {
+    const calls: unknown[] = [];
+    attachmentBuilder(
+      fakeSdk((_p, opts) => calls.push(opts)),
+      '/tmp/a',
+      'photo.png',
+    );
+    expect(calls).toEqual([{ name: 'photo.png' }]);
+  });
+  it('gives configuration profiles their Apple type', () => {
+    const calls: unknown[] = [];
+    attachmentBuilder(
+      fakeSdk((_p, opts) => calls.push(opts)),
+      '/tmp/a',
+      'mail.mobileconfig',
+    );
+    expect(calls).toEqual([{ name: 'mail.mobileconfig', mimeType: 'application/x-apple-aspen-config' }]);
+  });
+  it('falls back to a generic file when the type cannot be resolved', () => {
+    const calls: unknown[] = [];
+    const sdk = fakeSdk((_p, opts) => {
+      calls.push(opts);
+      if (!opts?.mimeType) throw resolveError;
+      return { kind: 'attachment' };
+    });
+    expect(attachmentBuilder(sdk, '/tmp/a', 'notes.weirdext')).toEqual({ kind: 'attachment' });
+    expect(calls[1]).toEqual({ name: 'notes.weirdext', mimeType: 'application/octet-stream' });
+  });
+  it('rethrows other errors', () => {
+    const sdk = fakeSdk(() => {
+      throw new Error('ENOENT');
+    });
+    expect(() => attachmentBuilder(sdk, '/tmp/a', 'notes.weirdext')).toThrow('ENOENT');
   });
 });
 
@@ -967,6 +1009,35 @@ describe('photon adapter (mocked SDK)', () => {
       content: { operation: 'reaction', messageId: 'm9:ag-1234-abcd', emoji: 'thumbs_up' },
     });
     expect(reacted).toEqual([{ messageId: 'm9', emoji: '👍' }]);
+    await adapter.teardown();
+  });
+
+  it('sends every file, then fails delivery when one attachment did not send', async () => {
+    const { sdk, sends } = makeFakeSdk();
+    const real = sdk.spectrum.attachment;
+    sdk.spectrum.attachment = (p, opts) => {
+      if (opts?.name === 'bad.png') throw new Error('upload refused');
+      return real(p, opts);
+    };
+    const host = makeHostConfig();
+    const adapter = createPhotonAdapter(
+      { projectId: 'p', projectSecret: 's', markdown: true, telemetry: false, maxInlineAttachmentBytes: 1000 },
+      { loadSpectrum: async () => sdk },
+    );
+    await adapter.setup(host.config);
+    const errSpy = vi.spyOn(log, 'error').mockImplementation(() => {});
+    await expect(
+      adapter.deliver('+15551112222', null, {
+        kind: 'chat',
+        content: { text: 'caption' },
+        files: [
+          { filename: 'bad.png', data: Buffer.from('x') },
+          { filename: 'good.png', data: Buffer.from('y') },
+        ],
+      }),
+    ).rejects.toThrow(/1 of 2 attachment\(s\) failed to send: bad\.png/);
+    expect(sends.map((s) => s.builder.kind)).toEqual(['attachment']);
+    errSpy.mockRestore();
     await adapter.teardown();
   });
 
