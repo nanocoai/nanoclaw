@@ -2004,12 +2004,16 @@ describe('createChatSdkBridge — local Gateway webhook', () => {
     editMessage.mockImplementation(() => new Promise(() => {}) as never);
     const realSetTimeout = globalThis.setTimeout;
     const settleTimers: Array<() => void> = [];
-    vi.spyOn(globalThis, 'setTimeout').mockImplementation(((fn: () => void, ms?: number) => {
+    vi.spyOn(globalThis, 'setTimeout').mockImplementation(((
+      fn: (...args: unknown[]) => void,
+      ms?: number,
+      ...args: unknown[]
+    ) => {
       if (ms === CARD_EDIT_SETTLE_MS) {
         settleTimers.push(fn);
         return 0;
       }
-      return realSetTimeout(fn, ms);
+      return realSetTimeout(fn, ms, ...args);
     }) as never);
     const patches = () => discordCalls().filter(([method]) => method === 'PATCH');
     try {
