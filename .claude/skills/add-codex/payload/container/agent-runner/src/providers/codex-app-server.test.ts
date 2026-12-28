@@ -43,7 +43,7 @@ describe('Codex config TOML', () => {
       executionPolicy: {
         sandboxMode: 'danger-full-access',
         approvalPolicy: 'never',
-        projectDocumentMaxBytes: 32768,
+        projectDocumentMaxBytes: 65536,
       },
       inference: { model: 'gpt-5', effort: 'medium', fastMode: true },
       memory: { memories: false, useMemories: false, generateMemories: false },
@@ -66,7 +66,7 @@ describe('Codex config TOML', () => {
       [
         'sandbox_mode = "danger-full-access"',
         'approval_policy = "never"',
-        'project_doc_max_bytes = 32768',
+        'project_doc_max_bytes = 65536',
         'mcp_optional_startup_grace_ms = 0',
         'model = "gpt-5"',
         'model_reasoning_effort = "medium"',
@@ -127,6 +127,13 @@ describe('Codex config TOML', () => {
     expect(rendered).not.toContain('ultrafast');
   });
 
+  it('names no model when none is set, leaving the choice to Codex', () => {
+    expect(codexInferenceSection({}).model).toBeUndefined();
+    expect(codexInferenceSection({ model: '' }).model).toBeUndefined();
+    expect(renderCodexConfigToml(buildCodexConfigPlan({}, codexInferenceSection({})))).not.toMatch(/^model = /m);
+    expect(codexInferenceSection({ model: 'gpt-6.3-astra' }).model).toBe('gpt-6.3-astra');
+  });
+
   it('escapes basic strings', () => {
     expect(tomlBasicString('a "quoted" \\\\ value')).toBe('"a \\"quoted\\" \\\\\\\\ value"');
   });
@@ -163,7 +170,7 @@ describe('Codex config TOML', () => {
     const content = fs.readFileSync(path.join(tmpHome, '.codex', 'config.toml'), 'utf-8');
     expect(content).toContain('sandbox_mode = "danger-full-access"');
     expect(content).toContain('approval_policy = "never"');
-    expect(content).toContain('project_doc_max_bytes = 32768');
+    expect(content).toContain('project_doc_max_bytes = 65536');
     expect(content).toContain('model = "gpt-5"');
     expect(content).toContain('model_reasoning_effort = "medium"');
     expect(content).toContain('service_tier = "fast"');
@@ -184,7 +191,7 @@ describe('Codex config TOML', () => {
     expect(hooks.hooks.SessionStart).toEqual([
       {
         matcher: 'startup|clear|compact',
-        hooks: [{ type: 'command', command: 'bun /app/src/memory/hook.ts', timeout: 10 }],
+        hooks: [{ type: 'command', command: 'bun /app/src/memory/hook.ts', timeout: 10, additionalContextLimit: 0 }],
       },
     ]);
     expect(CODEX_APP_SERVER_ARGS).toContain('--dangerously-bypass-hook-trust');
@@ -272,6 +279,7 @@ describe('Codex config TOML', () => {
               matcher: '.*',
               hooks: [
                 { type: 'command', command: 'bun /app/src/memory-hook.ts' },
+                { type: 'command', command: 'bun /app/src/memory/hook.ts /workspace/agent 16000' },
                 { type: 'command', command: 'custom-start' },
               ],
             },
@@ -297,7 +305,7 @@ describe('Codex config TOML', () => {
     ).toEqual([
       {
         matcher: 'startup|clear|compact',
-        hooks: [{ type: 'command', command: 'bun /app/src/memory/hook.ts', timeout: 10 }],
+        hooks: [{ type: 'command', command: 'bun /app/src/memory/hook.ts', timeout: 10, additionalContextLimit: 0 }],
       },
     ]);
   });

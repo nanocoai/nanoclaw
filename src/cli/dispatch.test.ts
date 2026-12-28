@@ -562,9 +562,10 @@ describe('CLI scope enforcement', () => {
   it('global: allows cross-group access', async () => {
     mockGetContainerConfig.mockReturnValue({ cli_scope: 'global' });
 
-    const resp = await dispatch({ id: '1', command: 'test-cmd', args: { id: 'other-group' } }, agentCtx());
+    const resp = await dispatch({ id: '1', command: 'groups-test', args: { id: 'other-group' } }, agentCtx());
 
     expect(resp.ok).toBe(true);
+    if (resp.ok) expect((resp.data as { echo: Record<string, unknown> }).echo.id).toBe('other-group');
   });
 
   it('global: allows non-group resources', async () => {
@@ -578,12 +579,12 @@ describe('CLI scope enforcement', () => {
   it('global: does not auto-fill --id', async () => {
     mockGetContainerConfig.mockReturnValue({ cli_scope: 'global' });
 
-    const resp = await dispatch({ id: '1', command: 'test-cmd', args: { foo: 'bar' } }, agentCtx());
+    const resp = await dispatch({ id: '1', command: 'groups-test', args: { foo: 'bar' } }, agentCtx());
 
     expect(resp.ok).toBe(true);
     if (resp.ok) {
       const data = resp.data as { echo: Record<string, unknown> };
-      expect(data.echo.id).toBeUndefined();
+      expect(data.echo).toEqual({ foo: 'bar' });
     }
   });
 
@@ -599,19 +600,28 @@ describe('CLI scope enforcement', () => {
   });
 
   it('host caller bypasses CLI scope enforcement', async () => {
-    // No config check should happen for host callers
+    // Agent scope never applies to the host socket, even when the config store fails.
+    mockGetContainerConfig.mockImplementation(() => {
+      throw new Error('container config unavailable');
+    });
+
     const resp = await dispatch({ id: '1', command: 'test-cmd', args: { id: 'any-group' } }, { caller: 'host' });
 
     expect(resp.ok).toBe(true);
     expect(mockGetContainerConfig).not.toHaveBeenCalled();
   });
 
-  it('approval replay preserves the original agent caller context', async () => {
+  // A null thread (the host found none) must not come back absent, which reads as "unknown".
+  it.each<{ label: string; thread: { threadId?: string | null } }>([
+    { label: 'no thread', thread: {} },
+    { label: 'a thread', thread: { threadId: 'T-1' } },
+    { label: 'a null thread', thread: { threadId: null } },
+  ])('approval replay preserves the original agent caller context, with $label', async ({ thread }) => {
     mockGetContainerConfig.mockReturnValue({ cli_scope: 'group' });
     mockGetSession.mockReturnValue({ id: 's1', agent_group_id: 'g1', messaging_group_id: 'mg1' });
     mockGetAgentGroup.mockReturnValue({ id: 'g1', name: 'Group One' });
 
-    const ctx = agentCtx();
+    const ctx = agentCtx(thread);
     const resp = await dispatch({ id: '1', command: 'approval-context-command', args: {} }, ctx);
 
     expect(resp.ok).toBe(false);
@@ -645,7 +655,7 @@ describe('CLI scope enforcement', () => {
       notify: vi.fn(),
     });
 
-    expect(approvalState.observedContexts).toEqual([ctx]);
+    expect(approvalState.observedContexts).toStrictEqual([ctx]);
     expect(approvalState.requestApproval).toHaveBeenCalledTimes(1);
   });
 

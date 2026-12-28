@@ -6,8 +6,8 @@ import { runBun, type RunBunResult } from '../test-utils/run-bun.js';
 
 const BASE = '/tmp/nanoclaw-memory-hook-test';
 
-function runHook(input: string): Promise<RunBunResult> {
-  return runBun([path.join(import.meta.dir, 'hook.ts'), BASE], input);
+function runHook(input: string, ...args: string[]): Promise<RunBunResult> {
+  return runBun([path.join(import.meta.dir, 'hook.ts'), BASE, ...args], input);
 }
 
 beforeEach(() => {
@@ -25,6 +25,16 @@ describe('memory-hook script', () => {
 
     expect(proc.exitCode).toBe(0);
     expect(proc.stdout).toContain('## Memory');
+  });
+
+  it('takes a budget argument, and falls back to the default for an invalid one', async () => {
+    fs.writeFileSync(path.join(BASE, 'memory', 'system', 'definition.md'), 'd'.repeat(12_000));
+    const input = JSON.stringify({ source: 'startup' });
+    const [raised, invalid] = await Promise.all([runHook(input, '20000'), runHook(input, 'lots')]);
+
+    expect(raised.stdout).toContain('d'.repeat(12_000));
+    expect(invalid.stdout.trimEnd().length).toBeLessThanOrEqual(9_800);
+    expect(invalid.stdout).toContain('[TRUNCATED:');
   });
 
   it('prints nothing for resume', async () => {
