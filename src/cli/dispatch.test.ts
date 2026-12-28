@@ -28,6 +28,7 @@ const approvalState = vi.hoisted(() => ({
     },
   ),
   observedContexts: [] as CallerContext[],
+  wiringUpdates: [] as Record<string, unknown>[],
 }));
 
 vi.mock('../log.js', () => ({
@@ -50,6 +51,11 @@ const mockGetPendingApproval = vi.fn();
 vi.mock('../db/sessions.js', () => ({
   getSession: (...args: unknown[]) => mockGetSession(...args),
   getPendingApproval: (...args: unknown[]) => mockGetPendingApproval(...args),
+}));
+
+const mockGetMessagingGroupAgentByPair = vi.fn();
+vi.mock('../db/messaging-groups.js', () => ({
+  getMessagingGroupAgentByPair: (...args: unknown[]) => mockGetMessagingGroupAgentByPair(...args),
 }));
 
 // dispatch's post-handler looks up the resource's `scopeField` via getResource.
@@ -139,6 +145,28 @@ register({
 });
 
 register({
+  name: 'wirings-get',
+  description: 'test command (wirings get)',
+  resource: 'wirings',
+  access: 'open',
+  generic: 'get',
+  parseArgs: (raw) => raw,
+  handler: async (args) => ({ id: (args as Record<string, unknown>).id, agent_group_id: 'g1' }),
+});
+
+register({
+  name: 'wirings-update',
+  description: 'test command (wirings update)',
+  resource: 'wirings',
+  access: 'approval',
+  parseArgs: (raw) => raw,
+  handler: async (args) => {
+    approvalState.wiringUpdates.push(args as Record<string, unknown>);
+    return args;
+  },
+});
+
+register({
   name: 'host-only-cmd',
   description: 'test command (operator-only, like add-mount)',
   resource: 'groups',
@@ -220,6 +248,16 @@ register({
   handler: async (args) => ({ id: (args as Record<string, unknown>).id, agent_group_id: 'g1' }),
 });
 
+// The real `sessions-history` name — the same pre-handler check covers it.
+register({
+  name: 'sessions-history',
+  description: 'sessions history custom op',
+  resource: 'sessions',
+  access: 'open',
+  parseArgs: (raw) => raw,
+  handler: async (args) => [{ id: (args as Record<string, unknown>).id }],
+});
+
 // Echoes args back — used to assert dash-joined positional id resolution.
 register({
   name: 'groups-get',
@@ -230,19 +268,23 @@ register({
   handler: async (args) => ({ echo: args }),
 });
 
+import { MAX_CARD_QUESTION_LENGTH } from '../channels/ask-question.js';
 import { dispatch } from './dispatch.js';
 import type { CallerContext } from './frame.js';
 
 beforeEach(() => {
   vi.clearAllMocks();
   approvalState.observedContexts.length = 0;
-  // Default: the four CLI-whitelisted resources with their real scopeFields.
+  approvalState.wiringUpdates.length = 0;
+  mockGetMessagingGroupAgentByPair.mockReturnValue({ id: 'w-current', agent_group_id: 'g1' });
+  // Default: CLI-whitelisted resources with their real scopeFields.
   const scopeFields: Record<string, string> = {
     groups: 'id',
     sessions: 'agent_group_id',
     destinations: 'agent_group_id',
     members: 'agent_group_id',
     tasks: 'agent_group_id',
+    wirings: 'agent_group_id',
   };
   mockGetResource.mockImplementation((plural: string) =>
     scopeFields[plural] ? { scopeField: scopeFields[plural] } : undefined,
@@ -395,6 +437,15 @@ describe('CLI scope enforcement', () => {
     }
   });
 
+  it('group: denies when the scope changes to group after dispatch skipped the auto-fill', async () => {
+    // Dispatch reads `global` (no auto-fill), the guard then reads `group`.
+    mockGetContainerConfig.mockReturnValueOnce({ cli_scope: 'global' }).mockReturnValue({ cli_scope: 'group' });
+
+    const resp = await dispatch({ id: '1', command: 'destinations-list', args: {} }, agentCtx());
+
+    expect(resp).toMatchObject({ ok: false, error: { code: 'forbidden' } });
+  });
+
   it('group: allows members, auto-fills --group', async () => {
     mockGetContainerConfig.mockReturnValue({ cli_scope: 'group' });
 
@@ -420,16 +471,64 @@ describe('CLI scope enforcement', () => {
     }
   });
 
-  it('group: blocks non-whitelisted resources (wirings)', async () => {
+  it('group: resolves wiring reads from the current conversation, ignoring caller ids', async () => {
     mockGetContainerConfig.mockReturnValue({ cli_scope: 'group' });
 
-    const resp = await dispatch({ id: '1', command: 'wirings-list', args: {} }, agentCtx());
+    const resp = await dispatch({ id: '1', command: 'wirings-get', args: { id: 'w-foreign' } }, agentCtx());
+
+    expect(resp.ok).toBe(true);
+    if (resp.ok) expect(resp.data).toMatchObject({ id: 'w-current', agent_group_id: 'g1' });
+    expect(mockGetMessagingGroupAgentByPair).toHaveBeenCalledWith('mg1', 'g1');
+  });
+
+  it.each([
+    ['wirings-update', { sender_scope: 'known' }],
+    ['wirings-update', { ignored_message_policy: 'accumulate' }],
+    ['wirings-list', {}],
+  ])('group: denies %s with out-of-scope args', async (command, args) => {
+    mockGetContainerConfig.mockReturnValue({ cli_scope: 'group' });
+
+    const resp = await dispatch({ id: '1', command, args }, agentCtx());
 
     expect(resp.ok).toBe(false);
-    if (!resp.ok) {
-      expect(resp.error.code).toBe('forbidden');
-      expect(resp.error.message).toContain('wirings');
-    }
+    if (!resp.ok) expect(resp.error.code).toBe('forbidden');
+    expect(approvalState.requestApproval).not.toHaveBeenCalled();
+  });
+
+  it.each(['current', 'missing'])('group: re-resolves a %s conversation wiring on approved replay', async (state) => {
+    mockGetContainerConfig.mockReturnValue({ cli_scope: 'group' });
+    mockGetSession.mockReturnValue({ id: 's1', agent_group_id: 'g1', messaging_group_id: 'mg1' });
+    mockGetAgentGroup.mockReturnValue({ id: 'g1', name: 'Group One' });
+
+    const resp = await dispatch(
+      {
+        id: '1',
+        command: 'wirings-update',
+        args: { engage_mode: 'pattern', engage_pattern: '.' },
+      },
+      agentCtx(),
+    );
+    expect(resp.ok).toBe(false);
+    if (!resp.ok) expect(resp.error.code).toBe('approval-pending');
+
+    const request = approvalState.requestApproval.mock.calls[0][0] as { payload: Record<string, unknown> };
+    const grant = { approval_id: `appr-${state}`, action: 'cli_command', payload: JSON.stringify(request.payload) };
+    mockGetPendingApproval.mockReturnValue(grant);
+    if (state === 'missing') mockGetMessagingGroupAgentByPair.mockReturnValue(undefined);
+    const notify = vi.fn();
+
+    await approvalState.approvalHandler!({
+      session: { id: 's1', agent_group_id: 'g1', messaging_group_id: 'mg1' },
+      payload: request.payload,
+      approval: grant,
+      userId: 'telegram:admin',
+      notify,
+    });
+
+    expect(approvalState.wiringUpdates).toHaveLength(state === 'current' ? 1 : 0);
+    expect(notify).toHaveBeenCalledWith(
+      expect.stringContaining(state === 'current' ? 'approved and executed' : 'failed'),
+    );
   });
 
   it('group: rejects cross-group --agent_group_id', async () => {
@@ -463,9 +562,10 @@ describe('CLI scope enforcement', () => {
   it('global: allows cross-group access', async () => {
     mockGetContainerConfig.mockReturnValue({ cli_scope: 'global' });
 
-    const resp = await dispatch({ id: '1', command: 'test-cmd', args: { id: 'other-group' } }, agentCtx());
+    const resp = await dispatch({ id: '1', command: 'groups-test', args: { id: 'other-group' } }, agentCtx());
 
     expect(resp.ok).toBe(true);
+    if (resp.ok) expect((resp.data as { echo: Record<string, unknown> }).echo.id).toBe('other-group');
   });
 
   it('global: allows non-group resources', async () => {
@@ -479,12 +579,12 @@ describe('CLI scope enforcement', () => {
   it('global: does not auto-fill --id', async () => {
     mockGetContainerConfig.mockReturnValue({ cli_scope: 'global' });
 
-    const resp = await dispatch({ id: '1', command: 'test-cmd', args: { foo: 'bar' } }, agentCtx());
+    const resp = await dispatch({ id: '1', command: 'groups-test', args: { foo: 'bar' } }, agentCtx());
 
     expect(resp.ok).toBe(true);
     if (resp.ok) {
       const data = resp.data as { echo: Record<string, unknown> };
-      expect(data.echo.id).toBeUndefined();
+      expect(data.echo).toEqual({ foo: 'bar' });
     }
   });
 
@@ -500,19 +600,28 @@ describe('CLI scope enforcement', () => {
   });
 
   it('host caller bypasses CLI scope enforcement', async () => {
-    // No config check should happen for host callers
+    // Agent scope never applies to the host socket, even when the config store fails.
+    mockGetContainerConfig.mockImplementation(() => {
+      throw new Error('container config unavailable');
+    });
+
     const resp = await dispatch({ id: '1', command: 'test-cmd', args: { id: 'any-group' } }, { caller: 'host' });
 
     expect(resp.ok).toBe(true);
     expect(mockGetContainerConfig).not.toHaveBeenCalled();
   });
 
-  it('approval replay preserves the original agent caller context', async () => {
+  // A null thread (the host found none) must not come back absent, which reads as "unknown".
+  it.each<{ label: string; thread: { threadId?: string | null } }>([
+    { label: 'no thread', thread: {} },
+    { label: 'a thread', thread: { threadId: 'T-1' } },
+    { label: 'a null thread', thread: { threadId: null } },
+  ])('approval replay preserves the original agent caller context, with $label', async ({ thread }) => {
     mockGetContainerConfig.mockReturnValue({ cli_scope: 'group' });
     mockGetSession.mockReturnValue({ id: 's1', agent_group_id: 'g1', messaging_group_id: 'mg1' });
     mockGetAgentGroup.mockReturnValue({ id: 'g1', name: 'Group One' });
 
-    const ctx = agentCtx();
+    const ctx = agentCtx(thread);
     const resp = await dispatch({ id: '1', command: 'approval-context-command', args: {} }, ctx);
 
     expect(resp.ok).toBe(false);
@@ -546,7 +655,7 @@ describe('CLI scope enforcement', () => {
       notify: vi.fn(),
     });
 
-    expect(approvalState.observedContexts).toEqual([ctx]);
+    expect(approvalState.observedContexts).toStrictEqual([ctx]);
     expect(approvalState.requestApproval).toHaveBeenCalledTimes(1);
   });
 
@@ -658,6 +767,32 @@ describe('CLI scope enforcement', () => {
     expect(resp.ok).toBe(true);
   });
 
+  it('group: filters rows even if the scope changes after the auto-fill', async () => {
+    // Dispatch and the guard read `group`; a later read would say `disabled`.
+    mockGetContainerConfig
+      .mockReturnValueOnce({ cli_scope: 'group' })
+      .mockReturnValueOnce({ cli_scope: 'group' })
+      .mockReturnValue({ cli_scope: 'disabled' });
+
+    const resp = await dispatch({ id: '1', command: 'groups-list-data', args: {} }, agentCtx());
+
+    expect(resp.ok).toBe(true);
+    if (resp.ok) expect((resp.data as Array<{ id: string }>).map((g) => g.id)).toEqual(['g1']);
+  });
+
+  it('group: filters rows when the scope changes from disabled to group mid-request', async () => {
+    // Dispatch reads `disabled` (no auto-fill), the guard then reads `group`.
+    mockGetContainerConfig.mockReturnValueOnce({ cli_scope: 'disabled' }).mockReturnValue({ cli_scope: 'group' });
+
+    const resp = await dispatch(
+      { id: '1', command: 'groups-list-data', args: { id: 'g1', agent_group_id: 'g1', group: 'g1' } },
+      agentCtx(),
+    );
+
+    expect(resp.ok).toBe(true);
+    if (resp.ok) expect((resp.data as Array<{ id: string }>).map((g) => g.id)).toEqual(['g1']);
+  });
+
   it('global: no post-handler filtering', async () => {
     mockGetContainerConfig.mockReturnValue({ cli_scope: 'global' });
 
@@ -706,6 +841,19 @@ describe('CLI scope enforcement', () => {
     mockGetSession.mockReturnValue(undefined);
 
     const resp = await dispatch({ id: '1', command: 'sessions-get', args: { id: 's-nope' } }, agentCtx());
+
+    expect(resp.ok).toBe(false);
+    if (!resp.ok) {
+      expect(resp.error.code).toBe('handler-error');
+      expect(resp.error.message).toContain('session not found');
+    }
+  });
+
+  it('group: sessions-history gets the same "session not found" for a foreign session UUID', async () => {
+    mockGetContainerConfig.mockReturnValue({ cli_scope: 'group' });
+    mockGetSession.mockReturnValue({ id: 's-x', agent_group_id: 'other-group' });
+
+    const resp = await dispatch({ id: '1', command: 'sessions-history', args: { id: 's-x' } }, agentCtx());
 
     expect(resp.ok).toBe(false);
     if (!resp.ok) {
@@ -883,13 +1031,14 @@ describe('--help interception', () => {
     }
   });
 
-  it('still enforces group scope before answering --help', async () => {
+  it.each(['wirings-get', 'wirings-update'])('answers %s --help in group scope', async (command) => {
     mockGetContainerConfig.mockReturnValue({ cli_scope: 'group' });
+    mockGetResource.mockReturnValue(undefined);
 
-    const resp = await dispatch({ id: '1', command: 'wirings-list', args: { help: true } }, agentCtx());
+    const resp = await dispatch({ id: '1', command, args: { help: true } }, agentCtx());
 
-    expect(resp.ok).toBe(false);
-    if (!resp.ok) expect(resp.error.code).toBe('forbidden');
+    expect(resp.ok).toBe(true);
+    expect(approvalState.requestApproval).not.toHaveBeenCalled();
   });
 });
 
@@ -994,5 +1143,91 @@ describe('formatHuman hook', () => {
 
     expect(resp.ok).toBe(true);
     if (resp.ok) expect(resp.human).toBeUndefined();
+  });
+});
+
+describe('approval card question', () => {
+  function heldQuestionLines(): string[] {
+    const request = approvalState.requestApproval.mock.calls[0][0] as { question: string };
+    return request.question.split('\n');
+  }
+
+  beforeEach(() => {
+    mockGetSession.mockReturnValue({ id: 's1', agent_group_id: 'g1', messaging_group_id: 'mg1' });
+    mockGetAgentGroup.mockReturnValue({ id: 'g1', name: 'Group One' });
+  });
+
+  it('shows each argument JSON-encoded in a code fence that an argument cannot close', async () => {
+    mockGetContainerConfig.mockReturnValue({ cli_scope: 'group' });
+    await dispatch(
+      {
+        id: '1',
+        command: 'wirings-update',
+        args: { engage_mode: 'pattern', engage_pattern: 'a` --role owner\n*b*' },
+      },
+      agentCtx(),
+    );
+
+    const lines = heldQuestionLines();
+    expect(lines).toEqual(['Agent "Group One" wants to run:', '```', expect.any(String), '```']);
+    expect(lines[2]).toContain('--engage_mode "pattern" --engage_pattern "a\\u0060 --role owner\\n*b*"');
+    expect(lines[2]).not.toContain('`');
+  });
+
+  it('keeps the fence intact when the agent name contains one', async () => {
+    mockGetContainerConfig.mockReturnValue({ cli_scope: 'group' });
+    mockGetAgentGroup.mockReturnValue({ id: 'g1', name: 'helper\n```\n' });
+    await dispatch({ id: '1', command: 'wirings-update', args: { engage_mode: 'pattern' } }, agentCtx());
+
+    const lines = heldQuestionLines();
+    expect(lines).toHaveLength(4);
+    expect(lines[0]).toBe('Agent "helper\\n\\u0060\\u0060\\u0060\\n" wants to run:');
+  });
+
+  it('quotes a flag name that is not a plain word', async () => {
+    mockGetContainerConfig.mockReturnValue({ cli_scope: 'global' });
+    await dispatch({ id: '1', command: 'wirings-update', args: { 'a b': 'owner' } }, agentCtx());
+
+    expect(heldQuestionLines()[2]).toContain('--"a b" "owner"');
+  });
+
+  it('refuses a command too long to show in full instead of carding it', async () => {
+    mockGetContainerConfig.mockReturnValue({ cli_scope: 'group' });
+    const resp = await dispatch(
+      { id: '1', command: 'wirings-update', args: { engage_pattern: 'x'.repeat(MAX_CARD_QUESTION_LENGTH) } },
+      agentCtx(),
+    );
+
+    expect(resp.ok).toBe(false);
+    if (!resp.ok) {
+      expect(resp.error.code).toBe('invalid-args');
+      expect(resp.error.message).toMatch(/too long to show in full/);
+    }
+    expect(approvalState.requestApproval).not.toHaveBeenCalled();
+  });
+
+  it('measures the escaped command, not the raw arguments', async () => {
+    mockGetContainerConfig.mockReturnValue({ cli_scope: 'group' });
+    // 400 zero-width spaces: short raw, but each shows as a 6-character \u200b.
+    const resp = await dispatch(
+      { id: '1', command: 'wirings-update', args: { engage_pattern: '\u200b'.repeat(400) } },
+      agentCtx(),
+    );
+
+    expect(resp.ok).toBe(false);
+    expect(approvalState.requestApproval).not.toHaveBeenCalled();
+  });
+
+  it('still cards a long command that fits', async () => {
+    mockGetContainerConfig.mockReturnValue({ cli_scope: 'group' });
+    const resp = await dispatch(
+      { id: '1', command: 'wirings-update', args: { engage_pattern: 'x'.repeat(1500) } },
+      agentCtx(),
+    );
+
+    expect(resp.ok).toBe(false);
+    if (!resp.ok) expect(resp.error.code).toBe('approval-pending');
+    expect(approvalState.requestApproval).toHaveBeenCalledTimes(1);
+    expect(heldQuestionLines()[2]).toContain('x'.repeat(1500));
   });
 });

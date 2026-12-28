@@ -71,7 +71,18 @@ import './imessage.js';
 Pinned to an exact version — the supply-chain policy rejects ranges and
 `latest`. Install only the chosen backend's package.
 
-**Local** — the Chat SDK iMessage adapter:
+**Local** — the Chat SDK iMessage adapter. Its `chat.db` reader
+(`@photon-ai/imessage-kit`) brings its own `better-sqlite3` 12.x, which ships no
+prebuilt binary, and NanoClaw doesn't run dependency build scripts, so that
+copy can't open the database. First point the reader at NanoClaw's own
+prebuilt `better-sqlite3` (`$better-sqlite3` is pnpm's reference to the version
+NanoClaw pins). The reinstall applies it to an install that already has the
+adapter, since the step below skips a package that is already present:
+
+```nc:run effect:refresh when:backend=local
+pnpm pkg set 'pnpm.overrides[@photon-ai/imessage-kit>better-sqlite3]=$better-sqlite3'
+pnpm install --no-frozen-lockfile
+```
 
 ```nc:dep when:backend=local
 chat-adapter-imessage@0.1.1
@@ -113,6 +124,15 @@ exports, builders) and auto-skips when the package is absent:
 
 ```nc:run effect:test when:backend=hosted
 pnpm exec vitest run src/channels/imessage.test.ts
+```
+
+For the local backend, check that the `chat.db` reader's `better-sqlite3`
+loads under Node. It fails with `Could not locate the bindings file` when that
+copy has no binary, meaning step 4's override didn't land: re-run that
+override step, then this check:
+
+```nc:run effect:test when:backend=local
+node --input-type=module -e 'import { createRequire } from "node:module"; const kit = createRequire(import.meta.resolve("chat-adapter-imessage")).resolve("@photon-ai/imessage-kit"); const Database = createRequire(kit)("better-sqlite3"); new Database(":memory:").close();'
 ```
 
 ## Local backend: Full Disk Access (macOS)
@@ -163,14 +183,14 @@ Tell the user what's about to happen:
 Connect your hosted iMessage line (photon.codes):
 1. A login URL and a short code will print below.
 2. Open the URL in a browser, approve the device, and enter the code.
-3. Setup then asks for one dashboard step: add your number as a user in the Photon dashboard and accept the invite that arrives on your phone. Numbers only receive messages after that invite.
-4. Once the opt-in lands, setup finishes on its own and prints your agent's iMessage number.
+3. Setup then registers your number and prints the iMessage line Photon assigned to it. Send one message from your phone to that line — a number only enters routing after it has texted its line once.
+4. Once the opt-in lands, setup finishes on its own and confirms your agent's iMessage number.
 ```
 
 Run the device-login flow. It provisions the project, reuses its current secret
-(regenerating only when the API returns none), walks you through the dashboard
-Add-user + invite step (waiting until your number is opted in), and surfaces
-the iMessage number you'll text — writing
+(regenerating only when the API returns none), registers your number, prints
+the line to text and waits until that message opts the number in, and surfaces
+the iMessage number you'll use — writing
 `PHOTON_PROJECT_ID` + `PHOTON_PROJECT_SECRET` to `.env` and the assigned number
 to `data/photon-auth.json`:
 
@@ -280,6 +300,12 @@ changes per Node version (`~/.nvm/versions/node/v22.x.x/bin/node`), so an old
 grant silently stops covering a new binary. Re-open System Settings → Privacy &
 Security → Full Disk Access, add the binary at `$(which node)`, then restart
 the service.
+
+**Local: `Failed to open database … Could not locate the bindings file`.** The
+`chat.db` reader is on a `better-sqlite3` copy with no native binary, from an
+install made before step 4 set its override. Re-run `/add-imessage` with the
+`local` backend: step 4 sets the override and reinstalls, and the skill
+restarts the service.
 
 **`spectrum-ts` not installed** (hosted) — re-run step 4
 (`pnpm install spectrum-ts@11.0.0`) and restart.

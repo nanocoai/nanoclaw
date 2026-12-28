@@ -22,12 +22,25 @@ vi.mock('../../container-runner.js', () => ({
 const TEST_DIR = '/tmp/nanoclaw-test-cli-tasks';
 
 import { initTestDb, closeDb, runMigrations, createAgentGroup } from '../../db/index.js';
-import { createSession, findSessionByAgentGroup, getSessionsByAgentGroup, taskThreadId } from '../../db/sessions.js';
-import { countDueMessages } from '../../db/session-db.js';
-import { inboundDbPath, initSessionFolder } from '../../session-manager.js';
+import { registerSessionTimezoneResolver } from '../../container-config.js';
+import { ensureContainerConfig, updateContainerConfigScalars } from '../../db/container-configs.js';
+import {
+  createSession,
+  findSessionByAgentGroup,
+  getSession,
+  getSessionsByAgentGroup,
+  taskThreadId,
+  updateSession,
+} from '../../db/sessions.js';
+import { initSessionFolder, sessionDir, withMailboxSession } from '../../session-manager.js';
+import { inboundDbPath, outboundDbPath } from '../../mailbox/sqlite/paths.js';
 import { dispatch } from '../dispatch.js';
 import { formatTasksTable } from '../format-tasks.js';
 import type { CallerContext } from '../frame.js';
+import { getAgentMailbox } from '../../mailbox/index.js';
+import { SUPERSEDED_TASK_CONTENT } from '../../mailbox/sqlite/tasks.js';
+import { handleRecurrence } from '../../modules/scheduling/recurrence.js';
+import { nextCronRun } from '../../modules/scheduling/create.js';
 import './tasks.js';
 import '../commands/index.js'; // registers tasks-help for the help-topic test
 
@@ -35,12 +48,12 @@ function now(): string {
   return new Date().toISOString();
 }
 
-function createGroup(id: string): void {
-  createAgentGroup({ id, name: id, folder: id, agent_provider: null, created_at: now() });
+async function createGroup(id: string): Promise<void> {
+  await createAgentGroup({ id, name: id, folder: id, agent_provider: null, created_at: now() });
 }
 
-function createChatSession(group: string, id: string): void {
-  createSession({
+async function createChatSession(group: string, id: string): Promise<void> {
+  await createSession({
     id,
     agent_group_id: group,
     messaging_group_id: null,
@@ -54,24 +67,25 @@ function createChatSession(group: string, id: string): void {
   initSessionFolder(group, id);
 }
 
-function agentCtx(group = 'ag-1', session = 'chat-1'): CallerContext {
+function agentCtx(group = 'ag-1', session = 'chat-1'): Extract<CallerContext, { caller: 'agent' }> {
   return { caller: 'agent', agentGroupId: group, sessionId: session, messagingGroupId: 'mg-1' };
 }
 
 describe('tasks CLI resource', () => {
-  beforeEach(() => {
+  beforeEach(async () => {
     if (fs.existsSync(TEST_DIR)) fs.rmSync(TEST_DIR, { recursive: true });
     fs.mkdirSync(TEST_DIR, { recursive: true });
-    const db = initTestDb();
-    runMigrations(db);
-    createGroup('ag-1');
-    createGroup('ag-2');
-    createChatSession('ag-1', 'chat-1');
-    createChatSession('ag-2', 'chat-2');
+    const db = await initTestDb();
+    await runMigrations(db);
+    await createGroup('ag-1');
+    await createGroup('ag-2');
+    await createChatSession('ag-1', 'chat-1');
+    await createChatSession('ag-2', 'chat-2');
   });
 
-  afterEach(() => {
-    closeDb();
+  afterEach(async () => {
+    registerSessionTimezoneResolver(null);
+    await closeDb();
     if (fs.existsSync(TEST_DIR)) fs.rmSync(TEST_DIR, { recursive: true });
   });
 
@@ -92,7 +106,7 @@ describe('tasks CLI resource', () => {
     expect(created.session_id).not.toBe('chat-1');
 
     // The task lands in its own isolated per-series session, not the chat session.
-    const sessions = getSessionsByAgentGroup('ag-1');
+    const sessions = await getSessionsByAgentGroup('ag-1');
     const taskSession = sessions.find((s) => s.id === created.session_id);
     expect(taskSession?.thread_id).toBe(taskThreadId(created.series_id));
 
@@ -106,9 +120,210 @@ describe('tasks CLI resource', () => {
     const row = systemDb.prepare("SELECT content FROM messages_in WHERE kind = 'task'").get() as { content: string };
     const content = JSON.parse(row.content);
     expect(content).toMatchObject({ originSessionId: 'chat-1' });
+    expect(content).not.toHaveProperty('scheduleTimezone');
     expect(content.prompt).toBe('send a briefing');
-    expect(content.prompt).not.toContain('Task delivery contract');
     systemDb.close();
+  });
+
+  const task = (verb: string, args: Record<string, unknown>) =>
+    dispatch({ id: verb, command: `tasks-${verb}`, args }, { ...agentCtx(), threadId: 'thread-1' });
+
+  it('pins the requesting session clock across edits and recurring runs', async () => {
+    const resolver = vi.fn(async () => ({ timezone: 'Asia/Tokyo', source: 'session' as const }));
+    registerSessionTimezoneResolver(resolver);
+    const created = await task('create', { prompt: 'digest', recurrence: '0 9 * * *' });
+    expect(resolver).toHaveBeenCalledWith({
+      agentGroupId: 'ag-1',
+      sessionId: 'chat-1',
+      threadId: 'thread-1',
+      messagingGroupId: 'mg-1',
+    });
+    expect(created).toMatchObject({
+      ok: true,
+      data: { timezone: 'Asia/Tokyo', process_after: expect.stringContaining('T00:00:00') },
+    });
+    if (!created.ok) return;
+    const { series_id: id, session_id } = created.data as { series_id: string; session_id: string };
+    registerSessionTimezoneResolver(async () => ({ timezone: null, source: 'unknown' }));
+    const updated = await task('update', { id, process_after: '2099-01-01T09:00', prompt: 'brief' });
+    expect(updated).toMatchObject({
+      ok: true,
+      data: { timezone: 'Asia/Tokyo', next_run_local: expect.stringContaining('9:00') },
+    });
+    expect(await task('get', { id })).toMatchObject({ data: { process_after: '2099-01-01T00:00:00.000Z' } });
+
+    const db = new Database(inboundDbPath('ag-1', session_id));
+    db.prepare("UPDATE messages_in SET status = 'completed' WHERE id = ?").run(id);
+    db.close();
+    const session = (await getSession(session_id))!;
+    await withMailboxSession('ag-1', session_id, (mailbox) => handleRecurrence(mailbox, session));
+    expect(await task('list', {})).toMatchObject({
+      human: expect.stringMatching(/9:00.*Asia\/Tokyo/),
+      data: [
+        {
+          timezone: 'Asia/Tokyo',
+          prompt: 'brief',
+          next_run: expect.stringContaining('T00:00:00'),
+          next_run_local: expect.stringContaining('9:00'),
+        },
+      ],
+    });
+  });
+
+  it('keeps the group clock when a form repeats the same cron and pins the session when the cron changes', async () => {
+    const recurrence = '0 9 * * *';
+    const created = await task('create', { prompt: 'digest', recurrence });
+    expect(created).toMatchObject({
+      ok: true,
+      data: { timezone: 'UTC', process_after: expect.stringContaining('T09:00:00') },
+    });
+    if (!created.ok) return;
+    const { series_id: id, process_after } = created.data as { series_id: string; process_after: string };
+    registerSessionTimezoneResolver(async () => ({ timezone: 'Asia/Tokyo', source: 'session' }));
+    expect(await task('update', { id, prompt: 'edited', recurrence })).toMatchObject({ ok: true });
+    expect(await task('get', { id })).toMatchObject({ data: { prompt: 'edited', timezone: 'UTC', process_after } });
+    expect(await task('update', { id, recurrence: '0 10 * * *' })).toMatchObject({ ok: true });
+    expect(await task('get', { id })).toMatchObject({
+      data: {
+        timezone: 'Asia/Tokyo',
+        process_after: expect.stringContaining('T01:00:00'),
+        next_run_local: expect.stringContaining('10:00'),
+      },
+    });
+  });
+
+  it.each([
+    ['america/new_york', 'America/New_York', /T1[34]:00:00/],
+    ['+02:00', '+02:00', /T07:00:00/],
+  ] as const)('displays and re-arms a saved 9am task in %s', async (saved, timezone, utcTime) => {
+    const created = await task('create', { prompt: 'digest', recurrence: '0 9 * * *' });
+    expect(created.ok).toBe(true);
+    if (!created.ok) return;
+    const { series_id: id, session_id } = created.data as { series_id: string; session_id: string };
+    const db = new Database(inboundDbPath('ag-1', session_id));
+    db.prepare(
+      "UPDATE messages_in SET content = json_set(content, '$.scheduleTimezone', ?), status = 'completed' WHERE id = ?",
+    ).run(saved, id);
+    db.close();
+    const session = (await getSession(session_id))!;
+    await withMailboxSession('ag-1', session_id, (mailbox) => handleRecurrence(mailbox, session));
+    expect(await task('list', {})).toMatchObject({
+      data: [{ timezone, next_run: expect.stringMatching(utcTime), next_run_local: expect.stringContaining('9:00') }],
+    });
+  });
+
+  it('moves the next run for a timezone or cron change and respects an explicit time', async () => {
+    registerSessionTimezoneResolver(async () => ({ timezone: null, source: 'unknown' }));
+    const created = await task('create', { prompt: 'digest', recurrence: '0 9 * * *', timezone: 'UTC' });
+    expect(created.ok).toBe(true);
+    if (!created.ok) return;
+    const id = (created.data as { series_id: string }).series_id;
+    expect(await task('update', { id, timezone: 'Asia/Kolkata' })).toMatchObject({
+      ok: true,
+      data: { timezone: 'Asia/Kolkata', next_run_local: expect.stringContaining('9:00') },
+    });
+    expect(await task('get', { id })).toMatchObject({ data: { process_after: expect.stringContaining('T03:30:00') } });
+    expect(await task('update', { id, recurrence: '0 10 * * *' })).toMatchObject({ ok: true });
+    expect(await task('get', { id })).toMatchObject({
+      data: { recurrence: '0 10 * * *', process_after: expect.stringContaining('T04:30:00') },
+    });
+    await task('update', { id, timezone: 'Asia/Tokyo', process_after: '2099-01-02T11:00' });
+    expect(await task('get', { id })).toMatchObject({
+      data: { timezone: 'Asia/Tokyo', process_after: '2099-01-02T02:00:00.000Z', recurrence: '0 10 * * *' },
+    });
+  });
+
+  it.each(['Asia/Istanbul', 'America/Montreal', 'EST5EDT'])(
+    'keeps the next run when an update repeats the saved alias %s',
+    async (timezone) => {
+      const process_after = '2030-06-01T09:00:00.000Z';
+      const args = { prompt: 'digest', recurrence: '0 9 * * *', process_after, timezone };
+      const created = await task('create', args);
+      expect(created.ok).toBe(true);
+      if (!created.ok) return;
+      const { series_id: id, timezone: saved } = created.data as { series_id: string; timezone: string };
+      expect(await task('update', { id, timezone })).toMatchObject({ ok: true, data: { timezone: saved } });
+      expect(await task('get', { id })).toMatchObject({ data: { timezone: saved, process_after } });
+    },
+  );
+
+  it.each([
+    ['America/Fort_Wayne', 'America/Indianapolis'],
+    ['US/Eastern', 'America/New_York'],
+    ['Etc/UTC', 'UTC'],
+  ])('keeps the next run when the group clock %s is pinned as %s', async (saved, timezone) => {
+    await ensureContainerConfig('ag-1');
+    await updateContainerConfigScalars('ag-1', { timezone: saved });
+    const process_after = '2030-06-01T09:17:00.000Z';
+    const created = await task('create', { prompt: 'digest', recurrence: '0 9 * * *', process_after });
+    expect(created.ok).toBe(true);
+    if (!created.ok) return;
+    const { series_id: id } = created.data as { series_id: string };
+    expect(await task('update', { id, timezone })).toMatchObject({ ok: true, data: { timezone } });
+    expect(await task('get', { id })).toMatchObject({ data: { timezone, process_after } });
+  });
+
+  it('resolves a one-off edit outside the mailbox and leaves the recurring series on the group clock', async () => {
+    const created = await task('create', { prompt: 'digest', recurrence: '0 9 * * *' });
+    expect(created.ok).toBe(true);
+    if (!created.ok) return;
+    const { series_id: id, session_id } = created.data as { series_id: string; session_id: string };
+    registerSessionTimezoneResolver(async () => {
+      // Re-entering this mailbox would throw if the update still held it.
+      await withMailboxSession('ag-1', session_id, (db) => db.getTask(id));
+      return { timezone: 'Asia/Tokyo', source: 'session' };
+    });
+    expect(await task('update', { id, process_after: '2099-01-01T09:00' })).toMatchObject({
+      ok: true,
+      data: { timezone: 'UTC', next_run_local: expect.stringContaining('12:00') },
+    });
+    expect(await task('get', { id })).toMatchObject({
+      data: { timezone: 'UTC', process_after: '2099-01-01T00:00:00.000Z', recurrence: '0 9 * * *' },
+    });
+  });
+
+  it('keeps group defaults live but pins the session when changing the recurrence', async () => {
+    await ensureContainerConfig('ag-1');
+    const args = { prompt: 'ping', process_after: '2099-01-01T09:00' };
+    const created = await task('create', args);
+    expect(created.ok).toBe(true);
+    if (!created.ok) return;
+    const id = (created.data as { series_id: string }).series_id;
+    await updateContainerConfigScalars('ag-1', { timezone: 'Asia/Tokyo' });
+    expect(await task('get', { id })).toMatchObject({ data: { timezone: 'Asia/Tokyo' } });
+    registerSessionTimezoneResolver(async () => ({ timezone: 'Asia/Tokyo', source: 'session' }));
+    await task('update', { id, recurrence: '0 9 * * *', process_after: args.process_after });
+    await updateContainerConfigScalars('ag-1', { timezone: 'UTC' });
+    expect(await task('get', { id })).toMatchObject({
+      data: { timezone: 'Asia/Tokyo', process_after: '2099-01-01T00:00:00.000Z' },
+    });
+  });
+
+  it('requires a timezone for wall-clock schedules in unknown sessions, but permits absolute instants', async () => {
+    registerSessionTimezoneResolver(async () => ({ timezone: null, source: 'unknown' }));
+    const prompt = 'ping';
+    const process_after = '2099-01-01T09:00';
+    const refused = { ok: false, error: { message: expect.stringContaining('Ask the user for their timezone first') } };
+    expect(await task('create', { prompt, process_after })).toMatchObject(refused);
+    expect(await task('create', { prompt, recurrence: '0 9 * * *', process_after: process_after + 'Z' })).toMatchObject(
+      refused,
+    );
+    expect(await task('create', { prompt, process_after: process_after + 'Z' })).toMatchObject({ ok: true });
+    const created = await task('create', { prompt, process_after: process_after + '+02:00' });
+    expect(created).toMatchObject({ ok: true, data: { process_after: '2099-01-01T07:00:00.000Z' } });
+    if (!created.ok) return;
+    const id = (created.data as { series_id: string }).series_id;
+    expect(await task('update', { id, process_after })).toMatchObject(refused);
+    const invalid = { ok: false, error: { message: expect.stringContaining('IANA') } };
+    expect(await task('create', { prompt, process_after, timezone: 'Bad/Zone' })).toMatchObject(invalid);
+    expect(await task('create', { prompt, process_after, timezone: 'asia/jerusalem' })).toMatchObject(invalid);
+    expect(await task('create', { prompt, process_after, timezone: 'asia/kolkata' })).toMatchObject(invalid);
+    expect(await task('update', { id, timezone: 'America/New_york' })).toMatchObject(invalid);
+    expect(await task('update', { id, timezone: '+02:00' })).toMatchObject(invalid);
+    expect(await task('update', { id, timezone: 'Asia/Tokyo' })).toMatchObject({ ok: true });
+    expect(await task('get', { id })).toMatchObject({
+      data: { timezone: 'Asia/Tokyo', process_after: '2099-01-01T07:00:00.000Z' },
+    });
   });
 
   it('tasks-list attaches a server-rendered human table (so the container agent gets it too)', async () => {
@@ -129,6 +344,31 @@ describe('tasks CLI resource', () => {
     expect(resp.human).toBeDefined();
     expect(resp.human).toMatch(/SERIES\s+SCHEDULE\s+RUNS\s+FAILED\s+LAST RUN\s+NEXT RUN/);
     expect(resp.human).toContain('briefing-');
+  });
+
+  it('list/get do not provision a missing task mailbox', async () => {
+    const missingSession = 'missing-task-mailbox';
+    await createSession({
+      id: missingSession,
+      agent_group_id: 'ag-1',
+      messaging_group_id: null,
+      thread_id: taskThreadId('missing-series'),
+      agent_provider: null,
+      status: 'active',
+      container_status: 'stopped',
+      last_active: null,
+      created_at: now(),
+    });
+    const missingDir = sessionDir('ag-1', missingSession);
+    expect(fs.existsSync(missingDir)).toBe(false);
+
+    const list = await dispatch({ id: 'missing-list', command: 'tasks-list', args: {} }, agentCtx());
+    expect(list.ok).toBe(true);
+    if (list.ok) expect(list.data).toEqual([]);
+
+    const get = await dispatch({ id: 'missing-get', command: 'tasks-get', args: { id: 'missing-series' } }, agentCtx());
+    expect(get.ok).toBe(false);
+    expect(fs.existsSync(missingDir)).toBe(false);
   });
 
   it('recurrence more frequent than 4x/day is refused with the quota warning', async () => {
@@ -212,6 +452,28 @@ describe('tasks CLI resource', () => {
     if (!upd.ok) expect(upd.error.message).toContain('this task has not been scheduled');
   });
 
+  it('update rejects an empty --prompt instead of blanking the task', async () => {
+    const created = await dispatch(
+      { id: 'c', command: 'tasks-create', args: { prompt: 'keep me', name: 'blank-guard', recurrence: '0 9 * * *' } },
+      agentCtx(),
+    );
+    expect(created.ok).toBe(true);
+    if (!created.ok) return;
+    const seriesId = (created.data as { series_id: string }).series_id;
+
+    for (const prompt of ['', '   \n']) {
+      const upd = await dispatch({ id: 'u', command: 'tasks-update', args: { id: seriesId, prompt } }, agentCtx());
+      expect(upd.ok).toBe(false);
+      if (!upd.ok) expect(upd.error.message).toContain('--prompt must not be empty');
+    }
+
+    const listed = await dispatch({ id: 'l', command: 'tasks-list', args: {} }, agentCtx());
+    expect(listed.ok).toBe(true);
+    if (!listed.ok) return;
+    const row = (listed.data as Array<{ row_id: string; prompt: string }>).find((t) => t.row_id === seriesId);
+    expect(row?.prompt).toBe('keep me');
+  });
+
   it('tasks create --help carries the script contract and the frequency-limit caveat', async () => {
     // --help and `tasks help create` render the same deep verb help.
     const resp = await dispatch({ id: 'h', command: 'tasks-create', args: { help: true } }, agentCtx());
@@ -220,7 +482,40 @@ describe('tasks CLI resource', () => {
       const text = resp.data as string;
       expect(text).toContain('wakeAgent');
       expect(text).toContain('Frequency limit');
+      expect(text).toMatch(/--top-level\b.*top level of the chat/);
     }
+  });
+
+  it('update --recurrence moves the next run onto the new schedule', async () => {
+    const created = await dispatch(
+      { id: 'c', command: 'tasks-create', args: { prompt: 'x', name: 'weekly', recurrence: '0 9 * * 1' } },
+      agentCtx(),
+    );
+    expect(created.ok).toBe(true);
+    if (!created.ok) return;
+    const { series_id } = created.data as { series_id: string };
+    const nextRun = async () => {
+      const got = await dispatch({ id: 'g', command: 'tasks-get', args: { id: series_id } }, agentCtx());
+      if (!got.ok) throw new Error('tasks-get failed');
+      return new Date((got.data as { process_after: string }).process_after);
+    };
+    expect((await nextRun()).getUTCDay()).toBe(1);
+
+    await dispatch({ id: 'u', command: 'tasks-update', args: { id: series_id, recurrence: '0 9 * * 5' } }, agentCtx());
+    expect((await nextRun()).toISOString()).toBe(nextCronRun('0 9 * * 5'));
+
+    await dispatch(
+      {
+        id: 'u2',
+        command: 'tasks-update',
+        args: { id: series_id, recurrence: '0 9 * * 1', process_after: '2999-01-01T00:00:00Z' },
+      },
+      agentCtx(),
+    );
+    expect((await nextRun()).toISOString()).toBe('2999-01-01T00:00:00.000Z');
+
+    await dispatch({ id: 'u3', command: 'tasks-update', args: { id: series_id, recurrence: '0 9 * * 1' } }, agentCtx());
+    expect((await nextRun()).toISOString()).toBe('2999-01-01T00:00:00.000Z');
   });
 
   it('agent-shared lookup skips the task system session', async () => {
@@ -233,7 +528,7 @@ describe('tasks CLI resource', () => {
       agentCtx(),
     );
 
-    expect(findSessionByAgentGroup('ag-1')?.id).toBe('chat-1');
+    expect((await findSessionByAgentGroup('ag-1'))?.id).toBe('chat-1');
   });
 
   it('group-scoped agents cannot list tasks from another group session', async () => {
@@ -335,6 +630,101 @@ describe('tasks CLI resource', () => {
     expect(new Date(runRow!.process_after).getTime()).toBeLessThanOrEqual(Date.now());
   });
 
+  it('run snapshots the updated schedule instead of an older in-flight occurrence', async () => {
+    const created = await dispatch(
+      {
+        id: 'c-snapshot',
+        command: 'tasks-create',
+        args: { prompt: 'old', name: 'snapshot', process_after: '2999-01-01T00:00:00Z' },
+      },
+      agentCtx('ag-1', 'chat-1'),
+    );
+    expect(created.ok).toBe(true);
+    if (!created.ok) return;
+    const { series_id, session_id } = created.data as { series_id: string; session_id: string };
+
+    await dispatch({ id: 'r-old', command: 'tasks-run', args: { id: series_id } }, agentCtx('ag-1', 'chat-1'));
+    await dispatch(
+      { id: 'u-new', command: 'tasks-update', args: { id: series_id, prompt: 'new' } },
+      agentCtx('ag-1', 'chat-1'),
+    );
+
+    const listed = await dispatch({ id: 'l-new', command: 'tasks-list', args: {} }, agentCtx('ag-1', 'chat-1'));
+    expect(listed.ok).toBe(true);
+    if (!listed.ok) return;
+    expect((listed.data as Array<{ row_id: string; prompt: string }>)[0]).toMatchObject({
+      row_id: series_id,
+      prompt: 'new',
+    });
+
+    const rerun = await dispatch(
+      { id: 'r-new', command: 'tasks-run', args: { id: series_id } },
+      agentCtx('ag-1', 'chat-1'),
+    );
+    expect(rerun.ok).toBe(true);
+    if (!rerun.ok) return;
+
+    const db = new Database(inboundDbPath('ag-1', session_id), { readonly: true });
+    const prompt = db
+      .prepare("SELECT json_extract(content, '$.prompt') AS prompt FROM messages_in WHERE id = ?")
+      .get((rerun.data as { row_id: string }).row_id) as { prompt: string };
+    db.close();
+    expect(prompt.prompt).toBe('new');
+  });
+
+  it('run given the row id of an earlier occurrence copies the series payload, not the superseded marker', async () => {
+    const created = await dispatch(
+      {
+        id: 'c-old-row',
+        command: 'tasks-create',
+        args: { prompt: 'daily digest', script: 'echo "{}"', name: 'digest', recurrence: '0 9 * * *' },
+      },
+      agentCtx('ag-1', 'chat-1'),
+    );
+    expect(created.ok).toBe(true);
+    if (!created.ok) return;
+    const { series_id, session_id } = created.data as { series_id: string; session_id: string };
+    const session = (await getSession(session_id))!;
+
+    // Fire the series twice the way the container + sweep do: complete the
+    // armed occurrence, then let handleRecurrence re-arm the next one.
+    const fireArmed = async (): Promise<string> => {
+      const db = new Database(inboundDbPath('ag-1', session_id));
+      const armed = db
+        .prepare("SELECT id FROM messages_in WHERE series_id = ? AND recurrence IS NOT NULL AND status = 'pending'")
+        .get(series_id) as { id: string };
+      db.prepare("UPDATE messages_in SET status = 'completed' WHERE id = ?").run(armed.id);
+      db.close();
+      await withMailboxSession('ag-1', session_id, (mailbox) => handleRecurrence(mailbox, session));
+      return armed.id;
+    };
+    await fireArmed();
+    const earlier = await fireArmed();
+    expect(earlier).not.toBe(series_id);
+    const before = new Database(inboundDbPath('ag-1', session_id), { readonly: true });
+    expect(before.prepare('SELECT content FROM messages_in WHERE id = ?').get(earlier)).toEqual({
+      content: SUPERSEDED_TASK_CONTENT,
+    });
+    before.close();
+
+    const run = await dispatch(
+      { id: 'r-old-row', command: 'tasks-run', args: { id: earlier } },
+      agentCtx('ag-1', 'chat-1'),
+    );
+    expect(run.ok).toBe(true);
+    if (!run.ok) return;
+    expect((run.data as { series_id: string }).series_id).toBe(series_id);
+
+    const db = new Database(inboundDbPath('ag-1', session_id), { readonly: true });
+    const content = db
+      .prepare(
+        "SELECT json_extract(content, '$.prompt') AS prompt, json_extract(content, '$.script') AS script FROM messages_in WHERE id = ?",
+      )
+      .get((run.data as { row_id: string }).row_id) as { prompt: string | null; script: string | null };
+    db.close();
+    expect(content).toEqual({ prompt: 'daily digest', script: 'echo "{}"' });
+  });
+
   it('task object exposes origin_session_id and created_at', async () => {
     const r = await dispatch(
       {
@@ -407,7 +797,7 @@ describe('tasks CLI resource', () => {
     const row = (list.data as Array<Record<string, unknown>>).find((t) => t.series_id === series_id);
     expect(row).toBeDefined();
     expect(row?.runs).toBe(3);
-    expect(row?.last_run).toBe('2026-01-15T09:04:00Z'); // max completed process_after
+    expect(row?.last_run).toBe('2026-01-15T09:04:00.000Z'); // max completed process_after
     expect(String(row?.next_run)).toMatch(/^2026-01-15T09:05:00/); // the live pending occurrence
     expect(row?.schedule).toBe('0 9 * * *');
     expect(row?.log).toBe(`tasks/${series_id}.md`);
@@ -428,9 +818,7 @@ describe('tasks CLI resource', () => {
       if (!created.ok) return;
       const systemId = (created.data as { session_id: string }).session_id;
 
-      const dueDb = new Database(inboundDbPath('ag-1', systemId), { readonly: true });
-      expect(countDueMessages(dueDb)).toBe(1); // host sweep would wake this session
-      dueDb.close();
+      expect(await withMailboxSession('ag-1', systemId, (mailbox) => mailbox.countDueMessages())).toBe(1);
 
       // A far-future task in the same system session is not yet due.
       const future = await dispatch(
@@ -439,9 +827,7 @@ describe('tasks CLI resource', () => {
       );
       expect(future.ok).toBe(true);
 
-      const stillDb = new Database(inboundDbPath('ag-1', systemId), { readonly: true });
-      expect(countDueMessages(stillDb)).toBe(1); // still just the one past task
-      stillDb.close();
+      expect(await withMailboxSession('ag-1', systemId, (mailbox) => mailbox.countDueMessages())).toBe(1);
     });
   });
 
@@ -502,6 +888,81 @@ describe('tasks CLI resource', () => {
       expect(resp.ok).toBe(false);
       if (!resp.ok) expect(resp.error.message).toMatch(/--id is required/);
     });
+  });
+
+  it('hard-delete removes the isolated task mailbox, acknowledgements, and run log', async () => {
+    const created = await dispatch(
+      {
+        id: 'del-c',
+        command: 'tasks-create',
+        args: { name: 'delete-me', prompt: 'x', 'process-after': '2999-01-01T00:00:00Z' },
+      },
+      agentCtx('ag-1', 'chat-1'),
+    );
+    expect(created.ok).toBe(true);
+    if (!created.ok) return;
+    const { series_id, session_id } = created.data as { series_id: string; session_id: string };
+
+    await dispatch(
+      { id: 'del-log', command: 'tasks-append-log', args: { id: series_id, msg: 'history' } },
+      agentCtx('ag-1', 'chat-1'),
+    );
+    const outbound = new Database(outboundDbPath('ag-1', session_id));
+    outbound
+      .prepare('INSERT INTO processing_ack (message_id, status, status_changed) VALUES (?, ?, ?)')
+      .run(series_id, 'completed', now());
+    outbound.close();
+
+    const mailboxPath = sessionDir('ag-1', session_id);
+    const runLog = `${TEST_DIR}/groups/ag-1/tasks/${series_id}.md`;
+    expect(fs.existsSync(mailboxPath)).toBe(true);
+    expect(fs.existsSync(runLog)).toBe(true);
+
+    // Spent/cancelled task sessions are closed by the sweep but must remain
+    // discoverable for explicit hard-delete cleanup.
+    await updateSession(session_id, { status: 'closed' });
+
+    const deleted = await dispatch(
+      { id: 'del', command: 'tasks-delete', args: { id: series_id } },
+      agentCtx('ag-1', 'chat-1'),
+    );
+    expect(deleted.ok).toBe(true);
+    expect(fs.existsSync(mailboxPath)).toBe(false);
+    expect(fs.existsSync(runLog)).toBe(false);
+    expect(await getSession(session_id)).toBeUndefined();
+  });
+
+  it('keeps an isolated task retryable when mailbox destruction fails', async () => {
+    const created = await dispatch(
+      {
+        id: 'retry-c',
+        command: 'tasks-create',
+        args: { name: 'retry-delete', prompt: 'x', 'process-after': '2999-01-01T00:00:00Z' },
+      },
+      agentCtx('ag-1', 'chat-1'),
+    );
+    expect(created.ok).toBe(true);
+    if (!created.ok) return;
+    const { series_id, session_id } = created.data as { series_id: string; session_id: string };
+    await updateSession(session_id, { status: 'closed' });
+
+    vi.spyOn(getAgentMailbox(), 'destroy').mockRejectedValueOnce(new Error('mailbox unavailable'));
+    const failed = await dispatch(
+      { id: 'retry-del-1', command: 'tasks-delete', args: { id: series_id } },
+      agentCtx('ag-1', 'chat-1'),
+    );
+    expect(failed.ok).toBe(false);
+    expect(await getSession(session_id)).toBeDefined();
+    await expect(
+      withMailboxSession('ag-1', session_id, (mailbox) => mailbox.getTask(series_id)),
+    ).resolves.toBeDefined();
+
+    const retried = await dispatch(
+      { id: 'retry-del-2', command: 'tasks-delete', args: { id: series_id } },
+      agentCtx('ag-1', 'chat-1'),
+    );
+    expect(retried.ok).toBe(true);
+    expect(await getSession(session_id)).toBeUndefined();
   });
 });
 
@@ -569,9 +1030,10 @@ describe('deep verb help (ncl tasks help create)', () => {
     }
   });
 
-  it('rejects an unknown verb with a pointer back to resource help', async () => {
+  it('points an unknown verb back to resource help', async () => {
     await import('../commands/index.js');
     const resp = await dispatch({ id: 'h2', command: 'tasks-help-frobnicate', args: {} }, { caller: 'host' });
     expect(resp.ok).toBe(false);
+    if (!resp.ok) expect(resp.error.message).toContain('no verb "frobnicate" on tasks — run `ncl tasks help`');
   });
 });

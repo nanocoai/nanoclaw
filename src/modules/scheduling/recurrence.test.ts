@@ -10,8 +10,9 @@ import fs from 'fs';
 import path from 'path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
-import { ensureSchema, openInboundDb } from '../../db/session-db.js';
-import { insertTaskRow } from './db.js';
+import { ensureSchema, openInboundDb } from '../../mailbox/sqlite/session-db.js';
+import { insertTaskRow } from '../../mailbox/sqlite/tasks.js';
+import { wrapSqliteInbound } from '../../mailbox/sqlite/index.js';
 import { handleRecurrence, scriptBackoffMinutes } from './recurrence.js';
 import type { Session } from '../../types.js';
 
@@ -76,7 +77,7 @@ describe('handleRecurrence', () => {
     });
     db.prepare(`UPDATE messages_in SET status='completed' WHERE id='task-1'`).run();
 
-    await handleRecurrence(db, fakeSession());
+    await handleRecurrence(wrapSqliteInbound(db), fakeSession());
 
     const rows = db
       .prepare(`SELECT id, status, process_after, recurrence, series_id FROM messages_in ORDER BY seq`)
@@ -108,7 +109,7 @@ describe('handleRecurrence', () => {
     });
     db.prepare(`UPDATE messages_in SET status='completed' WHERE id='task-tz'`).run();
 
-    await handleRecurrence(db, fakeSession());
+    await handleRecurrence(wrapSqliteInbound(db), fakeSession());
 
     const follow = db.prepare(`SELECT process_after FROM messages_in WHERE id != 'task-tz'`).get() as {
       process_after: string;
@@ -132,7 +133,7 @@ describe('handleRecurrence', () => {
     });
     db.prepare(`UPDATE messages_in SET status='completed' WHERE id='task-group-tz'`).run();
 
-    await handleRecurrence(db, fakeSession());
+    await handleRecurrence(wrapSqliteInbound(db), fakeSession());
 
     const follow = db.prepare(`SELECT process_after FROM messages_in WHERE id != 'task-group-tz'`).get() as {
       process_after: string;
@@ -151,10 +152,104 @@ describe('handleRecurrence', () => {
     });
     db.prepare(`UPDATE messages_in SET status='completed' WHERE id='task-1'`).run();
 
-    await handleRecurrence(db, fakeSession());
+    await handleRecurrence(wrapSqliteInbound(db), fakeSession());
 
     const count = (db.prepare(`SELECT COUNT(*) AS c FROM messages_in`).get() as { c: number }).c;
     expect(count).toBe(1);
+  });
+});
+
+describe('handleRecurrence — a schedule that cannot be read', () => {
+  function seedCompleted(db: ReturnType<typeof freshDb>, recurrence: string) {
+    insertTaskRow(db, {
+      id: 'task-bad',
+      seriesId: 'task-bad',
+      processAfter: '2020-01-01T00:00:00.000Z',
+      recurrence,
+      content: JSON.stringify({ prompt: 'weekly' }),
+    });
+    db.prepare(`UPDATE messages_in SET status='completed' WHERE id='task-bad'`).run();
+  }
+  const rows = (db: ReturnType<typeof freshDb>) =>
+    db.prepare(`SELECT id, status, recurrence, series_id FROM messages_in ORDER BY seq`).all() as Array<{
+      id: string;
+      status: string;
+      recurrence: string | null;
+      series_id: string;
+    }>;
+
+  it('pauses the series, keeps its schedule, and leaves a note saying how to repair it', async () => {
+    const db = freshDb();
+    seedCompleted(db, '0 99 * * *');
+    await handleRecurrence(wrapSqliteInbound(db), fakeSession());
+
+    const [original, next] = rows(db);
+    expect(original.recurrence).toBeNull();
+    expect(next).toMatchObject({ status: 'paused', recurrence: '0 99 * * *', series_id: 'task-bad' });
+    const note = fs.readFileSync(path.join(TEST_DIR, 'groups', 'g-test', 'tasks', 'task-bad.md'), 'utf8');
+    expect(note).toContain('cannot be read');
+    expect(note).toContain('ncl tasks update --id task-bad --recurrence');
+    expect(note).toContain('ncl tasks resume task-bad');
+  });
+
+  it('pauses a failed occurrence the same way', async () => {
+    const db = freshDb();
+    seedCompleted(db, '0 99 * * *');
+    db.prepare(`UPDATE messages_in SET status='failed' WHERE id='task-bad'`).run();
+    await handleRecurrence(wrapSqliteInbound(db), fakeSession());
+    expect(rows(db)[1]).toMatchObject({ status: 'paused', recurrence: '0 99 * * *' });
+  });
+
+  it('does not act on the series again on later sweeps', async () => {
+    const db = freshDb();
+    seedCompleted(db, 'not a cron');
+    await handleRecurrence(wrapSqliteInbound(db), fakeSession());
+    await handleRecurrence(wrapSqliteInbound(db), fakeSession());
+    expect(rows(db)).toHaveLength(2);
+  });
+
+  it('still re-arms the other series in the same sweep', async () => {
+    const db = freshDb();
+    seedCompleted(db, '0 99 * * *');
+    insertTaskRow(db, {
+      id: 'task-ok',
+      seriesId: 'task-ok',
+      processAfter: '2020-01-01T00:00:00.000Z',
+      recurrence: '0 9 * * *',
+      content: JSON.stringify({ prompt: 'daily' }),
+    });
+    db.prepare(`UPDATE messages_in SET status='completed' WHERE id='task-ok'`).run();
+    await handleRecurrence(wrapSqliteInbound(db), fakeSession());
+
+    const armed = rows(db).filter((r) => r.series_id === 'task-ok' && r.id !== 'task-ok');
+    expect(armed).toMatchObject([{ status: 'pending', recurrence: '0 9 * * *' }]);
+  });
+
+  it.each([
+    ['duplicate Sunday', '0 9 * * 0,7'],
+    ['duplicate zero in list', '0,*/15 * * * *'],
+    ['leading slash step', '/15 * * * *'],
+  ])('keeps legacy %s schedule (%s) running across two consecutive sweeps', async (_label, recurrence) => {
+    const db = freshDb();
+    insertTaskRow(db, {
+      id: 'task-legacy',
+      seriesId: 'task-legacy',
+      processAfter: '2020-01-01T00:00:00.000Z',
+      recurrence,
+      content: JSON.stringify({ prompt: 'legacy recurring task' }),
+    });
+    db.prepare(`UPDATE messages_in SET status='completed' WHERE id='task-legacy'`).run();
+
+    await handleRecurrence(wrapSqliteInbound(db), fakeSession());
+    const afterFirst = rows(db);
+    expect(afterFirst).toHaveLength(2);
+    expect(afterFirst[1]).toMatchObject({ status: 'pending', recurrence, series_id: 'task-legacy' });
+
+    db.prepare(`UPDATE messages_in SET status='completed' WHERE id = ?`).run(afterFirst[1].id);
+    await handleRecurrence(wrapSqliteInbound(db), fakeSession());
+    const afterSecond = rows(db);
+    expect(afterSecond).toHaveLength(3);
+    expect(afterSecond[2]).toMatchObject({ status: 'pending', recurrence, series_id: 'task-legacy' });
   });
 });
 
@@ -195,7 +290,7 @@ describe('handleRecurrence — script-failure backoff (streak derived from faile
   it('pushes the clone past raw cron cadence while the script is failing', async () => {
     const db = freshDb();
     seedFailedStreak(db, 3); // streak 3 → backoff 8 min; cron next ≈ +1 min
-    await handleRecurrence(db, fakeSession());
+    await handleRecurrence(wrapSqliteInbound(db), fakeSession());
 
     const next = clone(db);
     expect(next.status).toBe('pending');
@@ -206,7 +301,7 @@ describe('handleRecurrence — script-failure backoff (streak derived from faile
   it('a healthy series (trailing run completed) re-arms on the raw cron grid', async () => {
     const db = freshDb();
     seedFailedStreak(db, 0);
-    await handleRecurrence(db, fakeSession());
+    await handleRecurrence(wrapSqliteInbound(db), fakeSession());
 
     const next = clone(db);
     expect(next.status).toBe('pending');
@@ -217,7 +312,7 @@ describe('handleRecurrence — script-failure backoff (streak derived from faile
   it('auto-pauses the series at the cap instead of re-arming', async () => {
     const db = freshDb();
     const liveId = seedFailedStreak(db, 8);
-    await handleRecurrence(db, fakeSession());
+    await handleRecurrence(wrapSqliteInbound(db), fakeSession());
 
     const next = clone(db);
     expect(next.status).toBe('paused'); // `ncl tasks resume` revives in place
@@ -231,7 +326,7 @@ describe('handleRecurrence — script-failure backoff (streak derived from faile
   it('writes the auto-pause note into the series run log via the shared appendRunLog', async () => {
     const db = freshDb();
     seedFailedStreak(db, 8);
-    await handleRecurrence(db, fakeSession());
+    await handleRecurrence(wrapSqliteInbound(db), fakeSession());
 
     // Same file + format appendRunLog owns: groups/<folder>/tasks/<series>.md
     const logFile = path.join(TEST_DIR, 'groups', 'g-test', 'tasks', 'task-s-0.md');
