@@ -5,7 +5,14 @@
 import fs from 'fs';
 import path from 'path';
 
-import { HOOKS_FILE, hooksSchemaFor, parsePluginHooks, quoteText, type PluginHooks } from '../plugin-hooks-config.js';
+import {
+  HOOK_EVENTS,
+  HOOKS_FILE,
+  hooksSchemaFor,
+  parsePluginHooks,
+  quoteText,
+  type PluginHooks,
+} from '../plugin-hooks-config.js';
 import { schemaUrl, type PluginSpec } from './manifest.js';
 
 const IN_PLUGIN = '${PLUGIN_ROOT}/';
@@ -29,10 +36,23 @@ export function readPluginHooks(pluginDir: string, spec: PluginSpec): PluginHook
       const words = [command.replace(/^\.\//, IN_PLUGIN), ...args];
       const files = words.filter((word) => word.startsWith(IN_PLUGIN)).map((word) => word.slice(IN_PLUGIN.length));
       for (const name of files) {
-        if (fs.existsSync(path.join(pluginDir, name))) continue;
+        const inside = !path.normalize(name).startsWith('..');
+        if (inside && fs.existsSync(path.join(pluginDir, name))) continue;
         report.push(`${HOOKS_FILE}: ${event} hook needs ${quoteText(name)}, which is not in the plugin`);
       }
     }
   }
   return { handlers, report };
+}
+
+/** One line per hook, for whoever installs or updates the plugin: when it runs, and what. */
+export function describeHooks(handlers: PluginHooks['handlers']): string[] {
+  return HOOK_EVENTS.flatMap((event) =>
+    (handlers[event] ?? []).map(({ command, args }) => `${event}: ${[command, ...args].map(quote).join(' ')}`),
+  );
+}
+
+/** Show where a word ends. */
+function quote(word: string): string {
+  return /^[\w./:=@%+,-]+$/.test(word) ? word : quoteText(word);
 }

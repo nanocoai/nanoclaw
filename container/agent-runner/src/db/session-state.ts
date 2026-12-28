@@ -73,6 +73,22 @@ export function clearContinuation(providerName: string): void {
 }
 
 /**
+ * The session id plugin hooks see. NanoClaw's own, because SessionStart runs
+ * before a provider has one; kept beside the continuation it belongs to.
+ */
+function hookSessionKey(providerName: string): string {
+  return `hook_session:${providerName.toLowerCase()}`;
+}
+
+export function getHookSession(providerName: string): string | undefined {
+  return getValue(hookSessionKey(providerName));
+}
+
+export function setHookSession(providerName: string, id: string): void {
+  setValue(hookSessionKey(providerName), id);
+}
+
+/**
  * Where the message being answered came from, plus its id for the a2a return
  * path. Null routing fields mean the batch has no channel (a task run).
  */

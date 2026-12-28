@@ -57,6 +57,14 @@ function writeTemplate(manifestExtras: Record<string, unknown> = {}): void {
   fs.writeFileSync(path.join(TPL, 'TROUBLESHOOTING.md'), '# When things break\n');
 }
 
+/** Make the template a 1.1.0 plugin with these hooks. */
+function writeHooks(hooks: Record<string, Array<{ command: string }>>): void {
+  const schema = (file: string) => `https://agent-plugins.org/schemas/1.1.0/${file}.schema.json`;
+  fs.rmSync(path.join(TPL, 'mcp.json'), { force: true }); // written for 1.0.0
+  fs.writeFileSync(path.join(TPL, 'plugin.json'), JSON.stringify({ $schema: schema('plugin'), name: 'sdr' }));
+  fs.writeFileSync(path.join(TPL, 'hooks.json'), JSON.stringify({ $schema: schema('hooks'), hooks }));
+}
+
 function writeTask(name: string, schedule: string, prompt: string, script?: string): void {
   const dir = path.join(TPL, NANOCLAW_EXTENSION_NS, 'tasks');
   fs.mkdirSync(dir, { recursive: true });
@@ -219,6 +227,14 @@ describe('createAgentFromTemplate', () => {
     );
     const { report } = await createAgentFromTemplate('sales/sdr', { name: 'SDR Report' });
     expect(report).toEqual([expect.stringContaining('unknown field "publisher"')]);
+  });
+
+  // Some callers refuse a template with notices; having hooks is not one.
+  it('returns the hooks apart from the reader report', async () => {
+    writeHooks({ Stop: [{ command: 'node' }] });
+    const { report, hooks } = await createAgentFromTemplate('sales/sdr', { name: 'SDR Hooks' });
+    expect(hooks).toEqual(['Stop: node']);
+    expect(report).toEqual([]);
   });
 
   it('rejects a template containing a symlink before any group state is created', async () => {

@@ -39,7 +39,7 @@ import { copyPluginDir, walkPluginDir } from './plugin-dir.js';
 import { prepareTemplateTasks } from './tasks.js';
 
 export interface RestampChange {
-  surface: 'plugin' | 'persona' | 'context' | 'skill' | 'mcp-server' | 'task';
+  surface: 'plugin' | 'hook' | 'persona' | 'context' | 'skill' | 'mcp-server' | 'task';
   name: string;
   action: 'update' | 'create' | 'remove' | 'skip' | 'unchanged';
   /** The live copy differs from what the previous plugin version stamped — local edits are lost on apply. */
@@ -137,6 +137,14 @@ export async function restampAgentFromTemplate(
       copyPluginDir(tpl.dir, oldPluginDir);
       withWritableDir(groupDir, ['plugin-data', tpl.name], () => {});
     });
+  }
+
+  // --- hooks: part of the plugin files, listed so nobody approves one unseen.
+  // Any changed file may be one a hook runs, so only equal plugins are 'unchanged'.
+  const kept = dirsEqual(tpl.dir, oldPluginDir) ? 'unchanged' : 'update';
+  for (const name of new Set([...tpl.hooks, ...old.hooks])) {
+    const action = !old.hooks.includes(name) ? 'create' : !tpl.hooks.includes(name) ? 'remove' : kept;
+    changes.push({ surface: 'hook', name, action });
   }
 
   // cwd dirs are plugin-data scaffold, not plugin files: create them even
@@ -430,7 +438,7 @@ export async function restampAgentFromTemplate(
   const anyChange = changes.some((c) => c.action !== 'unchanged' && c.action !== 'skip');
   const note = opts.apply
     ? anyChange
-      ? `Restamp applied. Run \`ncl groups restart --id ${group.id}\` for skill and MCP changes to take effect.`
+      ? `Restamp applied. Run \`ncl groups restart --id ${group.id}\` for skill, MCP and hook changes to take effect.`
       : 'Nothing to apply — the group already matches the template.'
     : 'DRY RUN — nothing was changed. Re-run with --yes to apply.';
   return { group, plugin: tpl.name, applied: opts.apply, changes, report: tpl.report, note };

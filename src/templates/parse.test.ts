@@ -235,24 +235,45 @@ describe('parseTemplate', () => {
         JSON.stringify({ $schema: 'https://agent-plugins.org/schemas/1.1.0/hooks.schema.json', hooks }),
       );
 
-    it('says when a plugin ships hooks, which do not run yet, and what is wrong with them', () => {
+    it('lists the hooks of a plugin, and reports only what is wrong with them', () => {
       writeManifest11();
       writeSkill('good');
-      const guard = {
-        command: 'node',
-        args: ['${PLUGIN_ROOT}/hooks/guard.mjs', '${PLUGIN_ROOT}/plugin.json', './any'],
-      };
-      writeHooks({ Stop: [{ command: './hooks/check' }, { command: 'npm test' }], PreToolUse: [guard] });
+      writeHooks({
+        Stop: [{ command: './hooks/check' }, { command: 'npm test' }],
+        PreToolUse: [
+          {
+            command: 'node',
+            args: ['${PLUGIN_ROOT}/hooks/guard.mjs', '${PLUGIN_ROOT}/plugin.json', './any', '\n\u001b[2J\u202e'],
+          },
+        ],
+      });
 
       const tpl = parseTemplate(dir);
 
       expect(tpl.skills).toHaveLength(1);
+      expect(tpl.hooks).toEqual([
+        'PreToolUse: node "${PLUGIN_ROOT}/hooks/guard.mjs" "${PLUGIN_ROOT}/plugin.json" ./any "\\n\\u001b[2J\\u202e"',
+        'Stop: ./hooks/check',
+      ]);
       expect(tpl.report).toEqual([
         'hooks.json: Stop hook 2 skipped: command must be a single token (no shell strings)',
         'hooks.json: Stop hook needs "hooks/check", which is not in the plugin',
         'hooks.json: PreToolUse hook needs "hooks/guard.mjs", which is not in the plugin',
-        'hooks.json: NanoClaw does not run plugin hooks yet; ignored',
       ]);
+    });
+
+    it('says a file outside the plugin is not in it, whether or not it exists', () => {
+      writeManifest11();
+      const outside = `../${path.basename(dir)}-outside`;
+      fs.writeFileSync(path.join(dir, outside), '');
+      try {
+        writeHooks({ Stop: [{ command: 'node', args: [`\${PLUGIN_ROOT}/${outside}`] }] });
+        expect(parseTemplate(dir).report).toEqual([
+          `hooks.json: Stop hook needs "${outside}", which is not in the plugin`,
+        ]);
+      } finally {
+        fs.rmSync(path.join(dir, outside));
+      }
     });
 
     it('keeps the rest of a plugin whose hooks.json can not be read', () => {

@@ -35,7 +35,7 @@ export const FAILURE_NOTICE_FIELD = 'failureNotice';
 export const GENERIC_FAILURE_NOTICE =
   "Sorry, something went wrong and I couldn't answer. Whoever runs this NanoClaw can look into it using the logs: https://docs.nanoclaw.dev/operate/troubleshooting#start-here";
 
-export function isFailureNotice(msg: MessageInRow): boolean {
+export function isFailureNotice(msg: Pick<MessageInRow, 'content'>): boolean {
   try {
     return JSON.parse(msg.content)?.[FAILURE_NOTICE_FIELD] === true;
   } catch {

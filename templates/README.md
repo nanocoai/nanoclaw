@@ -25,13 +25,14 @@ A template is an [Agent Plugins](https://agent-plugins.org) 1.0.0 or 1.1.0
 directory.
 Only `plugin.json` is required; it identifies the plugin and marks the folder
 as a template. Any conformant plugin stamps — including a persona-less
-third-party one (its skills and MCP servers load; the NanoClaw-only slots stay
+third-party one (its skills, MCP servers and hooks load; the NanoClaw-only slots stay
 empty).
 
 ```
 <template>/
 ├── plugin.json                  # REQUIRED: Agent Plugins manifest ($schema + name)
 ├── mcp.json                     # optional: stdio / streamable-http MCP servers, NO secrets
+├── hooks.json                   # optional (1.1.0): scripts that run while the agent works
 ├── skills/<name>/               # optional: one folder per skill (SKILL.md + references/), copied whole
 ├── ai.nanoco.nanoclaw/          # optional: NanoClaw extension dir
 │   ├── context/
@@ -57,6 +58,8 @@ Notes:
   HTTPS `url` plus optional `headers`; plain HTTP for loopback hosts only).
   Userinfo, fragments, and credential-looking query parameters are rejected;
   other query parameters are fine. `sse` is not supported.
+- **Hooks run by themselves.** What they can do, their limits and what the agent
+  image has to run them with: [docs/templates.md](../docs/templates.md#hooks).
 - **No secrets.** `mcp.json` carries launch config only; credentials are
   injected by the credentials proxy at request time. If an MCP server refuses
   to boot without an env var, use the literal `"placeholder"` — stamping

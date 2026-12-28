@@ -1,4 +1,5 @@
 import type { MemorySessionHookRegistration } from '../memory/session-hook.js';
+import type { PluginHooks } from '../plugin-hooks/index.js';
 
 /**
  * A speed tier name. The vocabulary is provider-declared (the host validates
@@ -31,6 +32,13 @@ export interface AgentProvider {
    */
   onExchangeComplete?(exchange: ProviderExchange): void;
 
+  /**
+   * Optional. Run the plugins' PreToolUse and PostToolUse hooks around every
+   * tool call. The poll loop runs the other events, but only for a provider
+   * that has this: a plugin gets all of its hooks or none.
+   */
+  registerPluginHooks?(hooks: PluginHooks): void;
+
   /** Start a new query. Returns a handle for streaming input and output. */
   query(input: QueryInput): AgentQuery;
 
@@ -55,6 +63,12 @@ export interface AgentProvider {
    * before it ever replies. Providers without an on-disk transcript omit this.
    */
   maybeRotateContinuation?(continuation: string, cwd: string): string | null;
+
+  /**
+   * Optional. True if `query()` will leave this continuation behind and start
+   * a new session on its own. Read-only; plugin SessionStart hooks depend on it.
+   */
+  startsNewSession?(continuation: string): boolean;
 }
 
 /** One prompt/result round-trip, as reported to `onExchangeComplete`. */

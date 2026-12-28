@@ -385,6 +385,18 @@ describe('lifecycle', () => {
     );
   });
 
+  it('logs what the runner marks as a warning at warn, and the rest at debug', async () => {
+    const handle = await driver().prepare(fixtureSpec());
+    await handle.start();
+    const { proc } = cli.started.at(-1)!;
+
+    proc.emitStderr('[plugin-hooks] WARNING: Stop hook ./check of plugin "sdr" failed');
+    proc.emitStderr('[poll-loop] a message about a WARNING: here');
+
+    expect(log.warn).toHaveBeenCalledWith(expect.stringContaining('Stop hook ./check'), expect.anything());
+    expect(log.debug).toHaveBeenCalledWith(expect.stringContaining('a message about'), expect.anything());
+  });
+
   it('does not report a terminal event for a stop the host asked for', async () => {
     // The driver emits the end it observed (no intent filtering, r3); the
     // hub saw stop() through the wrapped handle and suppresses delivery.

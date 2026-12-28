@@ -4,6 +4,7 @@ import { query as sdkQuery, type HookCallback, type PreCompactHookInput } from '
 
 import { clearContainerToolInFlight, setContainerToolInFlight } from '../db/container-state.js';
 import type { MemorySessionHookRegistration } from '../memory/session-hook.js';
+import type { PluginHooks } from '../plugin-hooks/index.js';
 import type { ResolvedRuntimeConfiguration } from '../provider-contracts/registry.js';
 // The execution-policy, inference, MCP, and memory derivations live in
 // claude-config.ts. The runtime contract (provider-contracts/claude.ts)
@@ -37,6 +38,7 @@ import {
   saveRefusalRecovery,
   type PendingRefusalRecovery,
 } from './claude-refusal.js';
+import { claudeToolHooks } from './claude-plugin-hooks.js';
 import { registerProvider } from './provider-registry.js';
 import type { AgentProvider, AgentQuery, ProviderEvent, ProviderOptions, QueryInput } from './types.js';
 
@@ -253,6 +255,7 @@ export class ClaudeProvider implements AgentProvider {
   private env: Record<string, string | undefined>;
   private additionalDirectories?: string[];
   private memorySessionHook?: MemorySessionHookRegistration;
+  private pluginHooks?: PluginHooks;
   /** Set when a turn ended on a safeguard refusal; consumed by the next query (#4625). */
   private pendingRefusal?: PendingRefusalRecovery;
 
@@ -286,6 +289,10 @@ export class ClaudeProvider implements AgentProvider {
     };
   }
 
+  registerPluginHooks(hooks: PluginHooks): void {
+    this.pluginHooks = hooks;
+  }
+
   isSessionInvalid(err: unknown): boolean {
     const msg = err instanceof Error ? err.message : String(err);
     return STALE_SESSION_RE.test(msg);
@@ -297,6 +304,13 @@ export class ClaudeProvider implements AgentProvider {
    */
   maybeRotateContinuation(continuation: string, _cwd: string): string | null {
     return rotateClaudeContinuation({ continuation, assistantName: this.assistantName, log }, REAL_CLOCK);
+  }
+
+  /** After a safeguard refusal with nothing to rewind to, query() starts fresh. */
+  startsNewSession(continuation: string): boolean {
+    const pending = this.pendingRefusal ?? loadRefusalRecovery(claudeConfigDirectory(), continuation);
+    if (pending?.sessionId !== continuation) return false;
+    return planRefusalResume(pending, findClaudeTranscript(continuation)).kind === 'fresh';
   }
 
   query(input: QueryInput): AgentQuery {
@@ -339,6 +353,7 @@ export class ClaudeProvider implements AgentProvider {
       }
     }
 
+    const pluginHooks = claudeToolHooks(this.pluginHooks);
     const sdkResult = sdkQuery({
       prompt: stream,
       options: {
@@ -377,9 +392,9 @@ export class ClaudeProvider implements AgentProvider {
         settings: { ...this.inference.settings, ...this.executionPolicy.settings },
         mcpServers: this.mcp.mcpServers,
         hooks: {
-          PreToolUse: [{ hooks: [preToolUseHook] }],
-          PostToolUse: [{ hooks: [postToolUseHook] }],
-          PostToolUseFailure: [{ hooks: [postToolUseHook] }],
+          PreToolUse: [{ hooks: [preToolUseHook] }, ...pluginHooks.PreToolUse],
+          PostToolUse: [{ hooks: [postToolUseHook] }, ...pluginHooks.PostToolUse],
+          PostToolUseFailure: [{ hooks: [postToolUseHook] }, ...pluginHooks.PostToolUseFailure],
           PreCompact: [{ hooks: [createPreCompactHook(this.assistantName)] }],
         },
       },
