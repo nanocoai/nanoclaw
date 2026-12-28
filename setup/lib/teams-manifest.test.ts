@@ -119,10 +119,8 @@ describe('buildTeamsAppPackage', () => {
     expect(raw).not.toContain('nanoclaw.invalid');
   });
 
-  it('enables file uploads/deliveries (supportsFiles: true)', () => {
-    // Regression test for #2461: a hardcoded `supportsFiles: false` in the
-    // template disables the paperclip/upload UI in personal chats AND
-    // silently drops bot-side send_file deliveries.
+  it('enables file uploads in personal chats (supportsFiles: true)', () => {
+    // Teams hides the attach button in personal chats when this is false.
     const manifest = JSON.parse(entries[0].data.toString('utf8'));
     expect(manifest.bots[0].supportsFiles).toBe(true);
   });
