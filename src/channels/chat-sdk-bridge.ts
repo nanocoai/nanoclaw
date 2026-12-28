@@ -1379,8 +1379,9 @@ export function createChatSdkBridge(config: ChatSdkBridgeConfig): ChannelAdapter
             );
             if (i === 0) firstId = result?.id;
           } catch (err) {
-            // Part of the reply may be posted already (an earlier part, or files uploaded before their caption).
-            if ((i > 0 || attachFiles) && err && typeof err === 'object') partlyPosted.add(err);
+            // Teams sends files and caption in one activity. Other adapters may upload files before the caption fails.
+            const filesMayBePosted = attachFiles && adapter.name !== 'teams';
+            if ((i > 0 || filesMayBePosted) && err && typeof err === 'object') partlyPosted.add(err);
             throw err;
           }
           await progress?.save(i + 1, firstId);

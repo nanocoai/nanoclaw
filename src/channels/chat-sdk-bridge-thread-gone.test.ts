@@ -21,13 +21,13 @@ function platformError(code: string): Error {
 }
 
 /** Every call fails with `err`, or every post from post number `failFrom` on. */
-async function failingBridge(err: Error, classify = true, failFrom = 1): Promise<ChannelAdapter> {
+async function failingBridge(err: Error, classify = true, failFrom = 1, name = 'stub'): Promise<ChannelAdapter> {
   const fail = async () => {
     throw err;
   };
   let posts = 0;
   const adapter = {
-    name: 'stub',
+    name,
     initialize: async () => {},
     postMessage: async () => (++posts < failFrom ? { id: `m${posts}` } : fail()),
     editMessage: fail,
@@ -51,7 +51,7 @@ async function deliverError(
   content: Record<string, unknown>,
   files?: { filename: string; data: Buffer }[],
 ) {
-  return bridge.deliver('stub:C1', threadId, { kind: 'chat-sdk', content, files }).then(
+  return bridge.deliver(`${bridge.name}:C1`, threadId, { kind: 'chat-sdk', content, files }).then(
     () => undefined,
     (err: unknown) => err,
   );
@@ -100,6 +100,17 @@ describe('bridge: a post into a deleted thread', () => {
     );
     // Files ride on the first part, and a channel may upload them before the caption fails.
     expect(isThreadNotFoundError(await deliverError(await gone(), 'stub:C1:T1', { text: 'hi' }, file))).toBe(false);
+  });
+
+  it.each([
+    { name: 'teams', text: 'hi', failFrom: 1, fallback: true },
+    { name: 'teams', text: 'one two three', failFrom: 2, fallback: false },
+    { name: 'slack', text: 'hi', failFrom: 1, fallback: false },
+  ])('handles a $name file and caption when post $failFrom fails', async ({ name, text, failFrom, fallback }) => {
+    const bridge = await failingBridge(platformError('thread_not_found'), true, failFrom, name);
+    const files = [{ filename: 'a.txt', data: Buffer.from('a') }];
+    const err = await deliverError(bridge, `${name}:C1:T1`, { text }, files);
+    expect(isThreadNotFoundError(err)).toBe(fallback);
   });
 
   it('brands nothing for a channel that does not classify its errors', async () => {
