@@ -9,7 +9,7 @@
  * read record by record, so a new thread's first message waited for up to
  * eight whole sessions before it was written (live: 12 to 23 s on a Host
  * just restarted). The Host already sees each of those messages once, at the
- * moment it happens: the router writes a new session's first message, and
+ * moment it happens: the router writes a session's first waking message, and
  * delivery sends each agent post. It records them here then, and the
  * backfill reads them with one indexed query.
  *
@@ -21,6 +21,9 @@ import { getDb } from '../../db/connection.js';
 import { log } from '../../log.js';
 import type { Session } from '../../types.js';
 import { ECHO_CHANNEL_TYPE, ECHO_MAX_AGE_MS } from './config.js';
+
+/** The migration that creates the table, by the name `schema_version` stores. */
+const TIMELINE_MIGRATION = 'conversation-timeline';
 
 /** The longest text kept for one row: the most the backfill writes for any row. */
 export const TIMELINE_TEXT_MAX_CHARS = 4000;
@@ -67,7 +70,7 @@ async function record(
   const at = Date.parse(row.timestamp);
   if (Number.isNaN(at)) return;
   const db = getDb();
-  await db.run(
+  const inserted = await db.run(
     `INSERT INTO conversation_timeline
        (id, agent_group_id, messaging_group_id, session_id, timestamp, sender, sender_id, text, self, platform_message_id)
      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -83,19 +86,38 @@ async function record(
     row.self ? 1 : 0,
     row.platformMessageId ?? null,
   );
+  if (inserted.changes === 0) return;
+  // The Host's clock sets the cutoff: a row dated ahead must not expire the rows before it.
   await db.run(
     'DELETE FROM conversation_timeline WHERE agent_group_id = ? AND messaging_group_id = ? AND timestamp < ?',
     session.agent_group_id,
     messagingGroupId,
-    new Date(at - ECHO_MAX_AGE_MS).toISOString(),
+    new Date(Date.now() - ECHO_MAX_AGE_MS).toISOString(),
   );
 }
 
+const recordingSince = new WeakMap<object, Promise<string | undefined>>();
+
+/** When this database began recording the timeline: the moment its table was created. */
+function timelineRecordedSince(): Promise<string | undefined> {
+  const db = getDb();
+  let since = recordingSince.get(db);
+  if (!since) {
+    since = db
+      .get<{ applied: string }>('SELECT applied FROM schema_version WHERE name = ?', TIMELINE_MIGRATION)
+      .then((row) => row?.applied);
+    recordingSince.set(db, since);
+  }
+  return since;
+}
+
 /**
- * A session's root: the user message it was created for. The same rows the
- * mailbox's conversation root gave: a chat message on a real chat surface,
- * never a Host-injected instruction (the welcome hand-off is attributed to the
- * owner, so it is filtered by its shape too). Never throws.
+ * A session's root: the first user message that woke it. Offered every waking
+ * message, it keeps the first. The same rows the mailbox's conversation root
+ * gave: a chat message on a real chat surface, never a Host-injected
+ * instruction (the welcome hand-off is attributed to the owner, so it is
+ * filtered by its shape too). A session older than the table records none:
+ * its first waking message may have come before recording began. Never throws.
  */
 export async function recordConversationRoot(
   session: Session,
@@ -109,6 +131,8 @@ export async function recordConversationRoot(
     const sender = typeof c.sender === 'string' ? c.sender : undefined;
     const senderId = typeof c.senderId === 'string' ? c.senderId : undefined;
     if (!text || senderId === 'system' || sender === 'system' || text.startsWith('System instruction:')) return;
+    const since = await timelineRecordedSince();
+    if (since === undefined || Date.parse(session.created_at) < Date.parse(since)) return;
     await record(`${session.id}:root`, session, session.messaging_group_id, {
       timestamp: message.timestamp,
       sender: sender ?? 'user',
@@ -172,7 +196,7 @@ export async function readConversationTimeline(
        FROM conversation_timeline
       WHERE agent_group_id = ? AND messaging_group_id = ? AND timestamp > ?
         AND session_id IN (${sessionIds.map(() => '?').join(', ')})
-      ORDER BY timestamp DESC
+      ORDER BY timestamp DESC, id DESC
       LIMIT ?`,
     agentGroupId,
     messagingGroupId,

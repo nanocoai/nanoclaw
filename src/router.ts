@@ -622,8 +622,9 @@ async function deliverToAgent(
       // replying to something said in another thread lands with that context
       // in view. Bounded (K sources, one read of the conversation timeline);
       // a hot session is a one-query no-op. Never throws.
-      // The person sees the agent is on it before any context is gathered:
-      // the wake below starts it again, which only refreshes it.
+      // The person sees the agent is on it before any context is gathered.
+      // The wake below starts it again: a second typing call to the platform,
+      // which also restarts the refresher's grace window.
       showTypingNow(session, event, effectiveThreadId, mg);
       await backfillSession(agentGroup, session, mg, { created });
       // The runner runs a command only when nothing comes before it.
@@ -643,19 +644,28 @@ async function deliverToAgent(
       content: event.message.content,
       trigger: wake,
     });
+  } catch (err) {
+    // The agent never got the message, so the early typing indicator ends here.
+    if (wake) stopTypingRefresh(session.id);
+    throw err;
   } finally {
     turn.release();
   }
 
-  if (wake && created) {
-    // Its first message is the session's root in the conversation timeline,
-    // which the next new thread's backfill reads (never throws).
+  if (wake) {
+    // A session's first waking message is its root in the conversation
+    // timeline, which the next new thread's backfill reads. The session may
+    // be older than this message: one that held only accumulated messages
+    // gets its root here. The timeline keeps the first and never throws.
     void recordConversationRoot(session, {
       kind: event.message.kind,
       channelType: deliveryAddr.channelType,
       content: event.message.content,
       timestamp: event.message.timestamp,
     });
+  }
+
+  if (wake && created) {
     // A brand-new engaged session: notify registered modules with the
     // resolved wiring context (fire-and-forget — see dispatchSessionCreated).
     dispatchSessionCreated({

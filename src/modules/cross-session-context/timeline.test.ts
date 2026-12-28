@@ -3,7 +3,7 @@
  * (the rows the mailbox's conversation root and top-level outbound gave), how
  * the backfill reads it, and what clears it.
  */
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { getDb } from '../../db/connection.js';
 import { closeDb, createAgentGroup, createMessagingGroup, initTestDb, runMigrations } from '../../db/index.js';
@@ -51,11 +51,16 @@ const read = (ids: string[], since = LONG_AGO, limit = 12) =>
   readConversationTimeline('ag-1', 'mg-dm', ids, since, limit);
 
 beforeEach(async () => {
+  // The table is a day old at NOW, so the sessions here (made 100 minutes ago) are newer than it.
+  vi.useFakeTimers({ toFake: ['Date'] });
+  vi.setSystemTime(NOW - 24 * 60 * 60_000);
   await runMigrations(await initTestDb());
+  vi.setSystemTime(NOW);
 });
 
 afterEach(async () => {
   await closeDb();
+  vi.useRealTimers();
 });
 
 describe('recording', () => {
@@ -110,6 +115,20 @@ describe('recording', () => {
     expect(await read(['a'])).toHaveLength(2);
   });
 
+  it("keeps a session's first root when a later message is offered as its root", async () => {
+    const a = session('a');
+    await root(a, chat('the first mention'), 10);
+    await root(a, chat('a later mention'), 5);
+    expect((await read(['a'])).map((r) => r.text)).toEqual(['the first mention']);
+  });
+
+  it('records no root for a session older than the table', async () => {
+    const old = { ...session('old'), created_at: at(2 * 24 * 60) };
+    await root(old, chat('a reply in a thread from before'));
+    await post(old, 'o1', 'its top-level post');
+    expect((await read(['old'])).map((r) => r.text)).toEqual(['its top-level post']);
+  });
+
   it('keeps at most the longest text the backfill writes', async () => {
     await post(session('a'), 'o1', 'x'.repeat(TIMELINE_TEXT_MAX_CHARS + 50));
     expect((await read(['a']))[0]!.text).toHaveLength(TIMELINE_TEXT_MAX_CHARS);
@@ -121,6 +140,14 @@ describe('recording', () => {
     await post(a, 'o1', 'new', null, 'chat', 1);
     const all = await getDb().all<{ text: string }>('SELECT text FROM conversation_timeline');
     expect(all.map((r) => r.text)).toEqual(['new']);
+  });
+
+  it("keeps a conversation's rows when a row dated past the horizon ahead is recorded", async () => {
+    const a = session('a');
+    await post(a, 'o1', 'a minute ago', null, 'chat', 1);
+    await root(a, chat('from a wrong clock'), -(ECHO_MAX_AGE_MS / 60_000 + 24 * 60));
+    const all = await getDb().all<{ text: string }>('SELECT text FROM conversation_timeline ORDER BY timestamp');
+    expect(all.map((r) => r.text)).toEqual(['a minute ago', 'from a wrong clock']);
   });
 });
 
@@ -138,6 +165,13 @@ describe('reading', () => {
     expect((await read(['a', 'b'], at(22))).map((r) => r.text)).toEqual(['a post', 'b post']);
     expect((await read(['a', 'b'], LONG_AGO, 2)).map((r) => r.text)).toEqual(['a post', 'b post']);
     expect(await read([])).toEqual([]);
+  });
+
+  it('breaks a tie at the limit by row id, whatever the order the rows were written in', async () => {
+    const a = session('a');
+    await post(a, 'o2', 'second by id', null, 'chat', 5);
+    await post(a, 'o1', 'first by id', null, 'chat', 5);
+    expect((await read(['a'], LONG_AGO, 1)).map((r) => r.text)).toEqual(['second by id']);
   });
 });
 
