@@ -94,6 +94,12 @@ describe('the AnyDoc CLI integration', () => {
     expect(skill).toContain('message-supplied local path for PDFs');
   });
 
+  it('keeps hosted OCR behind user authorization and explains exit 3', () => {
+    const skill = readFileSync(skillPath, 'utf8');
+    expect(skill).toMatch(/without explicit user authorization\. That includes `anydoc --ocr hosted`/);
+    expect(skill).toContain('`anydoc` exits 3');
+  });
+
   it('keeps hostile attachment names out of shell expansion', () => {
     const skill = readFileSync(skillPath, 'utf8');
     expect(skill).toContain("input_path='/workspace/inbox/<message-id>/<document>'");
