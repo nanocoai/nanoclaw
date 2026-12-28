@@ -67,9 +67,7 @@ function killProcessTree(proc: ChildProcess): void {
 
 /**
  * How much startup output the startup wait keeps, split evenly between stdout
- * and stderr. It exists to explain a failed start, and `opencode serve` keeps
- * logging for the whole life of the container, so it is a bounded tail rather
- * than everything the server ever printed.
+ * and stderr. It only has to explain a failed start, so it is a bounded tail.
  */
 const STARTUP_OUTPUT_LIMIT = 64 * 1024;
 const STARTUP_STREAM_LIMIT = STARTUP_OUTPUT_LIMIT / 2;
@@ -111,17 +109,9 @@ export function spawnOpencodeServer(
       reject(new Error(`Timeout waiting for OpenCode server to start after ${timeoutMs}ms`));
     }, timeoutMs);
 
-    // Startup output is only needed until the listen line arrives or the server
-    // dies, so it is kept as a bounded tail, scanned once per chunk, and its
-    // listeners are detached at the first settle. It used to accumulate every
-    // byte for the container's whole life and be re-split whole on each chunk:
-    // one cold start peaked at 14 GB of memory and 3.2 GB of swap, and the
-    // 5-second gateway probe timed out under that pressure.
-    //
     // Each stream has its own tail, so output on one can never be spliced into
-    // a listen line that is still arriving on the other. Only stdout is read
-    // for the listen line, as before: stderr is kept just for the failure
-    // message, so a line there can never pick the server URL.
+    // a listen line still arriving on the other. Only stdout can pick the
+    // server URL; stderr is kept just for the failure message.
     const tails = { stdout: '\n', stderr: '\n' };
 
     const onStdout = (chunk: Buffer): void => {
