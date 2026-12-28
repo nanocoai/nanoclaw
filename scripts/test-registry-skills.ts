@@ -665,7 +665,9 @@ async function testCombinedChannels(skills: RegistrySkill[]): Promise<void> {
     await check(problems, 'container typecheck', () =>
       command('pnpm exec tsc -p container/agent-runner/tsconfig.json --noEmit', root),
     );
-    // Trunk types skill-installed imports loosely (setup/skill-installed-modules.d.ts); here the real types apply.
+    // Trunk types skill-installed imports loosely. Every skill is installed here, so without
+    // those declarations each import must resolve to real code.
+    rmSync(join(root, 'setup/skill-installed-modules.d.ts'));
     await check(problems, 'setup and scripts typecheck', () => command('pnpm run typecheck:tools', root));
     // About 550 more tests than trunk's suite on the same runner: a slow git fixture is not an adapter break.
     await check(problems, 'host tests', () =>
