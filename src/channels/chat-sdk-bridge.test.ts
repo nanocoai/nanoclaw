@@ -2937,3 +2937,19 @@ it('shows the Discord decision near the embed limit with an older adapter config
   expect(message.fallbackText).toContain('Approved by Alice');
   expect(message.fallbackText).not.toContain('x'.repeat(3990));
 });
+
+describe('outbound file type', () => {
+  it.each([
+    ['with a caption', 'Here is the chart'],
+    ['without a caption', ''],
+  ])('hands the adapter the mime type of a file sent %s', async (_name, text) => {
+    const { calls, postMessage } = makePostCapture();
+    const bridge = createChatSdkBridge({ adapter: stubAdapter({ postMessage }), supportsThreads: false });
+    const file = { filename: 'chart.png', data: Buffer.from('png'), mimeType: 'image/png' };
+
+    await bridge.deliver('stub:C1', null, { kind: 'chat', content: { text }, files: [file] });
+
+    expect(calls).toHaveLength(1);
+    expect(calls[0].message).toEqual({ markdown: text, files: [file] });
+  });
+});
