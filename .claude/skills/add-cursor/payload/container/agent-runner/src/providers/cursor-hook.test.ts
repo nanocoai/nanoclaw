@@ -20,21 +20,15 @@ describe('cursor-hook adapter', () => {
     expect(resolveSource([], 'not-json')).toBe('startup');
   });
 
-  it('omits additional_context on resume so Cursor does not re-inject memory', () => {
-    expect(hookPayload('resume')).toEqual({});
-  });
-
-  it('renders the shared NanoClaw memory context on startup and clear', () => {
+  it('answers sessionStart with nothing, because the provider prepends memory to the first prompt', () => {
     const base = fs.mkdtempSync(path.join(os.tmpdir(), 'cursor-memory-hook-'));
     try {
       fs.mkdirSync(path.join(base, 'memory', 'system'), { recursive: true });
       fs.writeFileSync(path.join(base, 'memory', 'index.md'), '# Cursor memory sentinel\n');
       fs.writeFileSync(path.join(base, 'memory', 'system', 'definition.md'), '# Memory definition\n');
 
-      for (const source of ['startup', 'clear'] as const) {
-        const payload = hookPayload(source, base);
-        expect(payload.additional_context).toContain('Cursor memory sentinel');
-        expect(payload.user_message).toBeUndefined();
+      for (const source of ['startup', 'clear', 'resume'] as const) {
+        expect(hookPayload(source, base)).toEqual({});
       }
     } finally {
       fs.rmSync(base, { recursive: true, force: true });
@@ -49,8 +43,7 @@ describe('cursor-hook adapter', () => {
       fs.writeFileSync(path.join(base, 'memory', 'system', 'definition.md'), '# Memory definition\n');
 
       const payload = hookPayload('compact', base);
-      expect(payload.user_message).toContain('Cursor memory sentinel');
-      expect(payload.additional_context).toBeUndefined();
+      expect(payload).toEqual({ user_message: expect.stringContaining('Cursor memory sentinel') });
     } finally {
       fs.rmSync(base, { recursive: true, force: true });
     }

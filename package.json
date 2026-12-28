@@ -1,6 +1,6 @@
 {
   "name": "nanoclaw",
-  "version": "2026.11.0",
+  "version": "2026.12.0-beta.1",
   "description": "Personal AI assistant. Lightweight, secure, customizable.",
   "type": "module",
   "packageManager": "pnpm@10.34.9",
@@ -42,7 +42,7 @@
     "@clack/prompts": "^1.9.0",
     "better-sqlite3": "13.2.0",
     "chat": "4.41.1",
-    "cron-parser": "5.5.0",
+    "cron-parser": "5.10.7",
     "kleur": "^4.1.5",
     "yaml": "^2.9.1"
   },

@@ -6,6 +6,7 @@ import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import {
+  abandonUpdate,
   acknowledgeRequirement,
   cleanupUpdate,
   cutoverUpdate,
@@ -1043,6 +1044,50 @@ describe('update-nanoclaw transaction end to end', () => {
     ]);
   });
 
+  it('only an explicitly abandoned stale cutover can be pruned after a newer update', async () => {
+    const { install } = createForkFixture();
+    previousUpdateDir = process.env.NANOCLAW_UPDATE_DIR;
+    process.env.NANOCLAW_UPDATE_DIR = temp('nanoclaw-update-state-');
+    const { runtime, events } = fakeRuntime(install, { health: [false, false, true] });
+    const options = { projectRoot: install, upstreamRef: 'upstream/main' };
+    const first = prepareUpdate(options, runtime);
+    await validateUpdate(install, first.id, runtime);
+    const cut = await cutoverUpdate(install, first.id, runtime);
+    expect(() => abandonUpdate(install, first.id, runtime)).toThrow('Cannot abandon');
+    expect(loadState(install, first.id).phase).toBe('cutover');
+
+    // Both health checks fail. The old service resumes and receives a new message.
+    await expect(finishUpdate(install, first.id, runtime)).rejects.toThrow('health verification');
+    expect(summarizeState(loadState(install, first.id))).toMatchObject({ phase: 'cutover', snapshotStale: true });
+    write(install, 'data/v2.db', 'new message');
+    const next = prepareUpdate(options, runtime);
+    await validateUpdate(install, next.id, runtime);
+    await cutoverUpdate(install, next.id, runtime);
+    const keep = await finishUpdate(install, next.id, runtime);
+    expect(() => abandonUpdate(install, keep.id, runtime)).toThrow('Cannot abandon');
+    expect(pruneTransactions(install, keep.id, false, runtime).retained).toContain(first.id);
+
+    const before = events.length;
+    const closed = abandonUpdate(install, first.id, runtime);
+    expect(closed.phase).toBe('abandoned');
+    expect(loadState(install, first.id).completedAt).toBeTruthy();
+    expect(summarizeState(closed).rollback).toBeUndefined();
+    await expect(rollbackUpdate(install, first.id, runtime)).rejects.toThrow('NanoClaw has run since');
+    expect(fs.existsSync(cut.stageRoot)).toBe(true);
+    expect(pruneTransactions(install, keep.id, true, runtime).removed).toEqual([first.id]);
+    expect(fs.readFileSync(path.join(cut.transactionRoot, 'snapshot/data/v2.db'), 'utf8')).toBe('old-schema');
+    expect(exec(install, 'git', ['rev-parse', cut.backupTag])).toBe(cut.originalHead);
+
+    expect(pruneTransactions(install, keep.id, false, runtime).removed).toEqual([first.id]);
+    expect(fs.existsSync(cut.transactionRoot)).toBe(false);
+    expect(exec(install, 'git', ['tag', '--list', cut.backupTag])).toBe('');
+    expect(exec(install, 'git', ['rev-parse', 'HEAD'])).toBe(keep.targetHead);
+    expect(fs.readFileSync(path.join(install, 'data/v2.db'), 'utf8')).toBe('new message');
+    expect(events.slice(before)).toEqual([]);
+    expect((await rollbackUpdate(install, keep.id, runtime)).phase).toBe('rolled-back');
+    expect(fs.readFileSync(path.join(install, 'data/v2.db'), 'utf8')).toBe('new message');
+  }, 30_000);
+
   it('prunes only older terminal transactions and keeps the selected rollback point', async () => {
     const fixture = createForkFixture();
     previousUpdateDir = process.env.NANOCLAW_UPDATE_DIR;
@@ -1510,7 +1555,9 @@ describe('update-nanoclaw transaction end to end', () => {
     // The retry finds nothing running, and detection names another unit.
     const detect = runtime.detectService;
     runtime.detectService = (root) => ({ ...detect(root), active: false, name: 'detected-on-retry' });
+    expect(loadState(fixture.install, prepared.id).rollbackDataStamp).toBeDefined();
     const cut = await cutoverUpdate(fixture.install, prepared.id, runtime);
+    expect(cut.rollbackDataStamp).toBeUndefined();
     expect(cut.service).toMatchObject({ active: true, name: 'nanoclaw-test' });
 
     // Finish starts the recorded handle, not the one the retry detected.
@@ -1892,6 +1939,260 @@ describe('update-nanoclaw transaction end to end', () => {
     }
   });
 
+  it("a retry that fails before its own snapshot keeps live state instead of restoring an earlier attempt's copy", async () => {
+    const fixture = createForkFixture();
+    previousUpdateDir = process.env.NANOCLAW_UPDATE_DIR;
+    process.env.NANOCLAW_UPDATE_DIR = temp('nanoclaw-update-state-');
+    // First cutover: the target build fails and the rollback's health check
+    // fails too. The phase stays validated, the snapshot entry list stays in
+    // state, and the old service is running again.
+    const { runtime, events } = fakeRuntime(fixture.install, { health: [false, true] });
+    const baseRun = runtime.runner.run.bind(runtime.runner);
+    runtime.runner.run = (command, args, cwd = fixture.install) => {
+      if (command === 'pnpm' && args[1] === 'build') {
+        if (fs.readFileSync(path.join(fixture.install, 'src/value.ts'), 'utf8').includes('new')) {
+          throw new Error('target build failed');
+        }
+      }
+      return baseRun(command, args, cwd);
+    };
+    let state = prepareUpdate({ projectRoot: fixture.install, upstreamRef: 'upstream/main' }, runtime);
+    state = await validateUpdate(fixture.install, state.id, runtime);
+    await expect(cutoverUpdate(fixture.install, state.id, runtime)).rejects.toThrow();
+    state = loadState(fixture.install, state.id);
+    expect(state.phase).toBe('validated');
+    expect(state.snapshot).toHaveLength(6);
+    // The rollback started the old service, so its snapshot is out of date from here.
+    expect(state.snapshotStale).toBe(true);
+
+    // NanoClaw keeps running and writes new state.
+    const db = path.join(fixture.install, 'data/v2.db');
+    fs.writeFileSync(db, 'written-after-first-attempt');
+
+    // A manual rollback would restore the old copy over it: refused, nothing touched.
+    const beforeManual = events.length;
+    await expect(rollbackUpdate(fixture.install, state.id, runtime)).rejects.toThrow('NanoClaw has run since');
+    expect(events.slice(beforeManual)).toEqual([]);
+    expect(fs.readFileSync(db, 'utf8')).toBe('written-after-first-attempt');
+
+    // Second cutover: the disk fills while the snapshot is copied.
+    const copy = fs.copyFileSync;
+    vi.spyOn(fs, 'copyFileSync').mockImplementation(((source: fs.PathLike, destination: fs.PathLike, mode?: number) => {
+      if (String(destination).includes('snapshot.new')) {
+        throw Object.assign(new Error('ENOSPC: no space left on device'), { code: 'ENOSPC' });
+      }
+      copy(source, destination, mode);
+    }) as typeof fs.copyFileSync);
+    try {
+      const before = events.length;
+      await expect(cutoverUpdate(fixture.install, state.id, runtime)).rejects.toThrow('ENOSPC');
+      // No restore, reset or rebuild: only the old service comes back.
+      expect(events.slice(before)).toEqual(['service stop', 'containers drained', 'service start']);
+    } finally {
+      vi.restoreAllMocks();
+    }
+    expect(fs.readFileSync(db, 'utf8')).toBe('written-after-first-attempt');
+    const after = loadState(fixture.install, state.id);
+    expect(after.phase).toBe('validated');
+    expect(after.lastError).toContain('ENOSPC');
+    expect(exec(fixture.install, 'git', ['rev-parse', 'HEAD'])).toBe(state.originalHead);
+    // Still refused after the retry.
+    await expect(rollbackUpdate(fixture.install, state.id, runtime)).rejects.toThrow('NanoClaw has run since');
+    expect(fs.readFileSync(db, 'utf8')).toBe('written-after-first-attempt');
+  });
+
+  it('a finish retried after its rollback restarted the old service does not restore the snapshot again', async () => {
+    const fixture = createForkFixture();
+    previousUpdateDir = process.env.NANOCLAW_UPDATE_DIR;
+    process.env.NANOCLAW_UPDATE_DIR = temp('nanoclaw-update-state-');
+    // Health fails for the updated service, for the old one the rollback starts, and for the retry.
+    const { runtime, events } = fakeRuntime(fixture.install, { health: [false, false, false] });
+    let state = prepareUpdate({ projectRoot: fixture.install, upstreamRef: 'upstream/main' }, runtime);
+    state = await validateUpdate(fixture.install, state.id, runtime);
+    await cutoverUpdate(fixture.install, state.id, runtime);
+    await expect(finishUpdate(fixture.install, state.id, runtime)).rejects.toThrow();
+    expect(loadState(fixture.install, state.id)).toMatchObject({ phase: 'cutover', snapshotStale: true });
+
+    // The old service runs, unhealthy or not, and writes new state.
+    const db = path.join(fixture.install, 'data/v2.db');
+    fs.writeFileSync(db, 'written-after-the-rollback');
+
+    const before = events.length;
+    await expect(finishUpdate(fixture.install, state.id, runtime)).rejects.toThrow('NanoClaw has run since');
+    expect(events.slice(before)).not.toContain('gateways restarted');
+    expect(fs.readFileSync(db, 'utf8')).toBe('written-after-the-rollback');
+  });
+
+  it('a rollback whose start command fails keeps the snapshot marked, even with nothing running', async () => {
+    const fixture = createForkFixture();
+    previousUpdateDir = process.env.NANOCLAW_UPDATE_DIR;
+    process.env.NANOCLAW_UPDATE_DIR = temp('nanoclaw-update-state-');
+    const { runtime, events } = fakeRuntime(fixture.install);
+    let state = prepareUpdate({ projectRoot: fixture.install, upstreamRef: 'upstream/main' }, runtime);
+    state = await validateUpdate(fixture.install, state.id, runtime);
+    await cutoverUpdate(fixture.install, state.id, runtime);
+
+    // The start command fails and nothing runs afterwards. The host may still
+    // have started, written and exited, so the snapshot is not trusted again.
+    const detect = runtime.detectService;
+    let up = true;
+    runtime.detectService = (root) => ({ ...detect(root), active: up });
+    runtime.stopService = async () => {
+      events.push('service stop');
+      up = false;
+    };
+    runtime.startService = () => {
+      throw new Error('Failed to connect to bus');
+    };
+    const db = path.join(fixture.install, 'data', 'v2.db');
+    await expect(rollbackUpdate(fixture.install, state.id, runtime)).rejects.toThrow('Failed to connect to bus');
+    expect(loadState(fixture.install, state.id).snapshotStale).toBe(true);
+
+    fs.writeFileSync(db, 'written-by-a-host-that-started-and-exited');
+    const before = events.length;
+    await expect(rollbackUpdate(fixture.install, state.id, runtime)).rejects.toThrow('NanoClaw has run since');
+    expect(events.slice(before)).not.toContain('service stop');
+    expect(fs.readFileSync(db, 'utf8')).toBe('written-by-a-host-that-started-and-exited');
+  });
+
+  async function simulateManualRestart(root: string, crash = false): Promise<void> {
+    // Cross a filesystem clock tick even on Linux runners with coarse ctime.
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    const breaker = path.join(root, 'data/circuit-breaker.json');
+    fs.writeFileSync(breaker, '{"attempt":2}');
+    if (!crash) fs.unlinkSync(breaker);
+  }
+
+  it.each([
+    ['running', 'rollback'],
+    ['running', 'finish'],
+    ['restarted then stopped', 'rollback'],
+    ['restarted then stopped', 'finish'],
+    ['restarted then crashed', 'rollback'],
+    ['never restarted', 'rollback'],
+  ])('a retry after a rollback build failure (%s, %s)', async (host, command) => {
+    const retry = command === 'finish' ? finishUpdate : rollbackUpdate;
+    const startedByHand = host !== 'never restarted';
+    const fixture = createForkFixture();
+    const breaker = path.join(fixture.install, 'data', 'circuit-breaker.json');
+    if (host === 'restarted then crashed') fs.writeFileSync(breaker, '{"attempt":1}');
+    previousUpdateDir = process.env.NANOCLAW_UPDATE_DIR;
+    process.env.NANOCLAW_UPDATE_DIR = temp('nanoclaw-update-state-');
+    const { runtime, events } = fakeRuntime(fixture.install, { health: [!startedByHand] });
+    let state = prepareUpdate({ projectRoot: fixture.install, upstreamRef: 'upstream/main' }, runtime);
+    state = await validateUpdate(fixture.install, state.id, runtime);
+    await cutoverUpdate(fixture.install, state.id, runtime);
+
+    // The rollback resets the code, then its build fails: the operator gets
+    // steps to finish by hand, ending with starting NanoClaw.
+    const baseRun = runtime.runner.run.bind(runtime.runner);
+    let failBuild = true;
+    runtime.runner.run = (command, args, cwd = fixture.install) => {
+      if (command === 'pnpm' && args[1] === 'build' && failBuild) throw new Error('old build failed');
+      return baseRun(command, args, cwd);
+    };
+    await expect(rollbackUpdate(fixture.install, state.id, runtime)).rejects.toThrow('start NanoClaw');
+    expect(loadState(fixture.install, state.id).snapshotStale).toBeUndefined();
+    failBuild = false;
+
+    const detect = runtime.detectService;
+    runtime.detectService = (root) => ({ ...detect(root), active: host === 'running' });
+    const db = path.join(fixture.install, 'data', 'v2.db');
+    fs.writeFileSync(db, 'written-after-the-failed-rollback');
+    // A clean shutdown removes the breaker. A crash can leave an existing file overwritten.
+    if (host === 'restarted then stopped' || host === 'restarted then crashed') {
+      await simulateManualRestart(fixture.install, host === 'restarted then crashed');
+      expect(summarizeState(loadState(fixture.install, state.id)).rollback).toBeUndefined();
+    }
+    const before = events.length;
+    if (startedByHand) {
+      await expect(retry(fixture.install, state.id, runtime)).rejects.toThrow(
+        'Keep your current data and run the update again.',
+      );
+      expect(events.slice(before)).toEqual([]);
+      expect(loadState(fixture.install, state.id).targetHead).toBe(state.targetHead);
+      expect(fs.readFileSync(db, 'utf8')).toBe('written-after-the-failed-rollback');
+      expect(loadState(fixture.install, state.id).snapshotStale).toBe(true);
+      expect(summarizeState(loadState(fixture.install, state.id)).rollback).toBeUndefined();
+    } else {
+      const done = await retry(fixture.install, state.id, runtime);
+      expect(done.phase).toBe('rolled-back');
+      expect(fs.readFileSync(db, 'utf8')).toBe('old-schema');
+    }
+  });
+
+  it.each([
+    ['stopped by the first attempt', true, false],
+    ['not running before the update', false, false],
+    ['started and stopped by hand', true, true],
+  ])(
+    'a failed cutover retry restores the prior snapshot only if the service stayed down (%s)',
+    async (_, wasRunning, restarted) => {
+      const fixture = createForkFixture();
+      previousUpdateDir = process.env.NANOCLAW_UPDATE_DIR;
+      process.env.NANOCLAW_UPDATE_DIR = temp('nanoclaw-update-state-');
+      // First cutover: the target build fails, and so does the rollback's own
+      // build. NanoClaw stays down, so nothing is written after the snapshot.
+      const { runtime, events } = fakeRuntime(fixture.install);
+      const detect = runtime.detectService;
+      if (!wasRunning) runtime.detectService = (root) => ({ ...detect(root), active: false });
+      let state = prepareUpdate({ projectRoot: fixture.install, upstreamRef: 'upstream/main' }, runtime);
+      state = await validateUpdate(fixture.install, state.id, runtime);
+      const baseRun = runtime.runner.run.bind(runtime.runner);
+      const failures = ['target build failed', 'old build failed'];
+      runtime.runner.run = (command, args, cwd = fixture.install) => {
+        if (command === 'pnpm' && args[1] === 'build' && failures.length > 0) throw new Error(failures.shift());
+        return baseRun(command, args, cwd);
+      };
+      await expect(cutoverUpdate(fixture.install, state.id, runtime)).rejects.toThrow('old build failed');
+      expect(loadState(fixture.install, state.id).snapshotStale).toBeUndefined();
+
+      const db = path.join(fixture.install, 'data/v2.db');
+      fs.writeFileSync(db, restarted ? 'new messages' : 'half-restored');
+      if (restarted) await simulateManualRestart(fixture.install);
+
+      // Second cutover: nothing runs, and the disk fills while the snapshot is copied.
+      runtime.detectService = (root) => ({ ...detect(root), active: false });
+      const copy = fs.copyFileSync;
+      vi.spyOn(fs, 'copyFileSync').mockImplementation(((
+        source: fs.PathLike,
+        destination: fs.PathLike,
+        mode?: number,
+      ) => {
+        if (String(destination).includes('snapshot.new')) {
+          throw Object.assign(new Error('ENOSPC: no space left on device'), { code: 'ENOSPC' });
+        }
+        copy(source, destination, mode);
+      }) as typeof fs.copyFileSync);
+      const before = events.length;
+      try {
+        await expect(cutoverUpdate(fixture.install, state.id, runtime)).rejects.toThrow('ENOSPC');
+      } finally {
+        vi.restoreAllMocks();
+      }
+      if (restarted) {
+        expect(events.slice(before)).not.toContain('gateways restarted');
+        expect(fs.readFileSync(db, 'utf8')).toBe('new messages');
+        expect(loadState(fixture.install, state.id).snapshotStale).toBe(true);
+        return;
+      }
+      // The earlier copy is still current: restore it, rebuild, and start the
+      // old service if it ran before the update.
+      expect(events.slice(before)).toEqual([
+        'service stop',
+        'containers drained',
+        'service stop',
+        'containers drained',
+        'gateways restarted',
+        'pnpm install --frozen-lockfile',
+        'pnpm run build',
+        ...(wasRunning ? ['service start'] : []),
+      ]);
+      expect(fs.readFileSync(db, 'utf8')).toBe('old-schema');
+      expect(loadState(fixture.install, state.id).phase).toBe('rolled-back');
+    },
+  );
+
   it('a `docker stop` that stalls past its bound still lands cutover on the rollback path (review on #3873)', async () => {
     const fixture = createForkFixture();
     previousUpdateDir = process.env.NANOCLAW_UPDATE_DIR;
@@ -1979,7 +2280,7 @@ describe('update-nanoclaw transaction end to end', () => {
     expect(state.phase).toBe('cutover');
   });
 
-  it('a snapshot that fails midway on a RETRY never lets the automatic rollback restore a partial copy', async () => {
+  it('a snapshot that fails midway on a RETRY keeps the complete earlier copy and leaves live state alone', async () => {
     const fixture = createForkFixture();
     previousUpdateDir = process.env.NANOCLAW_UPDATE_DIR;
     process.env.NANOCLAW_UPDATE_DIR = temp('nanoclaw-update-state-');
@@ -2007,24 +2308,26 @@ describe('update-nanoclaw transaction end to end', () => {
 
     // Attempt 2's snapshot dies midway: an unreadable file that sorts BEFORE
     // v2.db makes copyEntry throw with the copy incomplete. The persisted
-    // state still carries attempt 1's entry list, so the failure path will
-    // run an automatic rollback — which must see a COMPLETE snapshot.
+    // state still carries attempt 1's entry list, but the service has run
+    // since (#4605): no automatic rollback, and the earlier copy stays COMPLETE.
     failTargetBuild = false;
     write(fixture.install, 'data/aaa-unreadable', 'secret');
     fs.chmodSync(path.join(fixture.install, 'data/aaa-unreadable'), 0o000);
     try {
       await expect(cutoverUpdate(fixture.install, state.id, runtime)).rejects.toThrow(/EACCES|permission denied/i);
 
-      // Live mutable state survived: the rollback restored the re-instated
-      // complete prior snapshot, not the partial one.
+      // Live mutable state survived untouched, and the complete prior
+      // snapshot is back in place of the partial one.
       expect(fs.readFileSync(path.join(fixture.install, 'data/v2.db'), 'utf8')).toBe('old-schema');
       state = loadState(fixture.install, state.id);
       const snapshotDb = path.join(state.transactionRoot, 'snapshot', 'data/v2.db');
       expect(fs.existsSync(snapshotDb)).toBe(true);
       expect(fs.existsSync(path.join(state.transactionRoot, 'snapshot.prev'))).toBe(false);
+      // A restore of the earlier copy would have removed the file planted since.
+      expect(fs.existsSync(path.join(fixture.install, 'data/aaa-unreadable'))).toBe(true);
     } finally {
-      // A successful rollback legitimately removes the planted file (the
-      // prior snapshot never contained it); re-chmod only if it survived.
+      // Nothing restores over live state here, so the planted file is still
+      // there; make it readable again for cleanup.
       const planted = path.join(fixture.install, 'data/aaa-unreadable');
       if (fs.existsSync(planted)) fs.chmodSync(planted, 0o644);
     }

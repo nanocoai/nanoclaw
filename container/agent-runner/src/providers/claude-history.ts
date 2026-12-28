@@ -14,7 +14,7 @@ import fs from 'fs';
 import os from 'os';
 import path from 'path';
 
-import { TIMEZONE, formatLocalStamp } from '../timezone.js';
+import { getTimezone, formatLocalStamp } from '../timezone.js';
 
 export interface ClaudeHistoryClock {
   now(): number;
@@ -154,7 +154,7 @@ function planTranscriptArchive(
   const filenameDate = new Date(fx.now());
   const headerDate = new Date(fx.now());
   return {
-    relativePath: `${formatLocalStamp(filenameDate, TIMEZONE).slice(0, 10)}-${name}.md`,
+    relativePath: `${formatLocalStamp(filenameDate, getTimezone()).slice(0, 10)}-${name}.md`,
     content: formatTranscriptMarkdown(messages, summary, input.assistantName, headerDate),
     write: 'replace',
   };

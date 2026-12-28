@@ -1,6 +1,16 @@
+import fs from 'fs';
+
 import { describe, it, expect } from 'vitest';
 
-import { formatLocalTime, isValidTimezone, parseZonedToUtc, resolveTimezone } from './timezone.js';
+import {
+  formatLocalTime,
+  isIanaTimezone,
+  isSameTimezone,
+  isValidTimezone,
+  parseZonedToUtc,
+  resolveTimezone,
+  timezoneLinks,
+} from './timezone.js';
 
 // --- formatLocalTime ---
 
@@ -33,12 +43,88 @@ describe('formatLocalTime', () => {
   });
 });
 
+describe('isIanaTimezone', () => {
+  it('accepts supported names and exact-case aliases', () => {
+    const aliases = `UTC Etc/UTC GMT Etc/GMT Etc/GMT+12 Etc/GMT-14 America/Port-au-Prince
+      US/Eastern US/Central US/Mountain US/Pacific US/Alaska US/Hawaii US/Arizona
+      Europe/Kyiv Europe/Kiev Asia/Kolkata Asia/Calcutta Asia/Ho_Chi_Minh Asia/Saigon
+      America/Argentina/Buenos_Aires America/Buenos_Aires Canada/Eastern Canada/Central Canada/Mountain Canada/Pacific
+      Africa/Asmera America/Catamarca America/Coral_Harbour America/Cordoba America/Godthab
+      America/Indianapolis America/Jujuy America/Louisville America/Mendoza Asia/Katmandu Asia/Rangoon
+      Atlantic/Faeroe Pacific/Enderbury Pacific/Ponape Pacific/Truk
+      Asia/Istanbul America/Montreal Canada/Atlantic Australia/Canberra Asia/Tel_Aviv Turkey GB-Eire EST5EDT`;
+    expect(
+      [...Intl.supportedValuesOf('timeZone'), ...aliases.split(/\s+/)].filter((tz) => !isIanaTimezone(tz)),
+    ).toEqual([]);
+  });
+
+  it('rejects case changes and raw offsets for new clocks', () => {
+    const invalid = `us/pacific Us/Pacific US/pacific gmt etc/utc ETC/UTC asia/kolkata europe/kyiv
+      America/New_york America/Argentina/buenos_aires america/new_york asia/istanbul Asia/istanbul
+      canada/atlantic australia/canberra asia/tel_aviv turkey +02:00 -05:00 UTC+2 ../etc/passwd Foo/Bar Factory`;
+    expect(['', ...invalid.split(/\s+/)].filter(isIanaTimezone)).toEqual([]);
+  });
+
+  it('repairs saved names and keeps offsets on read', () => {
+    expect(resolveTimezone('america/new_york')).toBe('America/New_York');
+    expect(['Asia/Kolkata', 'Asia/Calcutta']).toContain(resolveTimezone('asia/kolkata'));
+    expect(['US/Pacific', 'America/Los_Angeles']).toContain(resolveTimezone('us/pacific'));
+    expect(resolveTimezone('+02:00')).toBe('+02:00');
+  });
+
+  it('replaces every tzdata link with a current name that keeps the same clock', () => {
+    expect(timezoneLinks.size).toBe(119);
+    for (const [link, current] of timezoneLinks) {
+      expect(isIanaTimezone(link)).toBe(true);
+      expect(resolveTimezone(link)).toBe(current);
+      expect(resolveTimezone(current)).toBe(current);
+      for (const utc of ['2030-01-01T12:00:00Z', '2030-07-01T12:00:00Z']) {
+        const local = (timeZone: string) => new Date(utc).toLocaleString('en-US', { timeZone });
+        expect(`${link} ${local(current)}`).toBe(`${link} ${local(link)}`);
+      }
+    }
+  });
+
+  it('uses the same names and rules as the agent-runner copy', () => {
+    const rules = (file: string) =>
+      fs.readFileSync(file, 'utf8').match(/^const aliases[\s\S]*?(?=^export function isValidTimezone)/m)![0];
+    expect(rules('container/agent-runner/src/timezone.ts')).toBe(rules('src/timezone.ts'));
+  });
+});
+
+describe('isSameTimezone', () => {
+  it('matches every name of one zone and tells different zones apart', () => {
+    for (const names of [
+      ['UTC', 'Etc/UTC', 'GMT', 'Etc/GMT', 'Etc/GMT0', 'Zulu'],
+      ['America/Indiana/Indianapolis', 'America/Indianapolis', 'America/Fort_Wayne', 'US/East-Indiana'],
+      ['America/New_York', 'US/Eastern', 'EST5EDT', 'america/new_york'],
+      ['Asia/Kolkata', 'Asia/Calcutta'],
+      ...timezoneLinks,
+    ]) {
+      expect(names.filter((name) => !isSameTimezone(name, names[0]))).toEqual([]);
+    }
+    expect(isSameTimezone('America/New_York', 'America/Toronto')).toBe(false);
+    expect(isSameTimezone('America/New_York', 'America/Indiana/Indianapolis')).toBe(false);
+    expect(isSameTimezone('UTC', 'Europe/London')).toBe(false);
+    expect(isSameTimezone('+02:00', '+03:00')).toBe(false);
+  });
+});
+
 describe('isValidTimezone', () => {
+  it('rejects case changes but accepts aliases and stored offsets', () => {
+    expect(isValidTimezone('asia/jerusalem')).toBe(false);
+    expect(isValidTimezone('America/New_york')).toBe(false);
+    expect(isValidTimezone('Asia/Kolkata')).toBe(true);
+    expect(isValidTimezone('US/Pacific')).toBe(true);
+    expect(isValidTimezone('+02:00')).toBe(true);
+  });
+
   it('accepts valid IANA identifiers', () => {
     expect(isValidTimezone('America/New_York')).toBe(true);
     expect(isValidTimezone('UTC')).toBe(true);
     expect(isValidTimezone('Asia/Tokyo')).toBe(true);
     expect(isValidTimezone('Asia/Jerusalem')).toBe(true);
+    expect(isValidTimezone('Asia/Istanbul')).toBe(true);
   });
 
   it('rejects invalid timezone strings', () => {
@@ -53,6 +139,11 @@ describe('isValidTimezone', () => {
 });
 
 describe('resolveTimezone', () => {
+  it('repairs saved casing while preserving correctly spelled aliases', () => {
+    expect(resolveTimezone('America/New_york')).toBe('America/New_York');
+    expect(resolveTimezone('US/Pacific')).toBe('US/Pacific');
+  });
+
   it('returns the timezone if valid', () => {
     expect(resolveTimezone('America/New_York')).toBe('America/New_York');
   });

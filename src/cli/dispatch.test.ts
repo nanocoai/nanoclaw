@@ -611,12 +611,17 @@ describe('CLI scope enforcement', () => {
     expect(mockGetContainerConfig).not.toHaveBeenCalled();
   });
 
-  it('approval replay preserves the original agent caller context', async () => {
+  // A null thread (the host found none) must not come back absent, which reads as "unknown".
+  it.each<{ label: string; thread: { threadId?: string | null } }>([
+    { label: 'no thread', thread: {} },
+    { label: 'a thread', thread: { threadId: 'T-1' } },
+    { label: 'a null thread', thread: { threadId: null } },
+  ])('approval replay preserves the original agent caller context, with $label', async ({ thread }) => {
     mockGetContainerConfig.mockReturnValue({ cli_scope: 'group' });
     mockGetSession.mockReturnValue({ id: 's1', agent_group_id: 'g1', messaging_group_id: 'mg1' });
     mockGetAgentGroup.mockReturnValue({ id: 'g1', name: 'Group One' });
 
-    const ctx = agentCtx();
+    const ctx = agentCtx(thread);
     const resp = await dispatch({ id: '1', command: 'approval-context-command', args: {} }, ctx);
 
     expect(resp.ok).toBe(false);
@@ -650,7 +655,7 @@ describe('CLI scope enforcement', () => {
       notify: vi.fn(),
     });
 
-    expect(approvalState.observedContexts).toEqual([ctx]);
+    expect(approvalState.observedContexts).toStrictEqual([ctx]);
     expect(approvalState.requestApproval).toHaveBeenCalledTimes(1);
   });
 

@@ -119,6 +119,12 @@ describe('buildTeamsAppPackage', () => {
     expect(raw).not.toContain('nanoclaw.invalid');
   });
 
+  it('enables file uploads in personal chats (supportsFiles: true)', () => {
+    // Teams hides the attach button in personal chats when this is false.
+    const manifest = JSON.parse(entries[0].data.toString('utf8'));
+    expect(manifest.bots[0].supportsFiles).toBe(true);
+  });
+
   it('emits real PNGs for both icons', () => {
     expect(entries[1].data.subarray(0, 8).equals(PNG_SIG)).toBe(true);
     expect(entries[2].data.subarray(0, 8).equals(PNG_SIG)).toBe(true);
