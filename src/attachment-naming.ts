@@ -82,7 +82,8 @@ export function mimeForFilename(filename: unknown): string | undefined {
   if (typeof filename !== 'string') return undefined;
   const dot = filename.lastIndexOf('.');
   if (dot < 0) return undefined;
-  return EXT_TO_MIME[filename.slice(dot + 1).toLowerCase()];
+  const ext = filename.slice(dot + 1).toLowerCase();
+  return Object.hasOwn(EXT_TO_MIME, ext) ? EXT_TO_MIME[ext] : undefined;
 }
 
 export function deriveAttachmentName(att: Record<string, unknown>): string {

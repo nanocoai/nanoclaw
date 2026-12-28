@@ -93,6 +93,7 @@ describe('mimeForFilename', () => {
     // a fact is what produced the Teams 400 in the first place.
     expect(mimeForFilename('archive.unknownext')).toBeUndefined();
     expect(mimeForFilename('no-extension')).toBeUndefined();
+    expect(mimeForFilename('report.constructor')).toBeUndefined();
     expect(mimeForFilename('')).toBeUndefined();
     expect(mimeForFilename(undefined)).toBeUndefined();
     expect(mimeForFilename(42)).toBeUndefined();
