@@ -41,16 +41,20 @@ vi.mock('./modules/cross-session-context/index.js', async () => {
     ),
   };
 });
-const typing = vi.hoisted(() => ({ starts: [] as string[], stops: [] as string[] }));
+const typing = vi.hoisted(() => ({ starts: [] as string[], stops: [] as string[], running: new Set<string>() }));
 vi.mock('./modules/typing/index.js', async () => {
   const actual = await vi.importActual<typeof import('./modules/typing/index.js')>('./modules/typing/index.js');
   return {
     ...actual,
     startTypingRefresh: vi.fn((sessionId: string) => {
       typing.starts.push(sessionId);
+      const started = !typing.running.has(sessionId);
+      typing.running.add(sessionId);
+      return started;
     }),
     stopTypingRefresh: vi.fn((sessionId: string) => {
       typing.stops.push(sessionId);
+      typing.running.delete(sessionId);
     }),
   };
 });
@@ -176,7 +180,13 @@ async function timelineRows(): Promise<Array<{ thread_id: string; text: string }
   );
 }
 
-async function inbound(id: string, threadId: string | null, text: string, isMention = true): Promise<void> {
+async function inbound(
+  id: string,
+  threadId: string | null,
+  text: string,
+  isMention = true,
+  timestamp = now(),
+): Promise<void> {
   await routeInbound({
     channelType: 'testchat',
     platformId: 'testchat:C1',
@@ -185,7 +195,7 @@ async function inbound(id: string, threadId: string | null, text: string, isMent
       id,
       kind: 'chat-sdk',
       content: JSON.stringify({ sender: 'Alex', senderId: 'U1', text }),
-      timestamp: now(),
+      timestamp,
       isMention,
       isGroup: false,
     },
@@ -198,6 +208,7 @@ beforeEach(async () => {
   await runMigrations(await initTestDb());
   typing.starts.length = 0;
   typing.stops.length = 0;
+  typing.running.clear();
   mailboxWrite.fails = false;
   backfill.started = 0;
 });
@@ -240,6 +251,21 @@ describe('a new thread and the backfill', () => {
     expect(await timelineRows()).toEqual([]);
   });
 
+  it('keeps the typing indicator of an earlier message when a later one cannot be written', async () => {
+    await activate();
+    await seedWiring({ sessionMode: 'per-thread' });
+    await routeThrough(inbound('m1', 'testchat:C1:171', 'hello there'));
+    const { getDb } = await import('./db/connection.js');
+    const [session] = await getDb().all<{ id: string }>("SELECT id FROM sessions WHERE thread_id = 'testchat:C1:171'");
+    typing.running.add(session!.id);
+    typing.stops.length = 0;
+    mailboxWrite.fails = true;
+
+    await routeThrough(inbound('m2', 'testchat:C1:171', 'and one more thing').catch(() => {}));
+
+    expect(typing.stops).toEqual([]);
+  });
+
   it("records the new session's first message as its root in the conversation timeline", async () => {
     await activate();
     await seedWiring({ sessionMode: 'per-thread' });
@@ -271,6 +297,19 @@ describe('a new thread and the backfill', () => {
       rows = await timelineRows();
     }
     expect(rows).toEqual([{ thread_id: 'testchat:C1:100', text: '@pete can you look at the build?' }]);
+  });
+
+  it("does not record a reply as the thread's root days after the message that opened it", async () => {
+    await activate();
+    await seedWiring({ isGroup: 1, engageMode: 'mention', engagePattern: null, ignoredMessagePolicy: 'accumulate' });
+    const fourDaysAgo = new Date(Date.now() - 4 * 24 * 60 * 60_000).toISOString();
+
+    await routeThrough(inbound('m1', 'testchat:C1:100', '@pete what is on the agenda?', true, fourDaysAgo));
+    await routeThrough(inbound('m2', 'testchat:C1:100', '@pete and who is coming?'));
+    await routeThrough(inbound('m3', 'testchat:C1:150', '@pete a new thread'));
+    // Long enough for an unawaited write of the reply to land.
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    expect(await timelineRows()).toEqual([{ thread_id: 'testchat:C1:150', text: '@pete a new thread' }]);
   });
 
   it("keeps a thread's first waking message as its root when later messages wake it again", async () => {

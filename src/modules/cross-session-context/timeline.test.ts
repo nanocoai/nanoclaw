@@ -13,9 +13,24 @@ import { ECHO_MAX_AGE_MS } from './config.js';
 import {
   readConversationTimeline,
   recordConversationRoot,
+  recordExistingSessionRoot,
   recordTopLevelPost,
   TIMELINE_TEXT_MAX_CHARS,
 } from './timeline.js';
+
+/** Each session's conversation root, or the error its mailbox gives. */
+const mailbox = vi.hoisted(() => ({
+  roots: new Map<string, { content: string; timestamp: string } | Error>(),
+  opened: [] as string[],
+}));
+vi.mock('../../session-manager.js', () => ({
+  withExistingMailboxSession: async (_g: string, sessionId: string, action: (m: unknown) => unknown) => {
+    mailbox.opened.push(sessionId);
+    const root = mailbox.roots.get(sessionId);
+    if (root instanceof Error) throw root;
+    return action({ getConversationRoot: () => root });
+  },
+}));
 
 const NOW = Date.parse('2026-11-20T18:00:00.000Z');
 const at = (minutesAgo: number) => new Date(NOW - minutesAgo * 60_000).toISOString();
@@ -51,11 +66,11 @@ const read = (ids: string[], since = LONG_AGO, limit = 12) =>
   readConversationTimeline('ag-1', 'mg-dm', ids, since, limit);
 
 beforeEach(async () => {
-  // The table is a day old at NOW, so the sessions here (made 100 minutes ago) are newer than it.
   vi.useFakeTimers({ toFake: ['Date'] });
-  vi.setSystemTime(NOW - 24 * 60 * 60_000);
-  await runMigrations(await initTestDb());
   vi.setSystemTime(NOW);
+  mailbox.roots.clear();
+  mailbox.opened.length = 0;
+  await runMigrations(await initTestDb());
 });
 
 afterEach(async () => {
@@ -115,20 +130,6 @@ describe('recording', () => {
     expect(await read(['a'])).toHaveLength(2);
   });
 
-  it("keeps a session's first root when a later message is offered as its root", async () => {
-    const a = session('a');
-    await root(a, chat('the first mention'), 10);
-    await root(a, chat('a later mention'), 5);
-    expect((await read(['a'])).map((r) => r.text)).toEqual(['the first mention']);
-  });
-
-  it('records no root for a session older than the table', async () => {
-    const old = { ...session('old'), created_at: at(2 * 24 * 60) };
-    await root(old, chat('a reply in a thread from before'));
-    await post(old, 'o1', 'its top-level post');
-    expect((await read(['old'])).map((r) => r.text)).toEqual(['its top-level post']);
-  });
-
   it('keeps at most the longest text the backfill writes', async () => {
     await post(session('a'), 'o1', 'x'.repeat(TIMELINE_TEXT_MAX_CHARS + 50));
     expect((await read(['a']))[0]!.text).toHaveLength(TIMELINE_TEXT_MAX_CHARS);
@@ -148,6 +149,42 @@ describe('recording', () => {
     await root(a, chat('from a wrong clock'), -(ECHO_MAX_AGE_MS / 60_000 + 24 * 60));
     const all = await getDb().all<{ text: string }>('SELECT text FROM conversation_timeline ORDER BY timestamp');
     expect(all.map((r) => r.text)).toEqual(['a minute ago', 'from a wrong clock']);
+  });
+});
+
+describe('the root of a session that already existed', () => {
+  it('is the message its mailbox says woke it first', async () => {
+    mailbox.roots.set('a', { content: chat('the first mention'), timestamp: at(10) });
+    await recordExistingSessionRoot(session('a'));
+    expect((await read(['a'])).map((r) => [r.text, r.sender, r.self])).toEqual([['the first mention', 'Alex', false]]);
+  });
+
+  it('is read from the mailbox only while none is recorded', async () => {
+    mailbox.roots.set('a', { content: chat('the first mention'), timestamp: at(10) });
+    await recordExistingSessionRoot(session('a'));
+    await recordExistingSessionRoot(session('a'));
+    expect(mailbox.opened).toEqual(['a']);
+  });
+
+  it('stays unrecorded once it is past the horizon', async () => {
+    mailbox.roots.set('a', { content: chat('days ago'), timestamp: at(ECHO_MAX_AGE_MS / 60_000 + 60) });
+    await recordExistingSessionRoot(session('a'));
+    expect(await getDb().all('SELECT id FROM conversation_timeline')).toEqual([]);
+  });
+
+  it('is none when the first waking message has no text', async () => {
+    mailbox.roots.set('a', { content: chat(''), timestamp: at(10) });
+    await recordExistingSessionRoot(session('a'));
+    expect(await read(['a'])).toEqual([]);
+  });
+
+  it('is recorded at the next wake after a mailbox read failed', async () => {
+    const a = session('a');
+    mailbox.roots.set('a', new Error('mailbox unavailable'));
+    await recordExistingSessionRoot(a);
+    mailbox.roots.set('a', { content: chat('the first mention'), timestamp: at(10) });
+    await recordExistingSessionRoot(a);
+    expect((await read(['a'])).map((r) => r.text)).toEqual(['the first mention']);
   });
 });
 

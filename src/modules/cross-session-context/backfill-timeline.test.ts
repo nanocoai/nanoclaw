@@ -57,7 +57,7 @@ function session(id: string, threadId: string, lastActive: string | null) {
     status: 'active' as const,
     container_status: 'stopped' as const,
     last_active: lastActive,
-    created_at: new Date().toISOString(),
+    created_at: '2026-01-01T00:00:00.000Z',
   };
 }
 

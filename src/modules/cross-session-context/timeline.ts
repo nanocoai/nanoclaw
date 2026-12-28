@@ -19,11 +19,9 @@
  */
 import { getDb } from '../../db/connection.js';
 import { log } from '../../log.js';
+import { withExistingMailboxSession } from '../../session-manager.js';
 import type { Session } from '../../types.js';
 import { ECHO_CHANNEL_TYPE, ECHO_MAX_AGE_MS } from './config.js';
-
-/** The migration that creates the table, by the name `schema_version` stores. */
-const TIMELINE_MIGRATION = 'conversation-timeline';
 
 /** The longest text kept for one row: the most the backfill writes for any row. */
 export const TIMELINE_TEXT_MAX_CHARS = 4000;
@@ -61,6 +59,8 @@ function parse(raw: string): Record<string, unknown> {
   }
 }
 
+const rootRowId = (session: Session): string => `${session.id}:root`;
+
 async function record(
   id: string,
   session: Session,
@@ -96,28 +96,33 @@ async function record(
   );
 }
 
-const recordingSince = new WeakMap<object, Promise<string | undefined>>();
-
-/** When this database began recording the timeline: the moment its table was created. */
-function timelineRecordedSince(): Promise<string | undefined> {
-  const db = getDb();
-  let since = recordingSince.get(db);
-  if (!since) {
-    since = db
-      .get<{ applied: string }>('SELECT applied FROM schema_version WHERE name = ?', TIMELINE_MIGRATION)
-      .then((row) => row?.applied);
-    recordingSince.set(db, since);
-  }
-  return since;
+/** Records a session's root unless it holds no user text. */
+async function recordRoot(
+  session: Session,
+  messagingGroupId: string,
+  message: { content: string; timestamp: string },
+): Promise<void> {
+  const c = parse(message.content);
+  const text = typeof c.text === 'string' ? c.text : '';
+  const sender = typeof c.sender === 'string' ? c.sender : undefined;
+  const senderId = typeof c.senderId === 'string' ? c.senderId : undefined;
+  if (!text || senderId === 'system' || sender === 'system' || text.startsWith('System instruction:')) return;
+  await record(rootRowId(session), session, messagingGroupId, {
+    timestamp: message.timestamp,
+    sender: sender ?? 'user',
+    senderId: senderId ?? '',
+    text,
+    self: false,
+    // A held message carries the platform's id as `id` (the chat library's serialized message).
+    platformMessageId: typeof c.id === 'string' ? c.id : undefined,
+  });
 }
 
 /**
- * A session's root: the first user message that woke it. Offered every waking
- * message, it keeps the first. The same rows the mailbox's conversation root
- * gave: a chat message on a real chat surface, never a Host-injected
- * instruction (the welcome hand-off is attributed to the owner, so it is
- * filtered by its shape too). A session older than the table records none:
- * its first waking message may have come before recording began. Never throws.
+ * A new session's root: the user message it was created for. The same rows the
+ * mailbox's conversation root gave: a chat message on a real chat surface,
+ * never a Host-injected instruction (the welcome hand-off is attributed to the
+ * owner, so it is filtered by its shape too). Never throws.
  */
 export async function recordConversationRoot(
   session: Session,
@@ -126,22 +131,30 @@ export async function recordConversationRoot(
   try {
     if (!session.messaging_group_id || !CHAT_KINDS.has(message.kind)) return;
     if (message.channelType === 'agent' || message.channelType === ECHO_CHANNEL_TYPE) return;
-    const c = parse(message.content);
-    const text = typeof c.text === 'string' ? c.text : '';
-    const sender = typeof c.sender === 'string' ? c.sender : undefined;
-    const senderId = typeof c.senderId === 'string' ? c.senderId : undefined;
-    if (!text || senderId === 'system' || sender === 'system' || text.startsWith('System instruction:')) return;
-    const since = await timelineRecordedSince();
-    if (since === undefined || Date.parse(session.created_at) < Date.parse(since)) return;
-    await record(`${session.id}:root`, session, session.messaging_group_id, {
-      timestamp: message.timestamp,
-      sender: sender ?? 'user',
-      senderId: senderId ?? '',
-      text,
-      self: false,
-      // A held message carries the platform's id as `id` (the chat library's serialized message).
-      platformMessageId: typeof c.id === 'string' ? c.id : undefined,
-    });
+    await recordRoot(session, session.messaging_group_id, message);
+    // eslint-disable-next-line no-catch-all/no-catch-all -- context only: the message is written either way
+  } catch (err) {
+    log.warn('Conversation timeline: root not recorded', { sessionId: session.id, err });
+  }
+}
+
+/**
+ * The root of a session that existed before the message now waking it: a
+ * session made by a message that did not wake it, or one with no recorded
+ * root. Its own mailbox says which message woke it first, so a later one is
+ * never taken for the root. The mailbox is read only while no root is
+ * recorded. Never throws.
+ */
+export async function recordExistingSessionRoot(session: Session): Promise<void> {
+  try {
+    if (!session.messaging_group_id) return;
+    if (await getDb().get('SELECT id FROM conversation_timeline WHERE id = ?', rootRowId(session))) return;
+    const root = await withExistingMailboxSession(session.agent_group_id, session.id, (mailbox) =>
+      mailbox.getConversationRoot(),
+    );
+    // Past the horizon it would never be read.
+    if (!root || Date.parse(root.timestamp) <= Date.now() - ECHO_MAX_AGE_MS) return;
+    await recordRoot(session, session.messaging_group_id, root);
     // eslint-disable-next-line no-catch-all/no-catch-all -- context only: the message is written either way
   } catch (err) {
     log.warn('Conversation timeline: root not recorded', { sessionId: session.id, err });

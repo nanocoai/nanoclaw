@@ -372,6 +372,31 @@ describe('messaging-groups CLI delete cascades dependent rows', () => {
       });
     });
 
+    it("deletes the chat's recorded timeline, a kept session's rows included", async () => {
+      await wire(MG, 'agent-shared');
+      await wire(OTHER, 'agent-shared');
+      await session(SHARED, null, now());
+      for (const mgId of [MG, OTHER]) {
+        await getDb().run(
+          `INSERT INTO conversation_timeline (id, agent_group_id, messaging_group_id, session_id, timestamp, sender, sender_id, text, self)
+           VALUES (?, ?, ?, ?, ?, 'shared', ?, 'a post', 1)`,
+          `${SHARED}:out:${mgId}`,
+          SHARED_AG,
+          mgId,
+          SHARED,
+          now(),
+          SHARED_AG,
+        );
+      }
+
+      const data = await deleteMg();
+
+      expect(data.kept_sessions.map((s) => s.id)).toEqual([SHARED]);
+      expect(await getDb().all('SELECT messaging_group_id FROM conversation_timeline')).toEqual([
+        { messaging_group_id: OTHER },
+      ]);
+    });
+
     it("moves it to the agent's other agent-shared chat, with its routing and its cards elsewhere", async () => {
       await wire(MG, 'agent-shared');
       await wire(OTHER, 'agent-shared');

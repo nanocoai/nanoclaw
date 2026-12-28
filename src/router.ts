@@ -30,7 +30,7 @@ import {
 } from './db/messaging-groups.js';
 import { findSessionForAgent } from './db/sessions.js';
 import { backfillSession, fanInboundMessage } from './modules/cross-session-context/index.js';
-import { recordConversationRoot } from './modules/cross-session-context/timeline.js';
+import { recordConversationRoot, recordExistingSessionRoot } from './modules/cross-session-context/timeline.js';
 import { gatherWakeContext, takeWriteTurn } from './wake-context.js';
 import { startTypingRefresh, stopTypingRefresh } from './modules/typing/index.js';
 import { log } from './log.js';
@@ -726,6 +726,7 @@ async function deliverToAgent(
   // In arrival order: a message waiting for wake context is not overtaken. The
   // finally releases the turn on every way out, so no exit holds the next message.
   const turn = takeWriteTurn(session.id);
+  let startedTyping = false;
   try {
     if (wake) {
       // Cross-session context backfill: a just-born or long-idle session is
@@ -737,7 +738,7 @@ async function deliverToAgent(
       // The person sees the agent is on it before any context is gathered.
       // The wake below starts it again: a second typing call to the platform,
       // which also restarts the refresher's grace window.
-      showTypingNow(session, event, effectiveThreadId, mg);
+      startedTyping = showTypingNow(session, event, effectiveThreadId, mg);
       await backfillSession(agentGroup, session, mg, { created });
       // The runner runs a command only when nothing comes before it.
       if (slashCommandName(commandText(event.message.content)) === null) {
@@ -757,8 +758,9 @@ async function deliverToAgent(
       trigger: wake,
     });
   } catch (err) {
-    // The agent never got the message, so the early typing indicator ends here.
-    if (wake) stopTypingRefresh(session.id);
+    // The agent never got the message, so an indicator this message started ends
+    // here. One that was already running belongs to an earlier message.
+    if (startedTyping) stopTypingRefresh(session.id);
     throw err;
   } finally {
     turn.release();
@@ -766,15 +768,18 @@ async function deliverToAgent(
 
   if (wake) {
     // A session's first waking message is its root in the conversation
-    // timeline, which the next new thread's backfill reads. The session may
-    // be older than this message: one that held only accumulated messages
-    // gets its root here. The timeline keeps the first and never throws.
-    void recordConversationRoot(session, {
-      kind: event.message.kind,
-      channelType: deliveryAddr.channelType,
-      content: event.message.content,
-      timestamp: event.message.timestamp,
-    });
+    // timeline, which the next new thread's backfill reads (never throws). A
+    // session made by a message that did not wake it gets its root here too.
+    if (created) {
+      void recordConversationRoot(session, {
+        kind: event.message.kind,
+        channelType: deliveryAddr.channelType,
+        content: event.message.content,
+        timestamp: event.message.timestamp,
+      });
+    } else {
+      void recordExistingSessionRoot(session);
+    }
   }
 
   if (wake && created) {
@@ -858,6 +863,6 @@ function messageIdForAgent(baseId: string | undefined, agentGroupId: string): st
 }
 
 /** The typing indicator for a message about to be written, through the instance that owns its chat. */
-function showTypingNow(s: Session, e: InboundEvent, threadId: string | null, mg: MessagingGroup): void {
-  startTypingRefresh(s.id, s.agent_group_id, e.channelType, e.platformId, threadId, mg.instance);
+function showTypingNow(s: Session, e: InboundEvent, threadId: string | null, mg: MessagingGroup): boolean {
+  return startTypingRefresh(s.id, s.agent_group_id, e.channelType, e.platformId, threadId, mg.instance);
 }

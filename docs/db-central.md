@@ -431,7 +431,7 @@ CREATE INDEX idx_conversation_timeline_session ON conversation_timeline(session_
 ```
 
 - No foreign keys: a session's rows are deleted where the session is deleted (`deleteSession`, group delete, messaging-group delete).
-- A session's root is written once: every waking message offers it and the first is kept. A session created before the table records no root.
+- A new session's root is the message it was created for. For a session that existed before the message now waking it, with no root recorded, the root is read from its own mailbox, so a later message is never recorded as the root.
 - Rows older than the backfill horizon (`ECHO_MAX_AGE_MS`, by the Host's clock) are never read, and are deleted when their conversation records its next row.
 - Access layer: `src/modules/cross-session-context/timeline.ts`
 - **Writers:** `src/router.ts` (roots), `src/delivery.ts` (top-level posts). **Reader:** `src/modules/cross-session-context/backfill.ts`.
