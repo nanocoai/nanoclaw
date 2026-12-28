@@ -10,14 +10,18 @@ on:
     paths:
       - .github/skill-pins/package.json
       - .github/workflows/channels-pins.yml
+      - package.json
       - scripts/channels-pins.ts
+      - scripts/skill-directives.ts
       - scripts/skill-pins.ts
   push:
     branches: [main]
     paths:
       - .github/skill-pins/package.json
       - .github/workflows/channels-pins.yml
+      - package.json
       - scripts/channels-pins.ts
+      - scripts/skill-directives.ts
       - scripts/skill-pins.ts
   schedule:
     - cron: '41 6 * * 1'
