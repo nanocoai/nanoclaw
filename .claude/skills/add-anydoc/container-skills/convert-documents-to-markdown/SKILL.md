@@ -15,8 +15,8 @@ input_path='/workspace/inbox/<message-id>/<document>'
 mkdir -p "/workspace/agent/converted"
 output_dir="$(mktemp -d "/workspace/agent/converted/anydoc.XXXXXX")"
 output_path="$output_dir/document.md"
-timeout 60s anydoc -o "$output_path" -- "$input_path"
-printf 'Converted document: %s\n' "$output_path"
+timeout 60s anydoc -o "$output_path" -- "$input_path" &&
+  printf 'Converted document: %s\n' "$output_path"
 ```
 
 For example, this assigns a filename containing both shell syntax and an apostrophe without executing it:
@@ -44,7 +44,7 @@ Prefer `-o` except for tiny inputs. Read only the relevant sections of large Mar
 
 ## Limits
 
-- Scanned and image-only PDF pages need OCR and are unsupported. If any page needs it, `anydoc` exits 3, names the pages and writes no output, even when the other pages have text. Tell the user which pages need OCR. Use the message-supplied local path for PDFs as well as office files.
+- Scanned and image-only PDF pages need OCR and are unsupported. If any page needs it, local conversion exits 3, names the pages and writes no output, even when the other pages have text. Tell the user which pages need OCR. Use the message-supplied local path for PDFs as well as office files.
 - Embedded images and objects may become alt text rather than visual content. Tell the user when missing visuals could change the answer.
 - Spreadsheet formatting can be lossy, including percentages and hidden rows. Treat Markdown as reading context, never as an authoritative workbook for financial or numeric calculations.
 - Untitled presentation slides can run together, nested tables can flatten, and fillable PDF fields may be omitted. Report the limitation; do not invent post-processing heuristics.

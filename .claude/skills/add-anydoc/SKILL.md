@@ -37,7 +37,7 @@ Install one pinned CLI and one focused container skill. Keep document conversion
 3. Inspect `container/cli-tools.json` for `@firecrawl/anydoc` before changing files:
    - No entry: continue.
    - Exactly one entry at `0.2.5`: leave it unchanged.
-   - Exactly one entry at `0.1.6`, the previous pin: change its `version` to `0.2.5` and change nothing else in the entry.
+   - Exactly one entry at `0.1.6`, the previous pin: continue. Install moves it to `0.2.5`.
    - A duplicate or any other version: stop and report the conflict.
 4. Check whether `container/skills/convert-documents-to-markdown/SKILL.md` and `src/anydoc-manifest.test.ts` already exist. Reapplying this skill overwrites only those dedicated files.
 5. If `data/v2.db` exists, inspect per-group image pins before changing files. Standard derived images can be rebuilt from the updated shared image. Stop and report any other pin because its owner must decide how to rebuild it:
@@ -85,6 +85,8 @@ If the manifest has no AnyDoc entry, append this exact object to its JSON array.
 ```json
 { "name": "@firecrawl/anydoc", "version": "0.2.5" }
 ```
+
+If the manifest has the `0.1.6` entry, change its `version` to `0.2.5` and change nothing else in the entry.
 
 ## Validate and build
 

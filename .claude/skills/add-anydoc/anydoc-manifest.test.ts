@@ -59,8 +59,12 @@ describe('the AnyDoc CLI integration', () => {
   it('moves an install on the previous pin to the current one on reapply', () => {
     expect(installer).toContain('Exactly one entry at `0.2.5`: leave it unchanged.');
     expect(installer).toContain(
-      'Exactly one entry at `0.1.6`, the previous pin: change its `version` to `0.2.5` and change nothing else in the entry.',
+      'Exactly one entry at `0.1.6`, the previous pin: continue. Install moves it to `0.2.5`.',
     );
+    const pinMove =
+      'If the manifest has the `0.1.6` entry, change its `version` to `0.2.5` and change nothing else in the entry.';
+    expect(installer).toContain(pinMove);
+    expect(installer.indexOf(pinMove)).toBeGreaterThan(installer.indexOf('## Install'));
     expect(installer).toContain('A duplicate or any other version: stop and report the conflict.');
   });
 
@@ -96,8 +100,17 @@ describe('the AnyDoc CLI integration', () => {
 
   it('keeps hosted OCR behind user authorization and explains exit 3', () => {
     const skill = readFileSync(skillPath, 'utf8');
-    expect(skill).toMatch(/without explicit user authorization\. That includes `anydoc --ocr hosted`/);
-    expect(skill).toContain('`anydoc` exits 3');
+    expect(skill).toContain(
+      'Do not upload a document to Firecrawl Parse or another service without explicit user authorization. That includes `anydoc --ocr hosted`, which sends the whole document.',
+    );
+    expect(skill).toContain(
+      'If any page needs it, local conversion exits 3, names the pages and writes no output, even when the other pages have text.',
+    );
+  });
+
+  it('prints the output path only after a successful conversion', () => {
+    const skill = readFileSync(skillPath, 'utf8');
+    expect(skill).toMatch(/"\$input_path" &&\n\s+printf 'Converted document:/);
   });
 
   it('keeps hostile attachment names out of shell expansion', () => {
