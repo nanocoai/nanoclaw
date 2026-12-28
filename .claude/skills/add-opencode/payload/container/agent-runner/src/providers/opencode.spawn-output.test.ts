@@ -111,13 +111,16 @@ describe('spawnOpencodeServer startup output', () => {
     await expect(started).resolves.toEqual({ url: 'http://127.0.0.1:4096', proc });
   });
 
-  it('stops reading output once the server is up', async () => {
-    const { proc, stdout, stderr } = fakeServer();
-    const started = spawnOpencodeServer({}, 1_000, () => proc);
+  it('stops reading output and cancels the deadline once the server is up', async () => {
+    const { proc, stdout, stderr, kills } = fakeServer();
+    const started = spawnOpencodeServer({}, 20, () => proc);
     stdout.emit('data', Buffer.from('opencode server listening on http://127.0.0.1:4096\n'));
     await expect(started).resolves.toEqual({ url: 'http://127.0.0.1:4096', proc });
     expect(stdout.listenerCount('data')).toBe(0);
     expect(stderr.listenerCount('data')).toBe(0);
+    // Past the deadline, a healthy server must still be alive.
+    await Bun.sleep(60);
+    expect(kills()).toBe(0);
     // The start path still locks the config folder, so the server cannot
     // install its plugin package there. Only the write bits are checked: the
     // other bits depend on the umask of the machine running the test.
