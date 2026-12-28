@@ -229,15 +229,39 @@ describe('parseTemplate', () => {
       expect(tpl.report.join('\n')).toMatch(/server "bad" skipped: extensions must be/);
     });
 
-    it('says when a plugin ships hooks, which do not run yet', () => {
+    const writeHooks = (hooks: unknown) =>
+      write(
+        'hooks.json',
+        JSON.stringify({ $schema: 'https://agent-plugins.org/schemas/1.1.0/hooks.schema.json', hooks }),
+      );
+
+    it('says when a plugin ships hooks, which do not run yet, and what is wrong with them', () => {
       writeManifest11();
       writeSkill('good');
-      write('hooks.json', '{}');
+      const guard = {
+        command: 'node',
+        args: ['${PLUGIN_ROOT}/hooks/guard.mjs', '${PLUGIN_ROOT}/plugin.json', './any'],
+      };
+      writeHooks({ Stop: [{ command: './hooks/check' }, { command: 'npm test' }], PreToolUse: [guard] });
 
       const tpl = parseTemplate(dir);
 
       expect(tpl.skills).toHaveLength(1);
-      expect(tpl.report).toEqual(['hooks.json: NanoClaw does not run plugin hooks yet; ignored']);
+      expect(tpl.report).toEqual([
+        'hooks.json: Stop hook 2 skipped: command must be a single token (no shell strings)',
+        'hooks.json: Stop hook needs "hooks/check", which is not in the plugin',
+        'hooks.json: PreToolUse hook needs "hooks/guard.mjs", which is not in the plugin',
+        'hooks.json: NanoClaw does not run plugin hooks yet; ignored',
+      ]);
+    });
+
+    it('keeps the rest of a plugin whose hooks.json can not be read', () => {
+      writeManifest11();
+      writeSkill('good');
+      fs.mkdirSync(path.join(dir, 'hooks.json'));
+      const tpl = parseTemplate(dir);
+      expect(tpl.skills).toHaveLength(1);
+      expect(tpl.report).toEqual([expect.stringMatching(/^hooks\.json: cannot be read .*no hooks will run$/)]);
     });
 
     it('keeps the 1.1.0 additions out of 1.0.0', () => {

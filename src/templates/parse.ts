@@ -14,6 +14,7 @@ import path from 'path';
 
 import type { McpServerConfig } from '../container-config.js';
 import { readNanoclawExtension } from './extension.js';
+import { readPluginHooks } from './hooks.js';
 import { parsePluginManifest, PLUGIN_MANIFEST_FILE } from './manifest.js';
 import { readPluginMcp } from './mcp.js';
 import { walkPluginDir } from './plugin-dir.js';
@@ -72,11 +73,12 @@ export function parseTemplate(dir: string): Template {
   const { skills, report: skillsReport } = readPluginSkills(dir);
   const { servers, report: mcpReport } = readPluginMcp(dir, manifest.spec);
   const extension = readNanoclawExtension(dir, manifest.extensions);
+  const hooks = readPluginHooks(dir, manifest.spec);
   // The spec lets a client support a version without running its hooks.
   const hooksReport =
-    manifest.spec.hooks && fs.existsSync(path.join(dir, 'hooks.json'))
-      ? ['hooks.json: NanoClaw does not run plugin hooks yet; ignored']
-      : [];
+    Object.keys(hooks.handlers).length > 0
+      ? [...hooks.report, 'hooks.json: NanoClaw does not run plugin hooks yet; ignored']
+      : hooks.report;
 
   return {
     name: manifest.name,

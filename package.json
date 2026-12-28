@@ -17,6 +17,8 @@
     "mailbox-model:check": "cmp src/mailbox/model.ts container/agent-runner/src/mailbox/model.generated.ts",
     "slash-command:generate": "cp src/slash-command.ts container/agent-runner/src/slash-command.generated.ts",
     "slash-command:check": "cmp src/slash-command.ts container/agent-runner/src/slash-command.generated.ts",
+    "plugin-hooks:generate": "cp src/plugin-hooks-config.ts container/agent-runner/src/plugin-hooks-config.generated.ts",
+    "plugin-hooks:check": "cmp src/plugin-hooks-config.ts container/agent-runner/src/plugin-hooks-config.generated.ts",
     "format": "prettier --write \"src/**/*.ts\"",
     "format:fix": "prettier --write \"src/**/*.ts\"",
     "format:check": "prettier --check \"src/**/*.ts\"",

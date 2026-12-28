@@ -18,22 +18,20 @@ export interface PluginSpec {
   strictExtensions: boolean;
   /** An mcp.json server may carry `extensions`. */
   serverExtensions: boolean;
-  /** The version defines hooks.json. */
-  hooks: boolean;
 }
 
 /**
  * Every version NanoClaw accepts. Add a row only once the reader implements that
  * version's rules: the spec has clients refuse versions they don't recognize.
+ * Which versions have hooks is in plugin-hooks-config.ts, which the runner shares.
  */
 const PLUGIN_SPECS: PluginSpec[] = [
-  { version: '1.0.0', extraFields: [], strictExtensions: false, serverExtensions: false, hooks: false },
+  { version: '1.0.0', extraFields: [], strictExtensions: false, serverExtensions: false },
   {
     version: '1.1.0',
     extraFields: ['displayName', 'privacyPolicyUrl', 'termsOfServiceUrl'],
     strictExtensions: true,
     serverExtensions: true,
-    hooks: true,
   },
 ];
 
