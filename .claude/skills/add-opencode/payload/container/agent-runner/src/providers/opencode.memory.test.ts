@@ -76,7 +76,7 @@ describe('runMemorySessionHook', () => {
   });
 
   it('injects the command output verbatim — truncation belongs to the shared renderer', async () => {
-    // Far past the shared renderer's 16k-per-file budget: whatever the command
+    // Far past the shared renderer's budget: whatever the command
     // decided to print is what gets injected, uncut, so the caps live in one
     // place instead of being re-implemented (and double-applied) here.
     const big = 'x'.repeat(40_000);

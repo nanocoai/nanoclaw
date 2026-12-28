@@ -16,12 +16,14 @@ registerProviderHostContract('cursor', {
     fileName: 'AGENTS.md',
     containerPath: '/workspace/agent/AGENTS.md',
     mountClass: 'allowlisted-extra',
+    // The SDK keeps only the first 100 KB of a rule file (@cursor/sdk 1.6.1).
+    // Declaring the cap lets core drop whole sections instead.
+    maxBytes: 100 * 1024,
     // Instruction prose is core-owned canon; Cursor declares only the facts
-    // rendered into it. Cursor publishes no hard project-document byte cap,
-    // so no maxBytes: the document is never truncated for it.
+    // rendered into it.
     instructions: {
       // Files Cursor's local rules service auto-loads from the workspace root
-      // alongside AGENTS.md (@cursor/sdk 1.0.28, LocalCursorRulesService), so
+      // alongside AGENTS.md (@cursor/sdk 1.6.1, LocalCursorRulesService), so
       // memory must never be written into them.
       nativeOverrideFiles: ['.cursorrules', 'CLAUDE.md', 'CLAUDE.local.md'],
       nativeSkills: {

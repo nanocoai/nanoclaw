@@ -51,10 +51,53 @@ the group runs, so every provider gets the same behavior. For Claude it is
 wired through the Agent SDK; other providers wire it through their own
 session-start mechanism.
 
-Only those two files are injected, and each is capped at 16k characters (a
-truncation notice tells the agent to slim the file). For anything deeper, the
-agent follows links from the index and reads the files directly. This keeps
-the always-loaded footprint small no matter how large memory grows.
+Only those two files are injected, under minimal Markdown headings, sharing one
+budget. The default is 9,800 characters, because Claude Code replaces a hook
+output over 10,000 with a short preview and most of both files would be lost.
+While both files fit together, neither is cut. When they do not, `index.md` gets
+at least 55% of the budget (more if `definition.md` is small) and
+`definition.md` gets the rest. A cut file opens with a notice that says why and
+where to read it in full.
+
+A provider whose CLI takes more declares `memoryBudgetChars` in its runtime
+contract. Codex, OpenCode and Cursor declare 32,000.
+
+Anything that is not a regular file shows as unavailable in the injected section
+and does not count toward the size.
+
+For anything deeper, the agent follows links from the index and reads the files
+directly. This keeps the always-loaded footprint small no matter how large
+memory grows.
+
+## When a file outgrows its budget
+
+| Files | Budget |
+|-------|--------|
+| `memory/index.md` + `memory/system/definition.md` | the provider's memory budget |
+| `instructions.prepend.md` | 12,000 characters |
+
+After every answer the runner looks at the sizes. If a budget is exceeded, it
+creates a one-off [scheduled task](scheduled-tasks.md) that asks the agent to
+look after the file. The task runs in a session of its own, so no chat waits for
+it, and it sends nothing unless the agent has something to ask.
+
+- **Memory** (`tidy-memory`). The agent moves detail into linked files and keeps
+  every rule in Core Memory. Anything it would have to drop stays in place until
+  the person who manages it agrees.
+- **`instructions.prepend.md`** (`review-instructions`). This file is never cut.
+  The agent moves out misplaced facts and exact repeats, and suggests anything
+  else to the person who manages it.
+
+All sessions of an agent share these files, so only one of them creates the task.
+While memory stays over its budget it comes back once a day. The instructions
+review waits until memory fits, then comes back once a week. The records are in
+`/workspace/agent/.upkeep/`, and one is cleared when its files fit again. The
+prompt asks the agent to read a file again right before editing it, but nothing
+locks the file against a chat that is saving at the same moment. An agent without `ncl` access (`cli_scope: disabled`)
+cannot create the task; it still sees the notice on a cut file.
+
+The code is `upkeep.ts` and `context-files.ts` in
+`container/agent-runner/src/memory/`.
 
 ## Portable format (OKF)
 
@@ -98,4 +141,5 @@ them, and migration preserves their contents.
 - The default templates live at
   `container/agent-runner/src/memory/templates/`, mirroring the generated
   memory tree. NanoClaw copies a template only when that memory file is missing.
-  It never overwrites an existing memory file.
+  It never overwrites an existing memory file, so groups created with an older,
+  longer `definition.md` keep it.

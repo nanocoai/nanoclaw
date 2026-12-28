@@ -33,7 +33,7 @@ import { execSync } from 'node:child_process';
 
 const roots: string[] = [];
 const skill = path.join('.claude', 'skills', 'add-opencode');
-function root(seam = 1, credentialSeam = 1) {
+function root(seam = 1, credentialSeam = 1, runtimeContract = 'memoryBudgetChars?: number;') {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'opencode-setup-install-'));
   roots.push(root);
   fs.cpSync(path.join(process.cwd(), skill), path.join(root, skill), { recursive: true });
@@ -50,6 +50,10 @@ function root(seam = 1, credentialSeam = 1) {
   fs.writeFileSync(
     path.join(root, 'src/provider-contracts/registry.ts'),
     `export const PROVIDER_HOST_CONTRACT_SEAM_VERSION = ${seam};\n`,
+  );
+  fs.writeFileSync(
+    path.join(root, 'container/agent-runner/src/provider-contracts/registry.ts'),
+    `export interface ProviderRuntimeContract { ${runtimeContract} }\n`,
   );
   fs.mkdirSync(path.join(root, 'setup/gateways'), { recursive: true });
   fs.writeFileSync(
@@ -82,8 +86,11 @@ afterEach(() => {
 });
 
 describe('OpenCode setup installation and refresh', () => {
-  it('refuses a core without credential connections before changing its payload or dependencies', async () => {
-    const directory = root(1, 0);
+  it.each([
+    ['credential connections', () => root(1, 0)],
+    ['a runtime memory budget', () => root(1, 1, '')],
+  ])('refuses a core without %s before changing its payload or dependencies', async (_missing, oldCore) => {
+    const directory = oldCore();
     const before = tree(directory);
     const result = await applyProviderSkill(skill, directory);
     expect(result.blockers.length).toBeGreaterThan(0);
@@ -99,7 +106,7 @@ describe('OpenCode setup installation and refresh', () => {
     await applyProviderSkill(skill, directory);
     fs.writeFileSync(
       path.join(directory, 'container/agent-runner/package.json'),
-      '{"dependencies":{"@opencode-ai/sdk":"1.18.25"}}',
+      '{"dependencies":{"@opencode-ai/sdk":"1.19.6"}}',
     );
     const before = tree(directory);
     fixture.commands.length = 0;
@@ -175,7 +182,7 @@ describe('OpenCode setup installation and refresh', () => {
     );
     expect(
       fixture.commands.some((command) =>
-        /pnpm --package=bun@1\.4\.0 dlx bun add @opencode-ai\/sdk@1\.18\.25/.test(command),
+        /pnpm --package=bun@1\.4\.0 dlx bun add @opencode-ai\/sdk@1\.19\.6/.test(command),
       ),
     ).toBe(true);
     expect(
@@ -198,9 +205,9 @@ describe('OpenCode setup installation and refresh', () => {
     expect(result.changed).toBe(true);
     expect(fs.readFileSync(path.join(directory, 'scripts/opencode-auth.ts'), 'utf8')).toContain('runOpenCodeSetupAuth');
     expect(JSON.parse(fs.readFileSync(path.join(directory, 'container/cli-tools.json'), 'utf8'))).toEqual([
-      { name: 'opencode-ai', version: '1.18.25', onlyBuilt: true },
+      { name: 'opencode-ai', version: '1.19.6', onlyBuilt: true },
     ]);
-    expect(fixture.commands.filter((command) => command.includes('bun add @opencode-ai/sdk@1.18.25'))).toHaveLength(2);
+    expect(fixture.commands.filter((command) => command.includes('bun add @opencode-ai/sdk@1.19.6'))).toHaveLength(2);
     expect(
       fs.readFileSync(path.join(directory, 'setup/providers/index.ts'), 'utf8').match(/import '.\/opencode.js'/g),
     ).toHaveLength(1);

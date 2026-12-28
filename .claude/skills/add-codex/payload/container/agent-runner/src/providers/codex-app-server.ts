@@ -339,6 +339,9 @@ export async function startCodexTurn(server: AppServer, params: TurnParams): Pro
   return turnId;
 }
 
+/** The server answered a steer with an error: the input did not reach the turn. */
+export class CodexSteerRejectedError extends Error {}
+
 export async function steerCodexTurn(
   server: AppServer,
   threadId: string,
@@ -350,7 +353,7 @@ export async function steerCodexTurn(
     expectedTurnId: turnId,
     input: [{ type: 'text', text: inputText, text_elements: [] }],
   });
-  if (resp.error) throw new Error(`turn/steer failed: ${resp.error.message}`);
+  if (resp.error) throw new CodexSteerRejectedError(`turn/steer failed: ${resp.error.message}`);
 }
 
 export async function interruptCodexTurn(server: AppServer, threadId: string, turnId: string): Promise<void> {
@@ -460,7 +463,7 @@ export function codexInferenceSection(input: {
   speed?: string;
 }): CodexConfigPlan['inference'] {
   return {
-    model: input.model,
+    model: input.model || undefined,
     effort: normalizeCodexEffort(input.effort),
     fastMode: input.speed === 'fast' || undefined,
   };
@@ -577,7 +580,9 @@ export function reconcileCodexHooksJson(
     .filter((entry) => entry !== undefined);
   nextSessionStart.push({
     matcher: memorySessionHook.sources.join('|'),
-    hooks: [{ type: 'command', command: memorySessionHook.command, timeout: 10 }],
+    // Codex shortens hook output over 2,500 tokens by default. 0 lifts that: the
+    // memory renderer already keeps to the contract's memoryBudgetChars.
+    hooks: [{ type: 'command', command: memorySessionHook.command, timeout: 10, additionalContextLimit: 0 }],
   });
   hooks.SessionStart = nextSessionStart;
   return JSON.stringify(hooksConfig, null, 2) + '\n';
@@ -608,8 +613,11 @@ function arrayProperty(parent: Record<string, unknown>, key: string): unknown[] 
 function removeNanoClawMemoryHooks(value: unknown, commands: ReadonlySet<string>): unknown {
   if (!isRecord(value) || !Array.isArray(value.hooks)) return value;
   const remaining = value.hooks.filter((hook) => {
-    if (!isRecord(hook)) return true;
-    return typeof hook.command !== 'string' || !commands.has(hook.command);
+    if (!isRecord(hook) || typeof hook.command !== 'string') return true;
+    // Arguments may follow the command, and an entry written with an older
+    // memory budget is still ours to replace.
+    const command = hook.command;
+    return ![...commands].some((ours) => command === ours || command.startsWith(`${ours} `));
   });
   return remaining.length > 0 ? { ...value, hooks: remaining } : undefined;
 }

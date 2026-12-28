@@ -31,6 +31,7 @@ import {
   offerOpenCodeFailureAssist,
   runHostOpenCode,
   OPENCODE_HOST_INSTALL_VERSION,
+  OPENCODE_HOST_MIN_VERSION,
 } from './opencode-host.js';
 
 let root: string;
@@ -88,6 +89,17 @@ describe('native host OpenCode lifecycle', () => {
     expect(fs.readFileSync(config, 'utf8')).toBe('{"model":"user/chosen-model"}');
     expect(edge.spawn).not.toHaveBeenCalled();
     expect(edge.confirm).not.toHaveBeenCalled();
+  });
+
+  it('accepts the oldest supported CLI and installs the pinned one', () => {
+    expect(OPENCODE_HOST_INSTALL_VERSION).toBe('1.19.6');
+    const binary = path.join(root, 'bin/opencode');
+    touch(binary);
+    edge.spawnSync.mockImplementation((_binary: string, args: string[]) => ({
+      status: 0,
+      stdout: args[0] === '--help' ? '      --prompt        prompt to use [string]' : OPENCODE_HOST_MIN_VERSION,
+    }));
+    expect(findHostOpenCode(root)).toEqual({ binary, version: OPENCODE_HOST_MIN_VERSION });
   });
 
   it('rejects an old CLI and one without the maintenance prompt option', () => {

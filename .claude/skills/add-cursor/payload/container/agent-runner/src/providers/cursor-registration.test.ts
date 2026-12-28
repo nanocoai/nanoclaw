@@ -31,7 +31,7 @@ describe('cursor provider registration', () => {
     const pkg = JSON.parse(fs.readFileSync(path.join(import.meta.dir, '../../package.json'), 'utf-8')) as {
       dependencies?: Record<string, string>;
     };
-    expect(pkg.dependencies?.['@cursor/sdk']).toBe('1.0.28');
+    expect(pkg.dependencies?.['@cursor/sdk']).toBe('1.6.1');
 
     const manifestPath = path.join(import.meta.dir, '../../../cli-tools.json');
     if (fs.existsSync(manifestPath)) {

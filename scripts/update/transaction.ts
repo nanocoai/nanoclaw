@@ -1,13 +1,14 @@
 import { createHash, randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import type { GatewayCatalogEntry } from '../../setup/gateways/catalog.js';
 import { getInstallSlug } from '../../src/install-slug.js';
 import { pinnedBunVersion } from '../provider-contract-verifier.js';
 import { refreshInstalledSkills, type SkillsRefreshReport } from '../update-skills.js';
 import { stampChannel, type UpdateChannel } from './channel.js';
+import { claimCutoverLock } from './cutover-lock.js';
 import { assertLockfilesUnmarked, lockfileNote, resolveLockfileConflicts } from './lockfiles.js';
 import {
   createCommandRunner,
@@ -65,13 +66,33 @@ export interface UpdateState {
   requirements: UpdateRequirement[];
   skillRefresh?: SkillsRefreshReport;
   service?: ServiceHandle;
+  /** Set before cutover stops the service; cleared once a failed attempt has put things back. */
+  serviceStopped?: boolean;
   snapshot?: SnapshotEntry[];
+  /**
+   * The service has run since `snapshot` was taken, so restoring it would
+   * replace newer data (#4605). Set when a rollback starts the old service
+   * again, or a cutover finds it running; cleared by the next snapshot.
+   */
+  snapshotStale?: boolean;
+  /** Startup evidence captured when rollback hands control back to the operator. */
+  rollbackDataStamp?: string;
   validation?: string[];
+  /** Snapshot size against free space, measured at the end of validate. Dropped when cutover starts its own checks. */
+  snapshotSpace?: SnapshotSpaceReport;
   gatewaySelection?: string;
   lastError?: string;
   createdAt: string;
   completedAt?: string;
   stageCleanedAt?: string;
+}
+
+export interface SnapshotSpaceReport {
+  fits: boolean;
+  /** Snapshot plus the 256 MiB spare; absent when it could not be measured. */
+  neededBytes?: number;
+  freeBytes?: number;
+  summary: string;
 }
 
 export interface PruneReport {
@@ -208,9 +229,20 @@ export function loadState(projectRoot: string, id: string): UpdateState {
 }
 
 function currentBranch(runtime: UpdateRuntime, root: string): string {
-  const branch = git(runtime, root, ['symbolic-ref', '--quiet', '--short', 'HEAD']);
-  if (!branch) throw new Error('Update requires a named branch, not detached HEAD');
-  return branch;
+  // Empty on a detached HEAD, where `symbolic-ref --quiet` exits 1 and threw a raw "Command failed".
+  const branch = git(runtime, root, ['branch', '--show-current']);
+  if (branch) return branch;
+  const tag = tryGit(runtime, root, ['describe', '--tags', '--exact-match', 'HEAD']);
+  const at =
+    tag.ok && tag.stdout ? `tag ${tag.stdout}` : `commit ${git(runtime, root, ['rev-parse', '--short=8', 'HEAD'])}`;
+  throw new Error(
+    `Update needs a branch, but HEAD is detached at ${at}. Make a branch here with a name that is not taken yet, then run the update again. For example: git switch -c nanoclaw`,
+  );
+}
+
+/** Refuse a detached HEAD before channel resolution fetches refs or reports an ahead-of-release install. */
+export function assertOnBranch(projectRoot: string, runtime = createUpdateRuntime()): void {
+  currentBranch(runtime, projectRoot);
 }
 
 function assertClean(runtime: UpdateRuntime, root: string, what = 'Working tree'): void {
@@ -327,7 +359,10 @@ export function prepareUpdate(options: PrepareOptions, runtime = createUpdateRun
 
   fs.mkdirSync(transactionRoot, { recursive: true });
   git(runtime, projectRoot, ['branch', backupBranch, originalHead]);
-  git(runtime, projectRoot, ['tag', backupTag, originalHead]);
+  // tag.gpgSign=true in the user's git config would take the signed-annotated
+  // path, which demands a tag message and dies headless. The backup is only a
+  // lightweight ref, so force that explicitly.
+  git(runtime, projectRoot, ['-c', 'tag.gpgSign=false', 'tag', backupTag, originalHead]);
   git(runtime, projectRoot, ['worktree', 'add', '-b', stageBranch, stageRoot, originalHead]);
 
   const state: UpdateState = {
@@ -563,6 +598,7 @@ export async function validateUpdate(
     }
 
     state.validation = checks;
+    state.snapshotSpace = reportSnapshotSpace(state);
     state.phase = 'validated';
     state.lastError = undefined;
     saveState(state);
@@ -612,6 +648,131 @@ function copyEntry(source: string, destination: string, dereferenceRoot = false)
   // Sockets and other ephemeral special files are intentionally omitted.
 }
 
+// Removes what an interrupted snapshot left next to `snapshot/`. Safe while
+// NanoClaw still runs: restores only ever read `snapshot/` itself.
+function clearSnapshotLeftovers(snapshotRoot: string): void {
+  const supersededRoot = `${snapshotRoot}.prev`;
+  fs.rmSync(`${snapshotRoot}.new`, { recursive: true, force: true });
+  // Self-heal the rename window: a crash between the two renames leaves
+  // `snapshot/` absent with the complete prior copy still in `.prev` — put it
+  // back rather than deleting the only complete copy on disk.
+  if (!fs.existsSync(snapshotRoot) && fs.existsSync(supersededRoot)) {
+    fs.renameSync(supersededRoot, snapshotRoot);
+  }
+  fs.rmSync(supersededRoot, { recursive: true, force: true });
+}
+
+const SNAPSHOT_RESERVE_BYTES = 256 * 1024 * 1024;
+// The controller running now: a live checkout older than v2.3.0 has no prune.
+// From import.meta.url, the only import.meta field older installs' tsx is known to set.
+const CONTROLLER_SCRIPT = fileURLToPath(new URL('../update-nanoclaw.ts', import.meta.url));
+
+// Rounds up by default, so freeing the printed amount is always enough.
+function formatBytes(bytes: number, round: (value: number) => number = Math.ceil): string {
+  const gib = bytes / 1024 ** 3;
+  return gib >= 1 ? `${(round(gib * 10) / 10).toFixed(1)} GiB` : `${round(bytes / 1024 ** 2)} MiB`;
+}
+
+interface SnapshotSpace {
+  snapshotBytes: number;
+  neededBytes: number;
+  freeBytes: number;
+}
+
+// One measure for every caller: validate reports it, cutover checks it before
+// it stops anything (#4478), and createSnapshot checks it again after the drain.
+function measureSnapshotSpace(state: UpdateState): SnapshotSpace {
+  const snapshotBytes = MUTABLE_PATHS.reduce(
+    (total, relativePath) => total + entrySize(path.join(state.projectRoot, relativePath), true),
+    0,
+  );
+  const disk = fs.statfsSync(state.transactionRoot);
+  return {
+    snapshotBytes,
+    neededBytes: snapshotBytes + SNAPSHOT_RESERVE_BYTES,
+    freeBytes: Number(disk.bavail) * Number(disk.bsize),
+  };
+}
+
+// A shortfall rounds need up and free space down, so freeing the difference is
+// always enough. A fit rounds both the same way, so equal sizes print equal and
+// the message never shows less free space than it needs.
+function describeSnapshotSpace(state: UpdateState, space: SnapshotSpace): string {
+  const freeRound = space.freeBytes >= space.neededBytes ? Math.ceil : Math.floor;
+  return (
+    `need ${formatBytes(space.neededBytes)} (${formatBytes(space.snapshotBytes)} of mutable state ` +
+    `plus ${formatBytes(SNAPSHOT_RESERVE_BYTES)} spare), have ${formatBytes(space.freeBytes, freeRound)} free in ${state.transactionRoot}`
+  );
+}
+
+// CONTROLLER_SCRIPT sits in a temp dir, and validate saves this text in
+// state.json, so the command can outlive the path it names.
+function snapshotSpaceShortfall(state: UpdateState, space: SnapshotSpace): string {
+  return (
+    `Not enough free space for mutable-state snapshot: ${describeSnapshotSpace(state, space)}. ` +
+    `Free at least ${formatBytes(space.neededBytes - space.freeBytes)} more, then run cutover. ` +
+    'To list the older finished updates that prune would remove, with their snapshots and backup refs, run this ' +
+    '(its controller path is temporary: after a reboot, recreate the controller first): ' +
+    `cd ${shellQuote(state.projectRoot)} && pnpm exec tsx ${shellQuote(CONTROLLER_SCRIPT)} prune --id ${state.id} --dry-run`
+  );
+}
+
+function assertSnapshotFits(state: UpdateState): void {
+  let space: SnapshotSpace;
+  try {
+    space = measureSnapshotSpace(state);
+  } catch (err) {
+    // A bare EACCES or EIO does not say which step of cutover hit it.
+    throw Object.assign(new Error(`Could not measure the mutable-state snapshot: ${errorText(err)}`, { cause: err }), {
+      code: (err as NodeJS.ErrnoException).code,
+    });
+  }
+  if (space.freeBytes < space.neededBytes) throw new Error(snapshotSpaceShortfall(state, space));
+}
+
+// What clearSnapshotLeftovers would free: `.new`, and `.prev` once `snapshot/` exists.
+function snapshotLeftoverBytes(snapshotRoot: string): number {
+  const superseded = fs.existsSync(snapshotRoot) ? entrySize(`${snapshotRoot}.prev`, false, allocatedBytes) : 0;
+  return entrySize(`${snapshotRoot}.new`, false, allocatedBytes) + superseded;
+}
+
+// Blocks on disk, not logical size: deleting a sparse file frees less than its
+// size, and deleting one name of a hard-linked file frees nothing.
+function allocatedBytes(stat: fs.Stats): number {
+  return stat.nlink === 1 ? stat.blocks * 512 : 0;
+}
+
+// For the operator before they agree to cutover. Never fails validation:
+// cutover runs the real check, before it stops anything. A crashed copy is
+// counted as free, since cutover clears it first, but never deleted here: a
+// cutover of this id may be building it.
+function reportSnapshotSpace(state: UpdateState): SnapshotSpaceReport {
+  try {
+    const leftover = snapshotLeftoverBytes(path.join(state.transactionRoot, 'snapshot'));
+    const space = measureSnapshotSpace(state);
+    space.freeBytes += leftover;
+    const fits = space.freeBytes >= space.neededBytes;
+    const note =
+      leftover > 0
+        ? `Free space counts ${formatBytes(leftover, Math.floor)} a failed copy holds; cutover removes it first. `
+        : '';
+    return {
+      fits,
+      neededBytes: space.neededBytes,
+      freeBytes: space.freeBytes,
+      // The shortfall ends with a command, so nothing may follow it.
+      summary: fits
+        ? `Snapshot fits (validate's estimate; cutover checks again): ${describeSnapshotSpace(state, space)}. ${note}`.trimEnd()
+        : `${note}Cutover will refuse before it stops anything. ${snapshotSpaceShortfall(state, space)}`,
+    };
+  } catch (err) {
+    return {
+      fits: false,
+      summary: `Could not measure the snapshot: ${errorText(err)}. Cutover runs the same check before it stops anything.`,
+    };
+  }
+}
+
 function createSnapshot(state: UpdateState): SnapshotEntry[] {
   const snapshotRoot = path.join(state.transactionRoot, 'snapshot');
   // Complete-or-old BY CONSTRUCTION: the copy builds into `snapshot.new` and
@@ -626,27 +787,10 @@ function createSnapshot(state: UpdateState): SnapshotEntry[] {
   // git pack files are 0444 — so copy-in-place died with EACCES.)
   const buildRoot = `${snapshotRoot}.new`;
   const supersededRoot = `${snapshotRoot}.prev`;
-  fs.rmSync(buildRoot, { recursive: true, force: true });
-  // Self-heal the rename window: a crash between the two renames leaves
-  // `snapshot/` absent with the complete prior copy still in `.prev` — put it
-  // back rather than deleting the only complete copy on disk.
-  if (!fs.existsSync(snapshotRoot) && fs.existsSync(supersededRoot)) {
-    fs.renameSync(supersededRoot, snapshotRoot);
-  }
-  fs.rmSync(supersededRoot, { recursive: true, force: true });
+  clearSnapshotLeftovers(snapshotRoot);
+  // Checked again here, after the drain: state can grow after the pre-stop check.
+  assertSnapshotFits(state);
   fs.mkdirSync(buildRoot, { recursive: true, mode: 0o700 });
-  const bytesNeeded = MUTABLE_PATHS.reduce((total, relativePath) => {
-    const source = path.join(state.projectRoot, relativePath);
-    return total + (lstatIfExists(source) ? entrySize(source, true) : 0);
-  }, 0);
-  const disk = fs.statfsSync(buildRoot);
-  const bytesAvailable = Number(disk.bavail) * Number(disk.bsize);
-  const reserve = 256 * 1024 * 1024;
-  if (bytesAvailable < bytesNeeded + reserve) {
-    throw new Error(
-      `Not enough free space for mutable-state snapshot: need ${bytesNeeded + reserve}, have ${bytesAvailable}`,
-    );
-  }
   const entries = MUTABLE_PATHS.map((relativePath) => {
     const source = path.join(state.projectRoot, relativePath);
     const sourceStat = lstatIfExists(source);
@@ -661,12 +805,27 @@ function createSnapshot(state: UpdateState): SnapshotEntry[] {
   return entries;
 }
 
-function entrySize(source: string, dereferenceRoot = false): number {
-  const linkStat = fs.lstatSync(source);
-  const stat = dereferenceRoot && linkStat.isSymbolicLink() ? fs.statSync(source) : linkStat;
-  if (stat.isFile()) return stat.size;
-  if (!stat.isDirectory()) return 0;
-  return fs.readdirSync(source).reduce((total, entry) => total + entrySize(path.join(source, entry)), 0);
+// The pre-stop space check walks state that live agents still write, so a
+// file (a SQLite journal, say) can vanish, or a directory become a file,
+// mid-walk. Such an entry counts as zero.
+function entrySize(
+  source: string,
+  dereferenceRoot = false,
+  sizeOf: (stat: fs.Stats) => number = (stat) => stat.size,
+): number {
+  try {
+    const linkStat = fs.lstatSync(source);
+    const stat = dereferenceRoot && linkStat.isSymbolicLink() ? fs.statSync(source) : linkStat;
+    if (stat.isFile()) return sizeOf(stat);
+    if (!stat.isDirectory()) return 0;
+    return fs
+      .readdirSync(source)
+      .reduce((total, entry) => total + entrySize(path.join(source, entry), false, sizeOf), 0);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code === 'ENOENT' || code === 'ENOTDIR') return 0;
+    throw err;
+  }
 }
 
 // Every reason a restore cannot proceed, checked without touching live state.
@@ -932,8 +1091,65 @@ function manualRecovery(err: unknown, restored: boolean, state: UpdateState, run
   ].join('\n');
 }
 
+// The startup breaker predates the updater. Hosts write it before opening the DB.
+// Clean shutdown removes it, but the directory change survives. Also check the
+// file itself for a crash after overwriting an existing breaker. Other changes
+// to directory entries conservatively invalidate the snapshot too.
+function rollbackDataStamp(root: string): string | undefined {
+  try {
+    const data = path.join(root, 'data');
+    return [data, path.join(data, 'circuit-breaker.json')]
+      .map((file) => {
+        const stat = fs.statSync(file, { bigint: true, throwIfNoEntry: false });
+        return stat ? `${stat.dev}:${stat.ino}:${stat.ctimeNs}:${stat.size}` : 'absent';
+      })
+      .join('/');
+  } catch {
+    // An unreadable directory cannot establish that the service stayed down.
+    return undefined;
+  }
+}
+
+function recordStoppedRollback(state: UpdateState): void {
+  state.rollbackDataStamp = rollbackDataStamp(state.projectRoot);
+  if (!state.rollbackDataStamp) state.snapshotStale = true;
+}
+
+function rollbackDataChanged(state: UpdateState): boolean {
+  return state.rollbackDataStamp !== undefined && state.rollbackDataStamp !== rollbackDataStamp(state.projectRoot);
+}
+
+const STALE_SNAPSHOT =
+  'NanoClaw has run since the snapshot of this update was taken. ' +
+  'Restoring it would replace newer data, so nothing was changed. ' +
+  'Keep your current data and run the update again.';
+
+function assertSnapshotFresh(state: UpdateState, runtime: UpdateRuntime): ServiceHandle {
+  if (state.snapshotStale) throw new Error(STALE_SNAPSHOT);
+  const running = runtime.detectService(state.projectRoot);
+  // A rollback that failed after the reset prints steps that end with starting
+  // NanoClaw by hand. Running on the old code again, it has written since the snapshot.
+  // With no commit to move back to, the head says nothing about that.
+  if (
+    rollbackDataChanged(state) ||
+    ((running.active || running.transitional) &&
+      state.targetHead !== state.originalHead &&
+      git(runtime, state.projectRoot, ['rev-parse', 'HEAD']) === state.originalHead)
+  ) {
+    state.snapshotStale = true;
+    try {
+      saveState(state);
+    } catch {
+      // A full disk can fail this write; the refusal below still protects the data.
+    }
+    throw new Error(STALE_SNAPSHOT);
+  }
+  return running;
+}
+
 async function rollbackLocal(state: UpdateState, runtime: UpdateRuntime): Promise<void> {
   if (!state.service) throw new Error('Update state has no captured service handle for rollback');
+  const running = assertSnapshotFresh(state, runtime);
   // Fail closed while the service is still up and the checkout still at the new
   // head: a missing snapshot or a repointed symlink cannot be fixed by anything
   // below, and discovering it after the stop/reset leaves the operator with a
@@ -942,7 +1158,7 @@ async function rollbackLocal(state: UpdateState, runtime: UpdateRuntime): Promis
   // Stop via the captured handle so an under-reporting detection cannot skip it;
   // stopService is idempotent, so a host cutover already stopped is fine.
   const live = withRecordedNohupHost(state.service, state.projectRoot, runtime.serviceEnv);
-  const wasRunning = runtime.detectService(state.projectRoot).active;
+  const wasRunning = running.active;
   await runtime.stopService(live);
   try {
     // Agent containers outlive the host's SIGTERM and still mount the data/ the restore replaces.
@@ -961,13 +1177,32 @@ async function rollbackLocal(state: UpdateState, runtime: UpdateRuntime): Promis
     runtime.restartGateways(state.projectRoot);
     installAndBuild(state.projectRoot, state, runtime);
   } catch (err) {
-    throw new Error(manualRecovery(err, restored, state, runtime));
+    recordStoppedRollback(state);
+    const recovery = manualRecovery(err, restored, state, runtime);
+    try {
+      saveState(state);
+    } catch {
+      throw new Error(`${recovery}\nCould not save rollback state. Do not retry this update after starting NanoClaw.`);
+    }
+    throw new Error(recovery);
   }
   if (state.service?.active) {
+    // Once the old service runs again the snapshot is out of date (#4605).
+    // Saved first, so a controller killed during the health check leaves it marked.
+    state.snapshotStale = true;
+    state.rollbackDataStamp = undefined;
+    try {
+      saveState(state);
+    } catch {
+      // A full disk can fail this write; the service must still come back.
+    }
+    // A failed start keeps the mark: the host may have run and written before the command failed.
     runtime.startService(state.service, state.projectRoot);
     if (!(await runtime.verifyHealth(state.service, state.projectRoot))) {
       throw new Error('Rollback restored code and state, but the previous service failed health verification');
     }
+  } else {
+    recordStoppedRollback(state);
   }
   state.phase = 'rolled-back';
   state.completedAt = new Date().toISOString();
@@ -990,6 +1225,27 @@ export async function cutoverUpdate(
   id: string,
   runtime = createUpdateRuntime(),
 ): Promise<UpdateState> {
+  // One cutover per transaction: its cleanup removes the temporary snapshot a
+  // concurrent attempt may still be writing. The state is read again under
+  // the lock, so a phase change by the other attempt is seen.
+  const release = claimCutoverLock(loadState(projectRoot, id).transactionRoot);
+  try {
+    return await cutoverLocked(projectRoot, id, runtime);
+  } finally {
+    release();
+  }
+}
+
+function forgetServiceStop(state: UpdateState): void {
+  state.serviceStopped = undefined;
+  try {
+    saveState(state);
+  } catch {
+    // A full disk can fail this write; the caller's error names the cause.
+  }
+}
+
+async function cutoverLocked(projectRoot: string, id: string, runtime: UpdateRuntime): Promise<UpdateState> {
   const state = loadState(projectRoot, id);
   if (state.phase !== 'validated') throw new Error(`Cannot cut over from ${state.phase}`);
   if (!state.targetHead) throw new Error('Validated update has no target commit');
@@ -997,18 +1253,58 @@ export async function cutoverUpdate(
   if (git(runtime, state.projectRoot, ['rev-parse', 'HEAD']) !== state.originalHead) {
     throw new Error('Live checkout moved after the update was staged');
   }
-  // Re-check here too: validation may have run long ago, and this is the last
-  // point before the stop/drain cycle that the snapshot walk depends on.
-  assertMutableRootsResolvable(state.projectRoot);
+  // Cutover measures again from here, so validate's report is out of date:
+  // `status` must not show its "Snapshot fits" beside a refusal.
+  state.snapshotSpace = undefined;
+  try {
+    // Re-check here too: validation may have run long ago, and this is the last
+    // point before the stop/drain cycle that the snapshot walk depends on.
+    assertMutableRootsResolvable(state.projectRoot);
+    // Refuse a snapshot that cannot fit while the service and agents still run,
+    // not after the stop and drain (#4478).
+    clearSnapshotLeftovers(path.join(state.transactionRoot, 'snapshot'));
+    assertSnapshotFits(state);
+  } catch (err) {
+    // Nothing stopped, so the phase stays; `status` still shows why it refused.
+    state.lastError = err instanceof Error ? err.message : String(err);
+    try {
+      saveState(state);
+    } catch {
+      // A full disk can fail this write too; the error thrown below names the cause.
+    }
+    throw err;
+  }
 
-  state.service = runtime.detectService(state.projectRoot);
+  const detected = runtime.detectService(state.projectRoot);
+  // An attempt killed after it stopped the service left the flag set. If
+  // nothing runs now, the service is down because of this update: keep the
+  // handle recorded then, or finish would leave it off. Its pid is gone.
+  const resumed = state.serviceStopped && state.service?.active && !detected.active && !detected.transitional;
+  state.service = resumed ? { ...state.service!, pid: undefined } : detected;
+  // An earlier attempt's snapshot stays the rollback point only while the
+  // service has been down since it was taken. Running now, it is out of date.
+  if (state.snapshot && (detected.active || detected.transitional || rollbackDataChanged(state))) {
+    state.snapshotStale = true;
+  }
+  state.serviceStopped = true;
+  // Saved before the stop, so a killed attempt leaves the handle for its retry.
+  saveState(state);
   // Service first, containers second: with the host down nothing can spawn a
   // replacement, so the drain (which stops the labeled set itself) is
   // race-free. If it fails the catch below restarts the old service.
-  await runtime.stopService(state.service);
+  try {
+    // What runs now, not the recorded handle: its pid may belong to another process.
+    await runtime.stopService(detected);
+  } catch (err) {
+    // Not stopped by this update, so the next attempt detects afresh.
+    forgetServiceStop(state);
+    throw err;
+  }
   try {
     await runtime.drainContainers(state.projectRoot);
     state.snapshot = createSnapshot(state);
+    state.snapshotStale = undefined;
+    state.rollbackDataStamp = undefined;
     saveState(state);
     git(runtime, state.projectRoot, ['reset', '--hard', state.targetHead]);
     // From the live checkout, now exactly the validated commit, and before
@@ -1023,9 +1319,16 @@ export async function cutoverUpdate(
     return state;
   } catch (err) {
     state.lastError = err instanceof Error ? err.message : String(err);
-    saveState(state);
-    if (state.snapshot) await rollbackAfter(err, state, runtime);
+    try {
+      saveState(state);
+    } catch {
+      // A full disk can fail this write too. The old service must still come
+      // back, and the error thrown below still names the cause.
+    }
+    if (state.snapshot && !state.snapshotStale) await rollbackAfter(err, state, runtime);
     else if (state.service.active) runtime.startService(state.service, state.projectRoot);
+    // The old service is back (or was never running), so the next attempt detects afresh.
+    forgetServiceStop(state);
     throw err;
   }
 }
@@ -1057,6 +1360,8 @@ export async function finishUpdate(
   const unresolved = state.requirements.filter((requirement) => requirement.status !== 'succeeded');
   if (unresolved.length > 0) throw new Error(`Unresolved migrations: ${unresolved.map((item) => item.id).join(', ')}`);
   assertClean(runtime, state.projectRoot, 'Cut-over checkout');
+  // A retry after manual recovery must not erase the target that distinguishes a rollback from a no-op update.
+  assertSnapshotFresh(state, runtime);
   state.targetHead = git(runtime, state.projectRoot, ['rev-parse', 'HEAD']);
   state.changedFiles = git(runtime, state.projectRoot, ['diff', '--name-only', state.originalHead, state.targetHead])
     .split('\n')
@@ -1185,12 +1490,20 @@ export function pruneTransactions(
 
 export function abandonUpdate(projectRoot: string, id: string, runtime = createUpdateRuntime()): UpdateState {
   const state = loadState(projectRoot, id);
-  if (!['conflict', 'prepared', 'validated'].includes(state.phase)) {
-    throw new Error(`Cannot abandon an update after cutover (${state.phase})`);
+  if (state.phase === 'cutover') {
+    // Only close a cutover already marked stale. Keep its snapshot, staging
+    // tree and Git backups until the operator explicitly prunes older updates.
+    if (state.snapshotStale !== true || !state.snapshot?.length) {
+      throw new Error('Cannot abandon a cutover without a snapshot marked stale');
+    }
+  } else {
+    if (!['conflict', 'prepared', 'validated'].includes(state.phase)) {
+      throw new Error(`Cannot abandon an update after cutover (${state.phase})`);
+    }
+    removeStageArtifacts(state, runtime);
+    deleteBranch(runtime, state.projectRoot, state.backupBranch);
+    deleteTag(runtime, state.projectRoot, state.backupTag);
   }
-  removeStageArtifacts(state, runtime);
-  deleteBranch(runtime, state.projectRoot, state.backupBranch);
-  deleteTag(runtime, state.projectRoot, state.backupTag);
   state.phase = 'abandoned';
   state.completedAt = new Date().toISOString();
   saveState(state);
@@ -1216,7 +1529,12 @@ export function summarizeState(state: UpdateState): Record<string, unknown> {
     skillRefresh: state.skillRefresh,
     service: state.service,
     validation: state.validation,
+    snapshotSpace: state.snapshotSpace,
+    snapshotStale: state.snapshotStale,
     lastError: state.lastError,
-    rollback: state.snapshot ? `pnpm exec tsx scripts/update-nanoclaw.ts rollback --id ${state.id}` : undefined,
+    rollback:
+      state.snapshot && !state.snapshotStale && !rollbackDataChanged(state)
+        ? `pnpm exec tsx scripts/update-nanoclaw.ts rollback --id ${state.id}`
+        : undefined,
   };
 }

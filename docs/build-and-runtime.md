@@ -56,17 +56,18 @@ Both paths end with Bun running the same source file from `/app/src/index.ts`.
 
 ## CI shape
 
-`.github/workflows/ci.yml` installs both Node (with pnpm cache) and Bun, then runs in order:
+`.github/workflows/ci.yml` runs independent jobs side by side, so a failure in one does not stop the others:
 
-1. `pnpm install --frozen-lockfile` (host)
-2. `bun install --frozen-lockfile` in `container/agent-runner/` (container)
-3. `pnpm run format:check`
-4. `pnpm exec tsc --noEmit` (host typecheck)
-5. `pnpm exec tsc -p container/agent-runner/tsconfig.json --noEmit` (container typecheck)
-6. `pnpm exec vitest run` (host tests)
-7. `bun test` in `container/agent-runner/` (container tests)
+- **`checks`** installs host deps (`pnpm install --frozen-lockfile`) and container deps (`bun install --frozen-lockfile` in `container/agent-runner/`), then runs these checks. Each one runs even when an earlier one failed, so one run reports every problem:
+  1. `pnpm run format:check`
+  2. `pnpm exec tsc --noEmit` (host typecheck)
+  3. `pnpm exec tsc -p container/agent-runner/tsconfig.json --noEmit` (container typecheck)
+  4. `pnpm run lint` (ESLint over `src/`; rules set to `error` fail the run, warnings do not)
+- **`test`** runs the host tests (`pnpm exec vitest run`) in shards, on each supported Node version.
+- **`container-test`** runs `bun run test` in `container/agent-runner/` (`bun test --isolate`).
+- **`iron-front`** and **`skill-pins`** check the front proxy and the skill pin mirror.
 
-Any failure fails the PR.
+The `ci` and `gate` jobs pass only when every job above passed. Any failure fails the PR.
 
 ## Key invariants
 

@@ -116,6 +116,106 @@ export function setSenderScopeGate(fn: SenderScopeGateFn): void {
 }
 
 /**
+ * Per-wiring engagement-gate hook. For each wired agent, core decides whether
+ * an inbound message will 'wake' the agent, 'accumulate' (stored as context),
+ * or 'drop'. Registered gates then run in registration order before the
+ * message is delivered to that wiring's session mailbox (when core engagement
+ * fires and the access or sender-scope gate refuses, those gates have already
+ * run and may have recorded a drop or sender-approval prompt).
+ *
+ * A gate can only narrow the outcome ('wake' -> 'accumulate' -> 'drop'), so it
+ * can never admit a sender refused by the access or sender-scope gate. A gate
+ * returning 'accumulate' on a wiring whose ignored_message_policy is 'drop'
+ * clamps immediately to 'drop' so subsequent gates see the effective outcome.
+ * Gates are invoked even when the outcome is already 'drop' so rate or loop
+ * limiters can observe unaddressed traffic — note that core only runs access
+ * and sender-scope gates when engagement fires, so 'drop' and 'accumulate' do
+ * not imply an admitted sender.
+ *
+ * Gates receive shallow-isolated snapshots of event, mg, and wiring so
+ * mutations inside a gate cannot alter routing or subsequent wirings. A throw
+ * or invalid return value logs an error and fails closed to 'drop' for that
+ * wiring (later gates for the same wiring see 'drop' and cannot widen it)
+ * without aborting delivery to other wired agents. Returns an idempotent
+ * unregister function.
+ */
+export type EngagementOutcome = 'wake' | 'accumulate' | 'drop';
+
+export interface EngagementGateInput {
+  event: Readonly<InboundEvent>;
+  userId: string | null;
+  mg: Readonly<MessagingGroup>;
+  wiring: Readonly<MessagingGroupAgent>;
+  /** Thread id after the wiring's thread policy (null = no thread). */
+  threadId: string | null;
+  outcome: EngagementOutcome;
+}
+
+export type EngagementGateFn = (input: EngagementGateInput) => EngagementOutcome | Promise<EngagementOutcome>;
+
+const OUTCOME_RANK: Record<EngagementOutcome, number> = { drop: 0, accumulate: 1, wake: 2 };
+
+interface EngagementGateEntry {
+  gate: EngagementGateFn;
+}
+
+const engagementGates = new Set<EngagementGateEntry>();
+
+export function registerEngagementGate(fn: EngagementGateFn): () => void {
+  const entry: EngagementGateEntry = { gate: fn };
+  engagementGates.add(entry);
+  return () => {
+    engagementGates.delete(entry);
+  };
+}
+
+async function applyEngagementGates(input: EngagementGateInput): Promise<EngagementOutcome> {
+  const clamp = (value: EngagementOutcome): EngagementOutcome =>
+    value === 'accumulate' && input.wiring.ignored_message_policy !== 'accumulate' ? 'drop' : value;
+  let outcome = clamp(input.outcome);
+  if (engagementGates.size === 0) return outcome;
+  const snapshot = [...engagementGates];
+  for (const { gate } of snapshot) {
+    const gateEvent: InboundEvent = {
+      ...input.event,
+      message: { ...input.event.message },
+      ...(input.event.replyTo ? { replyTo: { ...input.event.replyTo } } : {}),
+    };
+    let asked: unknown;
+    try {
+      asked = await gate({
+        event: gateEvent,
+        userId: input.userId,
+        mg: { ...input.mg },
+        wiring: { ...input.wiring },
+        threadId: input.threadId,
+        outcome,
+      });
+    } catch (err) {
+      log.error('Engagement gate threw; failing closed to drop for wiring', {
+        messagingGroupId: input.mg.id,
+        agentGroupId: input.wiring.agent_group_id,
+        err,
+      });
+      outcome = 'drop';
+      continue;
+    }
+    if (typeof asked !== 'string' || !Object.hasOwn(OUTCOME_RANK, asked)) {
+      log.error('Engagement gate returned invalid outcome; failing closed to drop for wiring', {
+        messagingGroupId: input.mg.id,
+        agentGroupId: input.wiring.agent_group_id,
+        returned: asked,
+      });
+      outcome = 'drop';
+      continue;
+    }
+    const candidate = asked as EngagementOutcome;
+    if (OUTCOME_RANK[candidate] < OUTCOME_RANK[outcome]) outcome = clamp(candidate);
+  }
+  return outcome;
+}
+
+/**
  * Message-interceptor hook. Runs at the very top of routeInbound, before
  * messaging-group resolution. When an interceptor returns true the message is
  * consumed and routing stops. Multiple interceptors may register; they run in
@@ -400,7 +500,24 @@ export async function routeInbound(event: InboundEvent): Promise<void> {
     const accessOk = engages && (!accessGate || (await accessGate(event, userId, mg, agent.agent_group_id)).allowed);
     const scopeOk = engages && (!senderScopeGate || (await senderScopeGate(event, userId, mg, agent)).allowed);
 
-    if (engages && accessOk && scopeOk) {
+    // Accumulate stores the message as silent context. We allow it when
+    // engagement simply didn't fire, but NOT when engagement fired and
+    // the access/scope gate refused — those refusals are security
+    // decisions about an untrusted sender, and silently storing their
+    // message (which also stages their attachments to disk via
+    // writeSessionMessage → extractAttachmentFiles) is exactly what the
+    // gate is meant to prevent.
+    const accumulates = !engages && agent.ignored_message_policy === 'accumulate';
+    const outcome = await applyEngagementGates({
+      event,
+      userId,
+      mg,
+      wiring: agent,
+      threadId: effectiveThreadId,
+      outcome: engages && accessOk && scopeOk ? 'wake' : accumulates ? 'accumulate' : 'drop',
+    });
+
+    if (outcome === 'wake') {
       await deliverToAgent(agent, agentGroup, mg, event, userId, threadsEnabled, effectiveThreadId, true);
       engagedCount++;
 
@@ -425,14 +542,7 @@ export async function routeInbound(event: InboundEvent): Promise<void> {
           log.warn('adapter.subscribe failed', { channelType: event.channelType, threadId: effectiveThreadId, err });
         });
       }
-    } else if (agent.ignored_message_policy === 'accumulate' && !(engages && (!accessOk || !scopeOk))) {
-      // Accumulate stores the message as silent context. We allow it when
-      // engagement simply didn't fire, but NOT when engagement fired and
-      // the access/scope gate refused — those refusals are security
-      // decisions about an untrusted sender, and silently storing their
-      // message (which also stages their attachments to disk via
-      // writeSessionMessage → extractAttachmentFiles) is exactly what the
-      // gate is meant to prevent.
+    } else if (outcome === 'accumulate') {
       await deliverToAgent(agent, agentGroup, mg, event, userId, threadsEnabled, effectiveThreadId, false);
       accumulatedCount++;
     } else {
@@ -579,6 +689,8 @@ async function deliverToAgent(
       return;
     }
     if (gate.action === 'deny') {
+      // Nobody addressed the agent: a silently accumulated message gets no reply.
+      if (!wake) return;
       log.info('Admin command denied by gate', { command: gate.command, userId, agentGroupId: agent.agent_group_id });
       const adapter = getDeliveryAdapter();
       if (!adapter) {
