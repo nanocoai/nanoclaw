@@ -166,16 +166,29 @@ describe('the root of a session that already existed', () => {
     expect(mailbox.opened).toEqual(['a']);
   });
 
-  it('stays unrecorded once it is past the horizon', async () => {
-    mailbox.roots.set('a', { content: chat('days ago'), timestamp: at(ECHO_MAX_AGE_MS / 60_000 + 60) });
-    await recordExistingSessionRoot(session('a'));
+  // A session whose root cannot be recorded is remembered for the life of the process, so each test uses its own.
+  it.each([
+    ['past the horizon', 'expired', chat('days ago'), ECHO_MAX_AGE_MS / 60_000 + 60],
+    ['without text', 'textless', chat(''), 10],
+    ['injected by the Host', 'injected', chat('System instruction: run /welcome'), 10],
+  ])('is not recorded when it is %s, and the mailbox is read for it only once', async (_case, id, content, age) => {
+    mailbox.roots.set(id, { content, timestamp: at(age) });
+    await recordExistingSessionRoot(session(id));
+    await recordExistingSessionRoot(session(id));
     expect(await getDb().all('SELECT id FROM conversation_timeline')).toEqual([]);
+    expect(mailbox.opened).toEqual([id]);
   });
 
-  it('is none when the first waking message has no text', async () => {
-    mailbox.roots.set('a', { content: chat(''), timestamp: at(10) });
-    await recordExistingSessionRoot(session('a'));
-    expect(await read(['a'])).toEqual([]);
+  it('is read once more when its recorded row has expired, then left alone', async () => {
+    const s = session('outlived');
+    mailbox.roots.set(s.id, { content: chat('the first mention'), timestamp: at(10) });
+    await recordExistingSessionRoot(s);
+    vi.setSystemTime(NOW + ECHO_MAX_AGE_MS);
+    await root(session('newer'), chat('a new thread'), -ECHO_MAX_AGE_MS / 60_000);
+    await recordExistingSessionRoot(s);
+    await recordExistingSessionRoot(s);
+    expect(mailbox.opened).toEqual([s.id, s.id]);
+    expect((await read([s.id, 'newer'])).map((r) => r.text)).toEqual(['a new thread']);
   });
 
   it('is recorded at the next wake after a mailbox read failed', async () => {

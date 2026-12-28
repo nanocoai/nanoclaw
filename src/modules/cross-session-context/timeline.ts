@@ -59,6 +59,13 @@ function parse(raw: string): Record<string, unknown> {
   }
 }
 
+/**
+ * Sessions whose mailbox root can never be recorded: past the horizon, or no
+ * user text. Neither changes, so their mailbox is not read for it again. A
+ * restart costs one more read each.
+ */
+const unrecordableRoots = new Set<string>();
+
 const rootRowId = (session: Session): string => `${session.id}:root`;
 
 async function record(
@@ -96,17 +103,17 @@ async function record(
   );
 }
 
-/** Records a session's root unless it holds no user text. */
+/** Records a session's root. Returns false, and records nothing, when it holds no user text. */
 async function recordRoot(
   session: Session,
   messagingGroupId: string,
   message: { content: string; timestamp: string },
-): Promise<void> {
+): Promise<boolean> {
   const c = parse(message.content);
   const text = typeof c.text === 'string' ? c.text : '';
   const sender = typeof c.sender === 'string' ? c.sender : undefined;
   const senderId = typeof c.senderId === 'string' ? c.senderId : undefined;
-  if (!text || senderId === 'system' || sender === 'system' || text.startsWith('System instruction:')) return;
+  if (!text || senderId === 'system' || sender === 'system' || text.startsWith('System instruction:')) return false;
   await record(rootRowId(session), session, messagingGroupId, {
     timestamp: message.timestamp,
     sender: sender ?? 'user',
@@ -116,6 +123,7 @@ async function recordRoot(
     // A held message carries the platform's id as `id` (the chat library's serialized message).
     platformMessageId: typeof c.id === 'string' ? c.id : undefined,
   });
+  return true;
 }
 
 /**
@@ -143,18 +151,19 @@ export async function recordConversationRoot(
  * session made by a message that did not wake it, or one with no recorded
  * root. Its own mailbox says which message woke it first, so a later one is
  * never taken for the root. The mailbox is read only while no root is
- * recorded. Never throws.
+ * recorded, and not again once its root proved unrecordable. Never throws.
  */
 export async function recordExistingSessionRoot(session: Session): Promise<void> {
   try {
-    if (!session.messaging_group_id) return;
+    if (!session.messaging_group_id || unrecordableRoots.has(session.id)) return;
     if (await getDb().get('SELECT id FROM conversation_timeline WHERE id = ?', rootRowId(session))) return;
     const root = await withExistingMailboxSession(session.agent_group_id, session.id, (mailbox) =>
       mailbox.getConversationRoot(),
     );
+    if (!root) return;
     // Past the horizon it would never be read.
-    if (!root || Date.parse(root.timestamp) <= Date.now() - ECHO_MAX_AGE_MS) return;
-    await recordRoot(session, session.messaging_group_id, root);
+    const expired = Date.parse(root.timestamp) <= Date.now() - ECHO_MAX_AGE_MS;
+    if (expired || !(await recordRoot(session, session.messaging_group_id, root))) unrecordableRoots.add(session.id);
     // eslint-disable-next-line no-catch-all/no-catch-all -- context only: the message is written either way
   } catch (err) {
     log.warn('Conversation timeline: root not recorded', { sessionId: session.id, err });
