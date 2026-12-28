@@ -11,15 +11,13 @@ import { parse } from 'yaml';
 
 import { GENERATE, NpmPin, collect, groupPins } from './skill-pins.js';
 
-const SECTIONS = ['dependencies', 'devDependencies', 'optionalDependencies'] as const;
+// For a package listed in several sections, pnpm installs and locks only the first of these.
+const SECTIONS = ['optionalDependencies', 'dependencies', 'devDependencies'] as const;
 type Section = (typeof SECTIONS)[number];
 
-type Manifest = Partial<Record<(typeof SECTIONS)[number], Record<string, string>>>;
+type Manifest = Partial<Record<Section, Record<string, string>>>;
 type Lockfile = {
-  importers?: Record<
-    string,
-    Partial<Record<(typeof SECTIONS)[number], Record<string, { specifier?: string; version?: string }>>>
-  >;
+  importers?: Record<string, Partial<Record<Section, Record<string, { specifier?: string; version?: string }>>>>;
 };
 
 /** A pin `nc:dep` writes into the host package.json (no cwd, or cwd `.`). */
@@ -38,26 +36,34 @@ function locked(lock: Lockfile, section: Section, name: string): { specifier?: s
 }
 
 /**
- * Packages both channels' package.json and a host skill pin list, where
- * package.json is not exactly the pin (a range drifts once a newer version is
- * out), the lockfile installs another version, or the lockfile was made from
- * another specifier (stale). Packages channels does not list are fine: the
- * skill adds them on install.
+ * Packages both channels' package.json and a host skill pin list, where a
+ * package.json section is not exactly the pin (a range drifts once a newer
+ * version is out), the lockfile installs another version or was made from
+ * another specifier (stale), or the skills pin two versions. Packages channels
+ * does not list are fine: the skill adds them on install.
  */
 export function channelsPinProblems(pins: Map<string, NpmPin[]>, pkg: Manifest, lock: Lockfile, ref: string): string[] {
   const problems: string[] = [];
   for (const [name, list] of [...pins].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))) {
     const host = list.filter(hostPin);
     if (!host.length) continue;
-    const section = SECTIONS.find((s) => pkg[s]?.[name] !== undefined);
-    if (section === undefined) continue;
-    const spec = pkg[section]![name];
-    const want = host[0].version;
-    const { specifier, version } = locked(lock, section, name);
-    if (spec === want && version === want && specifier === spec) continue;
+    const declared = SECTIONS.flatMap((s) => {
+      const spec = pkg[s]?.[name];
+      return spec === undefined ? [] : [{ section: s, spec }];
+    });
+    if (!declared.length) continue;
+    const wants = [...new Set(host.map((p) => p.version))];
+    const { specifier, version } = locked(lock, declared[0].section, name);
+    if (wants.length === 1 && [version, specifier, ...declared.map((d) => d.spec)].every((v) => v === wants[0])) {
+      continue;
+    }
+    const has =
+      declared.length === 1
+        ? `"${declared[0].spec}"`
+        : declared.map(({ section, spec }) => `"${spec}" in ${section}`).join(' and ');
     const at = host.map((p) => `${p.file}:${p.line}`).join(', ');
     const lockText = version ? `lockfile: "${specifier ?? '?'}" -> ${version}` : 'not in the lockfile';
-    problems.push(`${name}: ${ref} has "${spec}" (${lockText}), the skills pin ${want} (${at})`);
+    problems.push(`${name}: ${ref} has ${has} (${lockText}), the skills pin ${wants.join(' and ')} (${at})`);
   }
   return problems;
 }
@@ -86,9 +92,8 @@ const show = (root: string, ref: string, file: string) =>
   execFileSync('git', ['show', `${ref}:${file}`], { cwd: root, encoding: 'utf8' });
 
 export function checkChannels(root: string, ref: string): { ok: boolean; message: string } {
-  const { pins, problems } = groupPins(collect(root));
-  // skill-pins:check reports these in full; a package pinned twice has no one version to compare.
-  if (problems.length) return { ok: false, message: `Skill pins have problems; run \`pnpm run skill-pins:check\`.` };
+  // Only the pins channels shares matter here; skill-pins:check reports every other pin problem.
+  const { pins } = groupPins(collect(root));
   const pkg = JSON.parse(show(root, ref, 'package.json')) as Manifest;
   const lock = parse(show(root, ref, 'pnpm-lock.yaml')) as Lockfile;
   return report(channelsPinProblems(pins, pkg, lock, ref), ref);

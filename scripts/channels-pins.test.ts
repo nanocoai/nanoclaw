@@ -1,6 +1,11 @@
-import { describe, expect, it } from 'vitest';
+import { execFileSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 
-import { channelsPinProblems, report } from './channels-pins.js';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+
+import { channelsPinProblems, checkChannels, report } from './channels-pins.js';
 import { groupPins, scanSkill } from './skill-pins.js';
 
 const SKILL = [
@@ -62,6 +67,35 @@ describe('channelsPinProblems', () => {
     ]);
   });
 
+  it('fails when a second section lists another version, even while the first one matches', () => {
+    const { pkg, lock } = channels('0.3.0', '0.3.0');
+    const twice = { ...pkg, devDependencies: { 'chat-adapter': '0.2.0' } };
+    expect(channelsPinProblems(pins, twice, lock, 'origin/channels')).toEqual([
+      'chat-adapter: origin/channels has "0.3.0" in dependencies and "0.2.0" in devDependencies (lockfile: "0.3.0" -> 0.3.0), the skills pin 0.3.0 (.claude/skills/add-chat/SKILL.md:4)',
+    ]);
+  });
+
+  it('reads the lockfile entry from the section pnpm installs', () => {
+    // For a package in both, pnpm locks only the optionalDependencies entry.
+    const pkg = {
+      dependencies: { 'chat-adapter': '0.3.0' },
+      optionalDependencies: { 'chat-adapter': '0.3.0' },
+    };
+    const lockAt = (version: string) => ({
+      importers: { '.': { optionalDependencies: { 'chat-adapter': { specifier: version, version } } } },
+    });
+    expect(channelsPinProblems(pins, pkg, lockAt('0.3.0'), 'origin/channels')).toEqual([]);
+    expect(channelsPinProblems(pins, pkg, lockAt('0.2.0'), 'origin/channels')).toHaveLength(1);
+  });
+
+  it('fails when the package moved to another section but the lockfile was not regenerated', () => {
+    const { lock } = channels('0.3.0', '0.3.0');
+    const pkg = { devDependencies: { 'chat-adapter': '0.3.0' } };
+    expect(channelsPinProblems(pins, pkg, lock, 'origin/channels')).toEqual([
+      'chat-adapter: origin/channels has "0.3.0" (not in the lockfile), the skills pin 0.3.0 (.claude/skills/add-chat/SKILL.md:4)',
+    ]);
+  });
+
   it('treats a cwd that resolves to the root as the host package.json', () => {
     const skill = '```nc:dep cwd:./.\nchat-adapter@0.3.0\n```\n';
     const rootPins = groupPins(scanSkill('.claude/skills/add-chat/SKILL.md', skill)).pins;
@@ -79,5 +113,45 @@ describe('channelsPinProblems', () => {
       ok: true,
       message: 'origin/channels package.json matches the skill pins.',
     });
+  });
+});
+
+describe('checkChannels', () => {
+  let root: string;
+  const git = (...args: string[]) =>
+    execFileSync(
+      'git',
+      ['-c', 'core.hooksPath=/dev/null', '-c', 'user.name=t', '-c', 'user.email=t@localhost', ...args],
+      {
+        cwd: root,
+      },
+    );
+  const skill = (name: string, markdown: string) => {
+    mkdirSync(join(root, '.claude/skills', name), { recursive: true });
+    writeFileSync(join(root, '.claude/skills', name, 'SKILL.md'), markdown);
+  };
+
+  beforeEach(() => {
+    root = mkdtempSync(join(tmpdir(), 'channels-pins-'));
+    const { pkg, lock } = channels('0.3.0', '0.3.0');
+    writeFileSync(join(root, 'package.json'), JSON.stringify(pkg));
+    writeFileSync(join(root, 'pnpm-lock.yaml'), JSON.stringify(lock)); // JSON is valid YAML
+    git('init', '--quiet');
+    git('add', '.');
+    git('commit', '--quiet', '--no-gpg-sign', '-m', 'channels');
+    skill('add-chat', SKILL);
+  });
+  afterEach(() => rmSync(root, { recursive: true, force: true }));
+
+  it('ignores pin problems in packages it does not compare', () => {
+    skill('add-other', '```nc:dep manager:bun cwd:container/agent-runner\nrunner-sdk@2.1.0\nbroken@^1.0.0\n```\n');
+    expect(checkChannels(root, 'HEAD')).toEqual({ ok: true, message: 'HEAD package.json matches the skill pins.' });
+  });
+
+  it('fails when the skills pin two versions of a package channels has', () => {
+    skill('add-other', '```nc:dep\nchat-adapter@0.4.0\n```\n');
+    const { ok, message } = checkChannels(root, 'HEAD');
+    expect(ok).toBe(false);
+    expect(message).toContain('the skills pin 0.3.0 and 0.4.0 (');
   });
 });
