@@ -950,7 +950,8 @@ async function confirmAssistantResponds(): Promise<{ outcome: PingOutcome; wait:
   clearInterval(tick);
   await display.idle();
   if (outcome.result === 'ok') display.succeed(FIRST_CHAT_COPY.ready);
-  else display.fail(skipped ? skippedWaitCopy(display.seenStage).spinner : pingFailureCopy(outcome).spinner);
+  else if (skipped) display.skip(skippedWaitCopy(display.seenStage).spinner);
+  else display.fail(pingFailureCopy(outcome).spinner);
   return { outcome, wait: { keptWaiting, skipped, stage: display.seenStage } };
 }
 
@@ -1127,7 +1128,7 @@ async function pickLibraryTemplate(): Promise<string | undefined> {
     templates = readTemplateIndex(registry.dir);
   } catch (err) {
     registry?.cleanup();
-    spinner.stop('Could not load the template library.');
+    spinner.error('Could not load the template library.');
     const message = err instanceof Error ? err.message : String(err);
     setupLog.step('template-source', 'interactive', 0, { source: 'library', error: message });
     p.log.warn(message);

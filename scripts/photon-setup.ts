@@ -839,7 +839,7 @@ async function runSetup(args: Args, fetchFn: FetchFn = fetch, deps: SetupDeps = 
       token = await pollForToken(fetchFn, args.dashboardHost, code, { sleepFn: deps.sleepFn });
       await validateToken(fetchFn, args.dashboardHost, token);
     } catch (err) {
-      spin.stop('Login failed');
+      spin.error('Login failed');
       p.cancel(err instanceof Error ? err.message : String(err));
       return 1;
     }

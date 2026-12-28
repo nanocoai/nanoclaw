@@ -111,6 +111,7 @@ describe('createStageProbe', () => {
 describe('StageDisplay', () => {
   function fakeUi() {
     const lines: string[] = [];
+    const errors: string[] = [];
     const spinners: Array<SpinnerLike & { label: string }> = [];
     const spinner = (): SpinnerLike => {
       const s = {
@@ -118,6 +119,7 @@ describe('StageDisplay', () => {
         start: vi.fn((msg?: string) => (s.label = plain(msg ?? ''))),
         message: vi.fn((msg?: string) => (s.label = plain(msg ?? ''))),
         stop: vi.fn((msg?: string) => lines.push(plain(msg ?? ''))),
+        error: vi.fn((msg?: string) => errors.push(plain(msg ?? ''))),
         clear: vi.fn(),
       };
       spinners.push(s);
@@ -125,8 +127,14 @@ describe('StageDisplay', () => {
     };
     return {
       lines,
+      errors,
       spinners,
-      deps: { spinner, step: (msg: string) => lines.push(plain(msg)), note: (msg: string) => lines.push(plain(msg)) },
+      deps: {
+        spinner,
+        step: (msg: string) => lines.push(plain(msg)),
+        error: (msg: string) => errors.push(plain(msg)),
+        note: (msg: string) => lines.push(plain(msg)),
+      },
     };
   }
 
@@ -226,7 +234,42 @@ describe('StageDisplay', () => {
     await display.tick();
     expect(ui.spinners[0].label).toMatch(/^Waking your assistant… \(30s\)/);
     display.fail("Your assistant didn't reply in time.");
-    expect(ui.lines).toEqual(["Your assistant didn't reply in time. (30s)"]);
+    expect(ui.errors).toEqual(["Your assistant didn't reply in time. (30s)"]);
+    expect(ui.lines).toEqual([]);
+  });
+
+  it('draws a failure as an error when a stage finished just before it', async () => {
+    let signals = none;
+    const ui = fakeUi();
+    const display = new StageDisplay({ read: async () => signals }, { ...ui.deps, now: () => 0 }, 0);
+    display.start();
+    await display.tick();
+    signals = { ...none, session: true };
+    const reading = display.tick();
+    await display.idle();
+    display.fail('Your assistant started, but its run failed.');
+    await reading;
+    expect(ui.lines).toEqual(['Test message received (0s)']);
+    expect(ui.errors).toEqual(['Your assistant started, but its run failed. (0s)']);
+  });
+
+  it('draws a failure as an error while paused for a question, but not a wait the user stopped', () => {
+    const paused = () => {
+      const ui = fakeUi();
+      const display = new StageDisplay({ read: async () => none }, { ...ui.deps, now: () => 0 }, 0);
+      display.start();
+      display.pause();
+      return { ui, display };
+    };
+    const failed = paused();
+    failed.display.fail("Couldn't reach the NanoClaw service.");
+    expect(failed.ui.errors).toEqual(["Couldn't reach the NanoClaw service. (0s)"]);
+    expect(failed.ui.lines).toEqual([]);
+
+    const skipped = paused();
+    skipped.display.skip('Stopped waiting for the first reply.');
+    expect(skipped.ui.errors).toEqual([]);
+    expect(skipped.ui.lines).toEqual(['Stopped waiting for the first reply. (0s)']);
   });
 
   it('keeps tracking while paused for a question', async () => {

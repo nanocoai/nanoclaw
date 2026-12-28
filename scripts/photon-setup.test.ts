@@ -6,7 +6,7 @@
  * Photon dashboard + spectrum APIs, in a throwaway cwd so real .env is never
  * touched.
  */
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
@@ -32,6 +32,12 @@ import {
   userOptedIn,
   waitForOptedInUser,
 } from './photon-setup.js';
+
+const spinner = vi.hoisted(() => ({ start: vi.fn(), stop: vi.fn(), error: vi.fn() }));
+vi.mock('@clack/prompts', async (original) => ({
+  ...(await original<typeof import('@clack/prompts')>()),
+  spinner: () => spinner,
+}));
 
 // ---------------------------------------------------------------------------
 // Pure helpers
@@ -507,6 +513,18 @@ describe('photon setup flow (mocked API)', () => {
     expect(calls.filter((c) => c.method === 'GET' && /\/users\/$/.test(c.pathname)).length).toBe(3);
     // An existing row is reused, never duplicated by a second create.
     expect(calls.some((c) => c.method === 'POST' && /\/users\/$/.test(c.pathname))).toBe(false);
+  });
+
+  it('draws a failed device login as an error', async () => {
+    vi.clearAllMocks();
+    const { fetchFn } = makeMockFetch();
+    const denied = (async (input: string | URL | Request, init?: RequestInit) =>
+      String(input).endsWith('/api/auth/device/token')
+        ? new Response(JSON.stringify({ error: 'access_denied' }), { status: 400 })
+        : fetchFn(input, init)) as typeof fetch;
+    expect(await main(['setup', '--no-browser', '--non-interactive'], denied, noSleep)).toBe(1);
+    expect(spinner.error).toHaveBeenCalledExactlyOnceWith('Login failed');
+    expect(spinner.stop).not.toHaveBeenCalled();
   });
 
   it('prints the assigned line and tells the operator to text it', async () => {
