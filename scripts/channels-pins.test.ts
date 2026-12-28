@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { channelsPinProblems, checkChannels, report } from './channels-pins.js';
 import { groupPins, scanSkill } from './skill-pins.js';
@@ -132,6 +132,10 @@ describe('checkChannels', () => {
   };
 
   beforeEach(() => {
+    // Git sets variables like GIT_DIR for hooks, and they win over cwd: unset
+    // them so every git call here, checkChannels' too, stays in the temp repo.
+    const local = execFileSync('git', ['rev-parse', '--local-env-vars'], { encoding: 'utf8' });
+    for (const name of local.trim().split('\n')) vi.stubEnv(name, undefined);
     root = mkdtempSync(join(tmpdir(), 'channels-pins-'));
     const { pkg, lock } = channels('0.3.0', '0.3.0');
     writeFileSync(join(root, 'package.json'), JSON.stringify(pkg));
@@ -141,7 +145,10 @@ describe('checkChannels', () => {
     git('commit', '--quiet', '--no-gpg-sign', '-m', 'channels');
     skill('add-chat', SKILL);
   });
-  afterEach(() => rmSync(root, { recursive: true, force: true }));
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    rmSync(root, { recursive: true, force: true });
+  });
 
   it('ignores pin problems in packages it does not compare', () => {
     skill('add-other', '```nc:dep manager:bun cwd:container/agent-runner\nrunner-sdk@2.1.0\nbroken@^1.0.0\n```\n');
