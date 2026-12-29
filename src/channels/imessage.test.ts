@@ -222,6 +222,31 @@ describe('normalizeContent', () => {
     expect(out.text).toBe('in thread');
   });
 
+  it('keeps the quoted message id and text of an inline reply', async () => {
+    const out: NormalizedInbound = { text: '', attachments: [], failures: [], isReaction: false };
+    await normalizeContent(
+      {
+        type: 'reply',
+        target: { id: 'q1', direction: 'outbound', content: { type: 'text', text: 'earlier answer' } },
+        content: { type: 'text', text: 'about this' },
+      },
+      saver,
+      out,
+    );
+    expect(out.text).toBe('about this');
+    expect(out.replyTo).toEqual({ id: 'q1', text: 'earlier answer', direction: 'outbound' });
+  });
+
+  it('keeps only the id when the reply target has no text yet', async () => {
+    const out: NormalizedInbound = { text: '', attachments: [], failures: [], isReaction: false };
+    await normalizeContent(
+      { type: 'reply', target: { id: 'q2', content: { type: 'custom' } }, content: { type: 'text', text: 'hi' } },
+      saver,
+      out,
+    );
+    expect(out.replyTo).toEqual({ id: 'q2' });
+  });
+
   it('renders a reaction as a marker line', async () => {
     const out: NormalizedInbound = { text: '', attachments: [], failures: [], isReaction: false };
     await normalizeContent({ type: 'reaction', emoji: '👍' }, saver, out);
@@ -1375,3 +1400,63 @@ describe.skipIf(!realLocalCore || !realLocalProvider)(
     });
   },
 );
+
+describe('createPhotonAdapter inline replies', () => {
+  const dm = (getMessage?: SpectrumSpace['getMessage']): SpectrumSpace => ({
+    id: '+15551112222',
+    type: 'dm',
+    phone: '+15551112222',
+    send: async () => ({}),
+    ...(getMessage && { getMessage }),
+  });
+  const reply = (target: Record<string, unknown>): SpectrumMessage => ({
+    id: 'm-reply',
+    direction: 'inbound',
+    sender: { id: '+15551112222' },
+    content: { type: 'reply', target, content: { type: 'text', text: 'what did you mean?' } } as never,
+  });
+  async function run(space: SpectrumSpace, message: SpectrumMessage) {
+    const { sdk, queue } = makeFakeSdk();
+    const host = makeHostConfig();
+    const adapter = createPhotonAdapter(
+      { projectId: 'p', projectSecret: 's', markdown: true, telemetry: false, maxInlineAttachmentBytes: 1000 },
+      { loadSpectrum: async () => sdk },
+    );
+    await adapter.setup(host.config);
+    queue.push([space, message]);
+    await waitFor(() => host.inbound.length === 1);
+    await adapter.teardown();
+    return host.inbound[0].msg.content as { text: string; replyTo?: unknown };
+  }
+
+  it('looks up the quoted message and passes it as replyTo', async () => {
+    const getMessage = vi.fn(async (id: string) => ({
+      id,
+      direction: 'outbound',
+      content: { type: 'text', text: 'Run it at 8 PM.' },
+    }));
+    const content = await run(dm(getMessage), reply({ id: 'q1', content: { type: 'custom' } }));
+    expect(getMessage).toHaveBeenCalledWith('q1');
+    expect(content.text).toBe('what did you mean?');
+    expect(content.replyTo).toEqual({ id: 'q1', sender: 'you', text: 'Run it at 8 PM.' });
+  });
+
+  it('attributes a quoted inbound DM message to the other person', async () => {
+    const content = await run(
+      dm(async () => undefined),
+      reply({ id: 'q3', direction: 'inbound', content: { type: 'text', text: 'my earlier text' } }),
+    );
+    expect(content.replyTo).toEqual({ id: 'q3', sender: '+15551112222', text: 'my earlier text' });
+  });
+
+  it('still delivers the reply with just the id when the lookup fails', async () => {
+    const content = await run(
+      dm(async () => {
+        throw new Error('unsupported');
+      }),
+      reply({ id: 'q2', content: { type: 'custom' } }),
+    );
+    expect(content.text).toBe('what did you mean?');
+    expect(content.replyTo).toEqual({ id: 'q2' });
+  });
+});

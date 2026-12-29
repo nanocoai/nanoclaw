@@ -92,6 +92,9 @@ export interface SpectrumReactionHandle {
 /** A resolved inbound message target, used for reactions. */
 export interface SpectrumTargetMessage {
   id?: string | null;
+  direction?: string;
+  sender?: { id?: string | null } | null;
+  content?: SpectrumContent;
   react?: (emoji: string) => Promise<SpectrumReactionHandle | undefined>;
 }
 
@@ -422,6 +425,8 @@ export interface NormalizedInbound {
   attachments: PhotonAttachment[];
   failures: string[];
   isReaction: boolean;
+  /** Set when the message is an inline reply: the quoted message's id, and its text when the provider included it. */
+  replyTo?: { id: string; text?: string; direction?: string };
 }
 
 /**
@@ -452,7 +457,14 @@ export async function normalizeContent(
     return;
   }
   if (content.type === 'reply') {
-    // Inline thread replies wrap the real content; unwrap it.
+    // Inline thread replies wrap the real content; unwrap it and keep the
+    // quoted message's id (plus its text, when the provider resolved it).
+    const id = content.target?.id;
+    if (id) {
+      const text = quotedText(content.target?.content);
+      const direction = content.target?.direction;
+      out.replyTo = { id, ...(text && { text }), ...(direction && { direction }) };
+    }
     await normalizeContent(content.content, readMedia, out);
     return;
   }
@@ -465,6 +477,22 @@ export async function normalizeContent(
     }
     return;
   }
+}
+
+/** Text of a quoted message, without downloading its media. */
+export function quotedText(content: SpectrumContent | undefined): string {
+  if (!content || typeof content !== 'object') return '';
+  if (content.type === 'text') return content.text ?? '';
+  if (content.type === 'attachment' || content.type === 'voice')
+    return `[${content.type === 'voice' ? 'voice message' : 'attachment'}]`;
+  if (content.type === 'group') {
+    return (content.items ?? [])
+      .map((i) => quotedText(i?.content))
+      .filter(Boolean)
+      .join('\n');
+  }
+  if (content.type === 'reply') return quotedText(content.content);
+  return '';
 }
 
 /** Append a visible note for media that failed to download. */
@@ -659,6 +687,7 @@ export function createPhotonAdapter(
 
     const sender = message.sender?.id ?? platformId;
     const senderName = sender;
+    const replyTo = out.replyTo ? await resolveReplyTo(space, out.replyTo, isGroup ? undefined : sender) : undefined;
     const ts = message.timestamp;
     const timestamp = ts instanceof Date ? ts.toISOString() : ts ? String(ts) : new Date().toISOString();
 
@@ -692,11 +721,40 @@ export function createPhotonAdapter(
         senderName,
         isGroup,
         ...(out.attachments.length > 0 && { attachments: out.attachments }),
+        ...(replyTo && { replyTo }),
       },
       timestamp,
     };
     await setupConfig.onInbound(platformId, null, inbound);
     log.info('Photon message received', { platformId, isGroup });
+  }
+
+  /**
+   * Shape an inline reply for the agent-runner formatter, which renders a
+   * <quoted_message> only when both sender and text are set. When the
+   * provider gave only the target id, look the message up in its space.
+   */
+  async function resolveReplyTo(
+    space: SpectrumSpace,
+    quoted: { id: string; text?: string; direction?: string },
+    dmPeer: string | undefined,
+  ): Promise<{ id: string; sender?: string; text?: string }> {
+    let target: SpectrumTargetMessage | undefined;
+    if (!quoted.text || !quoted.direction) {
+      try {
+        target = await space.getMessage?.(quoted.id);
+      } catch (err) {
+        // Not every provider can look messages up; the reply still goes through.
+        log.debug('Photon: could not look up quoted message', { messageId: quoted.id, err });
+      }
+    }
+    const text = quoted.text || quotedText(target?.content);
+    const direction = target?.direction ?? quoted.direction;
+    // Our own sends carry no useful sender id; "you" reads as the agent's own
+    // message. An inbound message in a DM can only be from the other person.
+    const sender =
+      direction === 'outbound' ? 'you' : (target?.sender?.id ?? (direction === 'inbound' ? dmPeer : undefined));
+    return { id: quoted.id, ...(text && { text }), ...(sender && { sender }) };
   }
 
   /** The re-subscribing inbound consumer loop. */
