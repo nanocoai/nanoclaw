@@ -32,7 +32,7 @@ import {
   ECHO_MAX_AGE_MS,
   ECHO_TIMELINE_SURFACE,
 } from './config.js';
-import { loadHotCandidates, selectEchoTargets, selectHotSessions, truncateEchoText } from './fan.js';
+import { isGroupThread, loadHotCandidates, selectEchoTargets, selectHotSessions, truncateEchoText } from './fan.js';
 import { mapConcurrent } from './parallel.js';
 
 export const BACKFILL_LIMIT = 12;
@@ -150,8 +150,9 @@ export async function backfillSession(
     // last message.)
     if (!options.created && selectHotSessions(candidates, mg.id, now).some((s) => s.id === session.id)) return;
     // Sources: the hot set of the OTHER sessions — exactly what a live fan
-    // from any of them would have reached.
-    const sources = selectEchoTargets(candidates, session.id, mg.id, now);
+    // from any of them would have reached. A thread of a group conversation
+    // is seeded from the top level only, never from sibling threads.
+    const sources = selectEchoTargets(candidates, session.id, mg.id, now, isGroupThread(mg, session.thread_id));
     if (sources.length === 0) return;
 
     // Catch-up floor: the newest point in the conversation the session already

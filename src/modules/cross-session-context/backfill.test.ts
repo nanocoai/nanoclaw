@@ -189,13 +189,14 @@ describe('backfillSession — new session', () => {
 
   it('seeds group-surface sessions with the channel timeline: channel-timeline surface + channel label', async () => {
     siblings = {
-      'sess-room-t1': {
-        root: { timestamp: iso(NOW - 50 * 60_000), content: chat('thread root msg') },
+      'sess-room': {
+        root: { timestamp: iso(NOW - 50 * 60_000), content: chat('top-level msg') },
         outbound: [{ timestamp: iso(NOW - 46 * 60_000), content: post('top-level agent post') }],
       },
     };
-    recentSessions = [sess('sess-room-t1', 'mg-room', 'slack:C1:1')];
-    topLevelSession = undefined;
+    const top = sess('sess-room', 'mg-room', null);
+    recentSessions = [top];
+    topLevelSession = top;
 
     await backfillSession(AG, { ...(NEW_SESSION as object), messaging_group_id: 'mg-room' } as never, ROOM_MG, {
       created: true,
@@ -208,6 +209,22 @@ describe('backfillSession — new session', () => {
     expect((first.echo as Record<string, unknown>).label).toBe('this channel, just before this conversation');
     const second = JSON.parse(written[1]!.content as string) as Record<string, unknown>;
     expect(second.self).toBe(true);
+  });
+
+  it('never seeds a group thread from sibling threads: a room with no top level seeds nothing', async () => {
+    siblings = {
+      'sess-room-t1': { root: { timestamp: iso(NOW - 50 * 60_000), content: chat('another issue') } },
+    };
+    recentSessions = [sess('sess-room-t1', 'mg-room', 'slack:C1:1')];
+    topLevelSession = undefined;
+
+    await backfillSession(AG, { ...(NEW_SESSION as object), messaging_group_id: 'mg-room' } as never, ROOM_MG, {
+      created: true,
+      now: NOW,
+    });
+
+    expect(written).toHaveLength(0);
+    expect(opened).toHaveLength(0);
   });
 
   it('ignores system-sender roots and caps at BACKFILL_LIMIT newest rows', async () => {
