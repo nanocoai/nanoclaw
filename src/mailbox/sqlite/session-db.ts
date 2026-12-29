@@ -96,12 +96,13 @@ export function nextEvenSeq(db: Database.Database): number {
 export function insertMessage(db: Database.Database, message: InboundWrite, sequence = nextEvenSeq(db)): void {
   const record = createInboundRecord(message, sequence);
   db.prepare(
-    `INSERT INTO messages_in (id, seq, kind, timestamp, status, platform_id, channel_type, thread_id, content, process_after, recurrence, series_id, trigger, source_session_id, on_wake)
-     VALUES (@id, @sequence, @kind, @timestamp, @status, @platformId, @channelType, @threadId, @content, @processAfter, @recurrence, @seriesId, @trigger, @sourceSessionId, @onWake)`,
+    `INSERT INTO messages_in (id, seq, kind, timestamp, status, platform_id, channel_type, thread_id, content, process_after, recurrence, series_id, trigger, source_session_id, on_wake, received_at)
+     VALUES (@id, @sequence, @kind, @timestamp, @status, @platformId, @channelType, @threadId, @content, @processAfter, @recurrence, @seriesId, @trigger, @sourceSessionId, @onWake, @receivedAt)`,
   ).run({
     ...record,
     trigger: record.trigger ? 1 : 0,
     onWake: record.onWake ? 1 : 0,
+    receivedAt: new Date().toISOString(),
   });
 }
 
@@ -120,16 +121,16 @@ export function countDueMessages(db: Database.Database): number {
 
 export function getDueInboundMessages(
   db: Database.Database,
-): Array<{ id: string; timestamp: string; processAfter: string | null }> {
+): Array<{ id: string; receivedAt: string; processAfter: string | null }> {
   return db
     .prepare(
-      `SELECT id, timestamp, process_after AS processAfter FROM messages_in
+      `SELECT id, COALESCE(received_at, timestamp) AS receivedAt, process_after AS processAfter FROM messages_in
        WHERE status = 'pending'
          AND trigger = 1
          AND kind != 'system'
          AND (process_after IS NULL OR datetime(process_after) <= datetime('now'))`,
     )
-    .all() as Array<{ id: string; timestamp: string; processAfter: string | null }>;
+    .all() as Array<{ id: string; receivedAt: string; processAfter: string | null }>;
 }
 
 export function markMessageFailed(db: Database.Database, messageId: string): void {
@@ -322,6 +323,11 @@ export function migrateMessagesInTable(db: Database.Database): void {
     // 1 = only deliver on the container's first poll (fresh start).
     // All existing rows are normal messages, so default 0.
     db.prepare('ALTER TABLE messages_in ADD COLUMN on_wake INTEGER NOT NULL DEFAULT 0').run();
+  }
+  if (!cols.has('received_at')) {
+    // When the host wrote the row. NULL on existing rows is fine — readers
+    // fall back to the platform timestamp.
+    db.prepare('ALTER TABLE messages_in ADD COLUMN received_at TEXT').run();
   }
   // Inboxes created before this index existed (see INBOUND_SCHEMA).
   db.prepare('CREATE INDEX IF NOT EXISTS idx_messages_in_trigger_seq ON messages_in("trigger", seq)').run();

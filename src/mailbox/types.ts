@@ -53,7 +53,7 @@ export interface InboundRoute {
   threadId: string | null;
 }
 
-/** A due trigger message, with the later of its timestamp and process_after. */
+/** A due trigger message, with the later of when the host received it and process_after. */
 export interface DueMessage {
   messageId: string;
   dueSince: string;
