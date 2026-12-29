@@ -23,9 +23,8 @@ type Lockfile = {
 /** A pin `nc:dep` writes into the host package.json (no cwd, or cwd `.`). */
 function hostPin(pin: NpmPin): boolean {
   if (pin.via !== 'nc:dep') return false;
-  const cwd = pin.detail.match(/(?:^| )cwd:(\S+)/)?.[1];
   // normalize, not relative: relative would resolve against process.cwd().
-  return cwd === undefined || path.posix.normalize(`${cwd}/`) === './';
+  return !pin.cwd || path.posix.normalize(`${pin.cwd}/`) === './';
 }
 
 /** The lockfile's entry in the same section: the specifier it was made from, and the version installed. */
