@@ -67,6 +67,13 @@ describe('channelsPinProblems', () => {
     ]);
   });
 
+  it('fails when only the installed version is wrong', () => {
+    const { pkg, lock } = channels('0.3.0', '0.2.9');
+    expect(channelsPinProblems(pins, pkg, lock, 'origin/channels')).toEqual([
+      'chat-adapter: origin/channels has "0.3.0" (lockfile: "0.3.0" -> 0.2.9), the skills pin 0.3.0 (.claude/skills/add-chat/SKILL.md:4)',
+    ]);
+  });
+
   it('fails when a second section lists another version, even while the first one matches', () => {
     const { pkg, lock } = channels('0.3.0', '0.3.0');
     const twice = { ...pkg, devDependencies: { 'chat-adapter': '0.2.0' } };
@@ -106,8 +113,10 @@ describe('channelsPinProblems', () => {
 
   it('tells container pins from host pins without reading the detail text', () => {
     const reworded = new Map([...pins].map(([name, list]) => [name, list.map((p) => ({ ...p, detail: '' }))]));
-    const { pkg, lock } = channels('0.3.0', '0.3.0');
-    expect(channelsPinProblems(reworded, pkg, lock, 'origin/channels')).toEqual([]);
+    const { pkg, lock } = channels('0.2.0', '0.2.0');
+    expect(channelsPinProblems(reworded, pkg, lock, 'origin/channels')).toEqual([
+      'chat-adapter: origin/channels has "0.2.0" (lockfile: "0.2.0" -> 0.2.0), the skills pin 0.3.0 (.claude/skills/add-chat/SKILL.md:4)',
+    ]);
   });
 
   it('passes when channels installs the pinned version, ignoring pins for other package.json files', () => {
@@ -147,7 +156,7 @@ describe('checkChannels', () => {
     writeFileSync(join(root, 'package.json'), JSON.stringify(pkg));
     writeFileSync(join(root, 'pnpm-lock.yaml'), JSON.stringify(lock)); // JSON is valid YAML
     git('init', '--quiet');
-    git('add', '.');
+    git('add', '--force', '.'); // a global ignore rule must not drop a file
     git('commit', '--quiet', '--no-gpg-sign', '-m', 'channels');
     skill('add-chat', SKILL);
   });
