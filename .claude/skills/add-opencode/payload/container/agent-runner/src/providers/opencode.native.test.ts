@@ -1,22 +1,24 @@
 import { it } from 'bun:test';
 import assert from 'node:assert/strict';
 import { spawn, execFileSync } from 'node:child_process';
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, appendFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, mkdirSync, writeFileSync, readFileSync, appendFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { createOpencodeClient } from '@opencode-ai/sdk';
 import { createOpencodeClient as createQuestionClient } from '@opencode-ai/sdk/v2';
 import { OpenCodeProvider, setSharedRuntimeDepsForTesting, destroySharedRuntime } from './opencode.js';
-import { buildOpenCodeServerEnv } from './opencode-config.js';
+import { buildOpenCodeServerEnv, preventOpenCodePluginInstall } from './opencode-config.js';
 import { openCodeInstructionsPath } from './opencode-memory.js';
 import { initTestSessionDb, closeSessionDb } from '../mailbox/sqlite/connection.js';
 import { registerAgentMailbox, resetAgentMailboxForTesting } from '../mailbox/index.js';
 import { SqliteAgentMailbox } from '../mailbox/sqlite/index.js';
+import { PluginHooks } from '../plugin-hooks/index.js';
+import { HookFixture, when } from '../test-utils/plugin-hooks.js';
 
 // Explicit integration check: OPENCODE_TEST_BINARY=/absolute/path/opencode bun test <this file>.
 // The local model fixture exercises the pinned native server and SDK without account credentials.
 it.skipIf(!process.env.OPENCODE_TEST_BINARY)(
-  'runs native turns, compaction, inherited memory, cancellation and a 65-second MCP call',
+  'runs native turns, compaction, inherited memory, plugin tool hooks, cancellation and a 65-second MCP call',
   async () => {
     const binary = process.env.OPENCODE_TEST_BINARY!;
     assert.equal(execFileSync(binary, ['--version'], { encoding: 'utf8' }).trim(), '1.19.6');
@@ -25,6 +27,18 @@ it.skipIf(!process.env.OPENCODE_TEST_BINARY)(
     const records: unknown[] = [];
     let scenario = 'basic';
     let mainCalls = 0;
+    const pluginHooks = new HookFixture()
+      .add('PreToolUse', when('forbidden', { decision: 'deny', reason: 'not in this folder' }))
+      .add('PostToolUse', when('allowed', { additional_context: 'written down' }))
+      .add('PostToolUse', when('missing', { additional_context: 'look in the archive' }));
+    // One per step; the last one is the child's.
+    const hookedCalls = [
+      { name: 'bash', args: { command: 'touch forbidden', description: 'd' } },
+      { name: 'bash', args: { command: 'echo allowed', description: 'd' } },
+      { name: 'read', args: { filePath: 'missing.txt' } },
+      { name: 'task', args: { description: 'child', prompt: 'work', subagent_type: 'general' } },
+      { name: 'bash', args: { command: 'echo from-the-child', description: 'd' } },
+    ];
     const seen: Array<{
       scenario: string;
       title: boolean;
@@ -118,6 +132,7 @@ it.skipIf(!process.env.OPENCODE_TEST_BINARY)(
             19500,
           );
         }
+        if (scenario === 'hooks' && mainCalls <= hookedCalls.length) return streaming('', hookedCalls[mainCalls - 1]);
         if (scenario === 'child' && mainCalls === 1)
           return streaming('', {
             name: 'task',
@@ -187,18 +202,20 @@ await server.connect(new StdioServerTransport());
       spawnServer: async (config) => {
         spawnCount++;
         let spawnLog = '';
+        const env = buildOpenCodeServerEnv(config, {
+          PATH: process.env.PATH,
+          HOME: root,
+          XDG_DATA_HOME: process.env.XDG_DATA_HOME,
+          XDG_CONFIG_HOME: path.join(root, 'config'),
+          XDG_CACHE_HOME: path.join(root, 'cache'),
+          XDG_STATE_HOME: path.join(root, 'state'),
+          OPENCODE_DISABLE_MODELS_FETCH: 'true',
+        });
+        preventOpenCodePluginInstall(env, path.join(root, 'workspace'));
         const proc = spawn(binary, ['serve', '--hostname=127.0.0.1', `--port=${port}`], {
           cwd: path.join(root, 'workspace'),
           detached: true,
-          env: buildOpenCodeServerEnv(config, {
-            PATH: process.env.PATH,
-            HOME: root,
-            XDG_DATA_HOME: process.env.XDG_DATA_HOME,
-            XDG_CONFIG_HOME: path.join(root, 'config'),
-            XDG_CACHE_HOME: path.join(root, 'cache'),
-            XDG_STATE_HOME: path.join(root, 'state'),
-            OPENCODE_DISABLE_MODELS_FETCH: 'true',
-          }),
+          env,
           stdio: ['ignore', 'pipe', 'pipe'],
         });
         proc.stderr.on('data', (data) => {
@@ -253,6 +270,7 @@ await server.connect(new StdioServerTransport());
         legacyCommands: [],
         sources: ['startup', 'compact'],
       });
+      provider.registerPluginHooks(new PluginHooks(pluginHooks.hooks, 'opencode', path.join(root, 'workspace')));
       async function run(name: string, continuation?: string) {
         scenario = name;
         mainCalls = 0;
@@ -352,6 +370,22 @@ await server.connect(new StdioServerTransport());
             request.memory.includes('NATIVE_CORE_INSTRUCTIONS'),
         ),
       );
+      await run('hooks');
+      const toolResults = seen
+        .filter((request) => request.scenario === 'hooks')
+        .flatMap((request) => request.body.messages.filter((message: any) => message.role === 'tool'))
+        .map((message: any) => JSON.stringify(message.content));
+      const gave = (text: string) => toolResults.some((result) => result.includes(text));
+      assert.ok(gave('Blocked by a plugin hook: not in this folder'));
+      assert.ok(!existsSync(path.join(root, 'workspace/forbidden')));
+      assert.ok(gave('allowed\\n\\n\\n<plugin-context>\\nwritten down\\n</plugin-context>'));
+      assert.ok(gave('look in the archive'), 'A failed call must reach PostToolUse');
+      const hooked = pluginHooks.inputs('PostToolUse').map((input) => JSON.stringify(input.tool_input));
+      assert.ok(
+        hooked.some((input) => input.includes('from-the-child')),
+        "A child's calls must reach the hooks",
+      );
+      assert.ok(!hooked.some((input) => input.includes('forbidden')), 'A blocked call has no PostToolUse');
       await run('error');
       await run('mcp');
       assert.ok(
@@ -407,6 +441,7 @@ await server.connect(new StdioServerTransport());
       destroySharedRuntime();
       setSharedRuntimeDepsForTesting();
       backend.stop(true);
+      pluginHooks.remove();
       resetAgentMailboxForTesting();
       closeSessionDb();
       if (composedFactory) registerAgentMailbox(composedFactory);

@@ -52,7 +52,8 @@ routing, without retaining a previous turn's stale memory.
 ## Offline startup
 
 The container supplies generated configuration and disables `.opencode` project
-configuration with `OPENCODE_DISABLE_PROJECT_CONFIG`. It declares no plugin and
+configuration with `OPENCODE_DISABLE_PROJECT_CONFIG`. It declares no plugin,
+except [our own file](#plugin-tool-hooks) when an agent has tool hooks, and
 uses normal native config locations; there is no managed config tree,
 managed `XDG_CONFIG_HOME` override, or config symlink. The host still supplies
 per-session `XDG_DATA_HOME` for persisted native state and the rendered memory
@@ -63,9 +64,10 @@ folder, `<config home>/opencode`. The install blocks OpenCode's event loop for
 about a minute in a new container; one install that reaches the registry
 through a TLS-intercepting gateway measured 6 to 7 minutes. Turns that run
 during that time stall, and the runner's 60 s silence watchdog can kill the
-first one. OpenCode skips the install when it cannot write to that
-folder. Before it starts the server, the provider tries to create a missing
-folder read-only, and leaves a folder another process created first alone. This
+first one. With a plugin declared, OpenCode also waits for the install before it
+answers at all. It skips the install when it cannot write to that folder. Before
+it starts the server, the provider tries to create a missing folder read-only,
+and leaves a folder another process created first alone. This
 only suppresses the install in the default folder, and only when the folder was
 created and the write check fails. A writable existing folder, a process with
 `CAP_DAC_OVERRIDE`, or a writable `OPENCODE_CONFIG_DIR` can still trigger the
@@ -76,6 +78,28 @@ no registry request for `@opencode-ai/plugin`. Offline native tests
 establish that model turns, compaction and Task children work without a
 package-registry response. Existing containers must be recreated after refresh
 to discard config symlinks from the earlier payload.
+
+## Plugin tool hooks
+
+`SessionStart`, `UserPromptSubmit` and `Stop` run in the poll loop, as for every
+provider. `PreToolUse` and `PostToolUse` need to be around the tool call, inside
+the OpenCode server, so for an agent that has them the generated configuration
+names `opencode-plugin-hooks.ts` as an OpenCode plugin. It asks the runner over
+the shared socket (`plugin-hooks/tool-hooks.ts`), and the runner runs the hooks.
+It is named by path, which needs no package install. OpenCode does not read a
+plugin's `hooks.json` itself, so no hook runs twice.
+
+- Tools of Task children are covered.
+- OpenCode does not tell plugins about a call that failed. Its `PostToolUse` runs
+  just before the model's next step, when the plugin sees the error in the
+  conversation. A call that ends the turn, or that was cancelled, gets none.
+- Context added to a failed call is kept in memory: after a server restart the
+  model sees the plain error again.
+- `tool_profile` is left out where OpenCode does not report enough: the result of
+  a command that was stopped (no exit code), of `webfetch` (no status code) and of
+  `websearch` (one text), a failed MCP call, images and PDFs, and an MCP tool name
+  that two servers could own. An MCP tool whose name has characters outside
+  `[a-zA-Z0-9_-]` is reported with `_` in their place, as OpenCode renames it.
 
 ## MCP timing
 

@@ -55,12 +55,13 @@ Automatic help before payload
 installation is optional and is not part of the runtime contract.
 
 Install and refresh require host contract version 1, credential-connection
-seam version 1 or later, and a runtime contract with `memoryBudgetChars`. The
+seam version 1 or later, a runtime contract with `memoryBudgetChars`, and the
+runner's connection for plugin tool hooks (`plugin-hooks/tool-hooks.ts`). The
 compatibility predicate below guards every subsequent step, so an unsupported core receives no partial
 payload or dependency changes. Update core first if it reports a missing prerequisite.
 
 ```nc:run effect:refresh capture:opencode_core_ready validate:^yes$
-node -e "const fs=require('fs'); const p='src/provider-contracts/registry.ts', g='setup/gateways/credential-store.ts', r='container/agent-runner/src/provider-contracts/registry.ts'; if(fs.existsSync(p) && /PROVIDER_HOST_CONTRACT_SEAM_VERSION = 1/.test(fs.readFileSync(p,'utf8')) && fs.existsSync(g) && /PROVIDER_CREDENTIAL_CONNECTION_SEAM_VERSION = [1-9]/.test(fs.readFileSync(g,'utf8')) && fs.existsSync(r) && /memoryBudgetChars/.test(fs.readFileSync(r,'utf8'))) console.log('yes'); else console.log('no')"
+node -e "const fs=require('fs'); const p='src/provider-contracts/registry.ts', g='setup/gateways/credential-store.ts', r='container/agent-runner/src/provider-contracts/registry.ts', t='container/agent-runner/src/plugin-hooks/tool-hooks.ts'; if(fs.existsSync(p) && /PROVIDER_HOST_CONTRACT_SEAM_VERSION = 1/.test(fs.readFileSync(p,'utf8')) && fs.existsSync(g) && /PROVIDER_CREDENTIAL_CONNECTION_SEAM_VERSION = [1-9]/.test(fs.readFileSync(g,'utf8')) && fs.existsSync(r) && /memoryBudgetChars/.test(fs.readFileSync(r,'utf8')) && fs.existsSync(t)) console.log('yes'); else console.log('no')"
 ```
 
 Copy only the files listed below from this skill's `payload/` to the matching
@@ -89,6 +90,8 @@ payload/container/agent-runner/src/providers/mcp-to-opencode.test.ts -> containe
 payload/container/agent-runner/src/providers/mcp-to-opencode.ts -> container/agent-runner/src/providers/mcp-to-opencode.ts
 payload/container/agent-runner/src/providers/opencode-config.ts -> container/agent-runner/src/providers/opencode-config.ts
 payload/container/agent-runner/src/providers/opencode-memory.ts -> container/agent-runner/src/providers/opencode-memory.ts
+payload/container/agent-runner/src/providers/opencode-plugin-hooks.test.ts -> container/agent-runner/src/providers/opencode-plugin-hooks.test.ts
+payload/container/agent-runner/src/providers/opencode-plugin-hooks.ts -> container/agent-runner/src/providers/opencode-plugin-hooks.ts
 payload/container/agent-runner/src/providers/opencode-registration.test.ts -> container/agent-runner/src/providers/opencode-registration.test.ts
 payload/container/agent-runner/src/providers/opencode-turn.ts -> container/agent-runner/src/providers/opencode-turn.ts
 payload/container/agent-runner/src/providers/opencode.config.test.ts -> container/agent-runner/src/providers/opencode.config.test.ts
@@ -326,7 +329,8 @@ Put comments on separate lines. These settings affect only OpenCode containers.
 
 Custom model limits and modalities apply only to the main model. NanoClaw supplies
 MCP configuration and container policy. See [ARCHITECTURE.md](ARCHITECTURE.md) for
-turn completion, memory snapshots, offline startup, cancellation, and MCP timeouts.
+turn completion, memory snapshots, offline startup, plugin tool hooks, cancellation,
+and MCP timeouts.
 
 For reproducible native integration coverage, download the official OpenCode
 1.19.6 binary and run from `container/agent-runner`:

@@ -33,7 +33,7 @@ import { execSync } from 'node:child_process';
 
 const roots: string[] = [];
 const skill = path.join('.claude', 'skills', 'add-opencode');
-function root(seam = 1, credentialSeam = 1, runtimeContract = 'memoryBudgetChars?: number;') {
+function root(seam = 1, credentialSeam = 1, runtimeContract = 'memoryBudgetChars?: number;', toolHooks = true) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'opencode-setup-install-'));
   roots.push(root);
   fs.cpSync(path.join(process.cwd(), skill), path.join(root, skill), { recursive: true });
@@ -55,6 +55,10 @@ function root(seam = 1, credentialSeam = 1, runtimeContract = 'memoryBudgetChars
     path.join(root, 'container/agent-runner/src/provider-contracts/registry.ts'),
     `export interface ProviderRuntimeContract { ${runtimeContract} }\n`,
   );
+  if (toolHooks) {
+    fs.mkdirSync(path.join(root, 'container/agent-runner/src/plugin-hooks'));
+    fs.writeFileSync(path.join(root, 'container/agent-runner/src/plugin-hooks/tool-hooks.ts'), 'export {};\n');
+  }
   fs.mkdirSync(path.join(root, 'setup/gateways'), { recursive: true });
   fs.writeFileSync(
     path.join(root, 'setup/gateways/credential-store.ts'),
@@ -89,6 +93,7 @@ describe('OpenCode setup installation and refresh', () => {
   it.each([
     ['credential connections', () => root(1, 0)],
     ['a runtime memory budget', () => root(1, 1, '')],
+    ['plugin tool hooks', () => root(1, 1, undefined, false)],
   ])('refuses a core without %s before changing its payload or dependencies', async (_missing, oldCore) => {
     const directory = oldCore();
     const before = tree(directory);

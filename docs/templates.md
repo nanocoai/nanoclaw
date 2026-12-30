@@ -263,8 +263,10 @@ stdout; the
 | `PostToolUse` | after each tool call, also a failed one | add context |
 | `Stop` | when the agent has answered and nothing is waiting | send it back to work, at most 3 times in a row |
 
-- **Claude only, for now.** With any other provider none of the plugin's hooks
-  run, and the log says so.
+- **Claude and OpenCode, for now.** With any other provider none of the plugin's
+  hooks run, and the log says so. Some moments are not reported:
+  - OpenCode: no `PostToolUse` after a cancelled call, or after a failed one when
+    the agent takes no further step.
 - **Where they run:** in the agent's container, with the agent's own rights and
   the plugin folder as working directory. The standard image has `bash`, `node`,
   `bun` and `perl`; it has no Python, Ruby or `jq`. Ship what you need in the
@@ -275,6 +277,8 @@ stdout; the
   it in its log. Other messages that arrived with it are answered as usual.
 - **Limits:** 30 seconds per run (120 for `Stop`), and 10,000 characters of
   context or reason. A new message never waits for a `Stop` hook.
+- **A long MCP result** reaches the hook whole, also when the agent gets it cut
+  short.
 - **A hook that fails is ignored** and the work goes on, so hooks are helpers,
   not a security boundary. They also see every message and tool call of the
   agent: install only plugins you trust.
