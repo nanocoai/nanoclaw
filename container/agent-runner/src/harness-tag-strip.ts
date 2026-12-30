@@ -6,9 +6,13 @@
  * tag attributes and whitespace/newlines allowed — anchored to the END of the
  * string only, so legitimate content that *discusses* these tags mid-text is
  * never touched.
+ *
+ * One `\s` before the attributes, not `\s+` and a `\s*` after them: with more
+ * than one way to match the same whitespace, crafted model output backtracks
+ * exponentially.
  */
 const TRAILING_HARNESS_TAGS_RE =
-  /(?:\s*<\/?(?:parameter|invoke|function_calls|function_results|dispatch)(?:\s+[^<>]*?)?\s*>)+\s*$/i;
+  /(?:\s*<\/?(?:parameter|invoke|function_calls|function_results|dispatch)(?:\s[^<>]*)?>)+\s*$/i;
 
 /**
  * Remove a trailing run of orphan opening or closing harness tags from text

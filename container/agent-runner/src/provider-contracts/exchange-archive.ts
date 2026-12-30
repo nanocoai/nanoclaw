@@ -1,7 +1,7 @@
 import fs from 'fs';
 import path from 'path';
 
-import { TIMEZONE, formatLocalStamp } from '../timezone.js';
+import { getTimezone, formatLocalStamp } from '../timezone.js';
 
 /**
  * Per-thread conversation archive for providers whose harness keeps no
@@ -93,7 +93,7 @@ export function planProviderExchangeArchive(
     '',
     '---',
     '',
-    `Archived: ${formatLocalStamp(options.timestamp, TIMEZONE)} · Status: ${options.status}`,
+    `Archived: ${formatLocalStamp(options.timestamp, getTimezone())} · Status: ${options.status}`,
     '',
     `**User**: ${truncate(options.prompt)}`,
     '',
@@ -117,7 +117,7 @@ function threadArchiveFilename(
   const existing = entries.find((file) => dated.test(file) && file.replace(dated, '') === suffix);
   if (existing) return existing;
   // Local calendar day, so evening sessions west of UTC keep today's date.
-  return `${formatLocalStamp(timestamp, TIMEZONE).slice(0, 10)}-${suffix}`;
+  return `${formatLocalStamp(timestamp, getTimezone()).slice(0, 10)}-${suffix}`;
 }
 
 function sanitizeSlug(value: string): string {
