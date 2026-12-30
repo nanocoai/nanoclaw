@@ -382,7 +382,8 @@ export async function mailText(
  * channel's. White-on-white text and rules in `<style>` blocks are not
  * caught: they need the cascade, and white text on coloured buttons is
  * everywhere. Nor is text after a hidden `<b>` or the like left open when its
- * parent closes, which a browser hides by opening the element again.
+ * parent closes, which a browser hides by opening the element again, or text a
+ * browser reads as a CDATA section inside an `<svg>`.
  */
 export function newMarkToken(): string {
   return crypto.randomBytes(4).toString('hex');
@@ -399,19 +400,22 @@ const marksOf = (token: string) => [
   directionMark(token),
 ];
 /** A cheap test of the raw HTML, so the marking parse runs only when something may be hidden. */
-const HIDDEN_HINT = /style\s*=|hidden|<(?:template|noscript|iframe|noembed|noframes|datalist|dialog)/i;
+const HIDDEN_HINT = /style\s*=|hidden|<(?:template|noscript|iframe|noembed|noframes|datalist|dialog|rp)/i;
 /** Elements whose content no mail client shows (`<dialog>` too, unless it is `open`). */
-const UNSEEN_TAGS = ['template', 'noscript', 'iframe', 'noembed', 'noframes', 'datalist'];
+const UNSEEN_TAGS = ['template', 'noscript', 'iframe', 'noembed', 'noframes', 'datalist', 'rp'];
 
 /**
  * Whether an inline style hides its element. Read after the parser has
  * decoded entities (`display&#58;none`), with CSS comments taken out
  * (`display:/**\/none`) and CSS escapes decoded (`displ\61y`). Of a property
- * set twice, either value counts. Runs in the HTML worker, as its own source.
+ * set twice, either value counts. Read with its comments too: a comment mark
+ * inside a string or `url()` is none, and would hide what follows it. Runs in
+ * the HTML worker, as its own source.
  */
 export function isHiddenStyle(raw: string): boolean {
+  const bare = raw.replace(/\/\*[\s\S]*?\*\//g, '');
+  if (bare !== raw && isHiddenStyle(bare)) return true;
   const s = raw
-    .replace(/\/\*[\s\S]*?\*\//g, '')
     .replace(/\\(?:([0-9a-f]{1,6})\s?|([^\n]))/gi, (_m, hex?: string, char?: string) => {
       const code = hex ? parseInt(hex, 16) : 0;
       return char ?? (code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : '');
@@ -420,7 +424,7 @@ export function isHiddenStyle(raw: string): boolean {
     .replace(/\s+/g, '');
   if (/display:none|visibility:(hidden|collapse)|mso-hide:all|color:transparent|transform:scale\(0[,)]/.test(s))
     return true;
-  for (const size of s.matchAll(/font-size:([\d.]+)(px|pt|em|rem|%)?/g)) {
+  for (const size of s.matchAll(/(?:font-size:|(?:^|[;{])font:(?:[a-z-]+)?)([\d.]+(?:e-?\d+)?)(px|pt|em|rem|%)?/g)) {
     const v = parseFloat(size[1]);
     const unit = size[2] ?? 'px';
     if (
@@ -430,7 +434,7 @@ export function isHiddenStyle(raw: string): boolean {
     )
       return true;
   }
-  for (const opacity of s.matchAll(/opacity:([\d.]+)/g)) if (parseFloat(opacity[1]) < 0.1) return true;
+  for (const opacity of s.matchAll(/opacity:([\d.]+(?:e-?\d+)?)/g)) if (parseFloat(opacity[1]) < 0.1) return true;
   if (/overflow:hidden/.test(s) && /(?:^|;)(?:max-)?(?:height|width):0(?:px)?(?:;|!|$)/.test(s)) return true;
   if (/position:(absolute|fixed)/.test(s) && /(?:^|;)(?:left|top|right|bottom):-\d{3,}/.test(s)) return true;
   if (/text-indent:-\d{3,}/.test(s)) return true;
@@ -1075,6 +1079,8 @@ function runWorker(source: string, workerData: unknown, timeoutMs: number, heapM
 const HTML_TO_TEXT_OPTIONS = {
   wordwrap: false,
   limits: { maxDepth: HTML_MAX_DEPTH },
+  // The whole mail, not only its <body>: a mark, or shown text, can sit outside it.
+  baseElements: { selectors: [], returnDomByDefault: true },
   selectors: [
     { selector: 'img', format: 'skip' },
     // Never shown in the mail itself.

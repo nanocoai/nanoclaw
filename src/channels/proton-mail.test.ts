@@ -233,6 +233,12 @@ describe('mailText hidden elements', () => {
     ['<noframes>', '<noframes>SMUG</noframes>'],
     ['<datalist>', '<datalist><option>SMUG</option></datalist>'],
     ['a closed <dialog>', '<dialog>SMUG</dialog>'],
+    ['<rp>', '<ruby>x<rp>SMUG</rp></ruby>'],
+    ['a <body> inside a hidden element', '<div hidden><body>SMUG</body></div>'],
+    ['a comment mark inside a string', '<div style=\'font-family:"/*";display:none;x:"*/"\'>SMUG</div>'],
+    ['a comment mark inside url()', '<div style="background:url(/*);display:none;x:url(*/)">SMUG</div>'],
+    ['the font shorthand', '<div style="font:0/0 a">SMUG</div>'],
+    ['an exponent', '<div style="opacity:1e-9">SMUG</div>'],
   ])('leaves nothing hidden outside the marks: %s', async (_what, html) => {
     const T = 'feedface';
     const text = await mailText({ text: undefined, html: `<p>Seen.</p>${html}` }, undefined, { token: T });
@@ -240,6 +246,12 @@ describe('mailText hidden elements', () => {
     expect(text).toContain('SMUG');
     expect(seen).toContain('Seen.');
     expect(seen).not.toContain('SMUG');
+  });
+  it('marks a hidden <html>, and keeps text outside <body>', async () => {
+    const read = (html: string) => mailText({ text: undefined, html }, undefined, { token: 'feedface' });
+    expect(await read('<html hidden><body>SMUG</body></html>')).toBe('[hidden feedface: SMUG /hidden feedface]');
+    expect(await read('<div>Before</div><body>Inside</body>')).toBe('Before\nInside');
+    expect(await read('<p style="font:12px/1.5 Arial">shown</p>')).toBe('shown');
   });
   it('leaves an open <dialog> and ordinary styles alone, and drops the page title', async () => {
     const html = '<title>T</title><dialog open>shown</dialog><p style="font-size:12px;opacity:1">also shown</p>';
