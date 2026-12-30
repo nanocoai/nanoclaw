@@ -107,6 +107,19 @@ export class DisconnectedDuringRetry extends Error {
 }
 
 /**
+ * A send that failed because the socket is down, so nothing went out and it
+ * can wait for the reconnect without risk of going twice. Besides a drop
+ * between attempts this is Baileys' `Connection Closed` (428), thrown before
+ * the message is written. Baileys can close its socket up to 30s before it
+ * reports `connection: 'close'`; until then the adapter still reads as
+ * connected and every send fails this way.
+ */
+export function isConnectionDown(err: unknown): boolean {
+  if (err instanceof DisconnectedDuringRetry) return true;
+  return (err as { output?: { statusCode?: unknown } } | null)?.output?.statusCode === 428;
+}
+
+/**
  * Run `send`, retrying a transient refusal after each delay; rethrow any other
  * error at once, and the last refusal once the delays run out.
  *
@@ -695,14 +708,15 @@ registerChannelAdapter('whatsapp', {
       try {
         log.info('Flushing outgoing message queue', { count: outgoingQueue.length });
         while (outgoingQueue.length > 0 && connected) {
-          // Peek, so a send cut off by a disconnect keeps its place for the next flush;
-          // a message refused while connected is dropped so it cannot stall the rest.
+          // Peek, so a send cut off by a disconnect keeps its place for the next flush. The host
+          // already counts these as delivered, so a refusal is retried here; one refused every
+          // time while connected is dropped, or it would stall the rest.
           const item = outgoingQueue[0];
           try {
-            await sendTextNow(item.jid, item.text, item.mentions);
+            await sendRetryingRefusals(item.jid, () => sendTextNow(item.jid, item.text, item.mentions));
             outgoingQueue.shift();
           } catch (err) {
-            if (!connected) break;
+            if (!connected || isConnectionDown(err)) break;
             outgoingQueue.shift();
             log.error('Queued WhatsApp message refused, dropped', { jid: item.jid, err });
           }
@@ -830,20 +844,31 @@ registerChannelAdapter('whatsapp', {
       if (shuttingDown) throw new Error('WhatsApp adapter is shutting down; message left for redelivery');
     }
 
+    /** Hold a text until the next `connection: 'open'` flushes it. */
+    function queueForReconnect(jid: string, text: string, mentions?: string[]): void {
+      outgoingQueue.push({ jid, text, mentions });
+      log.info('WA disconnected, message queued', { jid, queueSize: outgoingQueue.length });
+    }
+
     /**
      * Send for the host's delivery path: a refused send is retried, then thrown,
      * so the host retries and finally marks the row failed, never delivered.
-     * Only a dropped socket (not a shutdown) queues for reconnect.
+     * Only a dropped or closing socket (not a shutdown) queues for reconnect.
      */
     async function sendForDelivery(jid: string, text: string, mentions?: string[]): Promise<string | undefined> {
       assertNotShuttingDown();
-      if (!connected) return sendRawMessage(jid, text, mentions);
+      if (!connected) {
+        queueForReconnect(jid, text, mentions);
+        return;
+      }
       try {
         return await sendRetryingRefusals(jid, () => sendTextNow(jid, text, mentions));
       } catch (err) {
-        if (err instanceof DisconnectedDuringRetry) {
+        if (isConnectionDown(err)) {
           assertNotShuttingDown();
-          return sendRawMessage(jid, text, mentions);
+          // Straight to the queue: `connected` can still be true here, and another send would fail too.
+          queueForReconnect(jid, text, mentions);
+          return;
         }
         log.error('WhatsApp send failed', { jid, err });
         throw err;
@@ -852,8 +877,7 @@ registerChannelAdapter('whatsapp', {
 
     async function sendRawMessage(jid: string, text: string, mentions?: string[]): Promise<string | undefined> {
       if (!connected) {
-        outgoingQueue.push({ jid, text, mentions });
-        log.info('WA disconnected, message queued', { jid, queueSize: outgoingQueue.length });
+        queueForReconnect(jid, text, mentions);
         return;
       }
       try {
@@ -868,6 +892,8 @@ registerChannelAdapter('whatsapp', {
     // --- Socket creation ---
 
     async function connectSocket(): Promise<void> {
+      // Lists cached before the drop may have gone stale while we were offline.
+      userDevicesCache.flushAll();
       const { state, saveCreds } = await useMultiFileAuthState(authDir);
 
       const version = await resolveWaWebVersion();
@@ -1261,6 +1287,7 @@ registerChannelAdapter('whatsapp', {
         if (hasFiles) {
           let captionUsed = false;
           let anyFileSent = false;
+          let connectionDown = false;
           assertNotShuttingDown();
           for (const file of message.files!) {
             try {
@@ -1281,13 +1308,16 @@ registerChannelAdapter('whatsapp', {
               anyFileSent = true;
               if (caption) captionUsed = true;
             } catch (err) {
+              if (!connected || isConnectionDown(err)) connectionDown = true;
               log.error('Failed to send file', { platformId, filename: file.filename, err });
             }
           }
           // Nothing went out: throw before any text is sent, so the host retries the
           // whole message instead of recording it delivered without its files.
           // (A partial failure is only logged above: retrying would resend the files that went.)
-          if (!anyFileSent) {
+          // Except when the connection is down and there is text: the host's tries run out in
+          // seconds, so the text goes on to the reconnect queue below rather than being lost too.
+          if (!anyFileSent && !(connectionDown && text)) {
             throw new Error(`WhatsApp: none of ${message.files!.length} attachment(s) could be sent`);
           }
           if (captionUsed) return; // Text was sent as caption

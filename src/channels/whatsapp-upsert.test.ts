@@ -1,5 +1,5 @@
-import { afterEach, expect, it, vi } from 'vitest';
-import type { ChannelRegistration, ChannelSetup } from './adapter.js';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import type { ChannelAdapter, ChannelRegistration, ChannelSetup } from './adapter.js';
 
 const fixture = vi.hoisted(() => ({
   registrations: new Map<string, ChannelRegistration>(),
@@ -7,6 +7,9 @@ const fixture = vi.hoisted(() => ({
   send: vi.fn(async () => ({ key: { id: 'sent' } })),
   download: vi.fn(async () => Buffer.from('ogg')),
   writeFile: vi.fn(),
+  sockets: 0,
+  socketConfig: undefined as
+    { userDevicesCache: { get(key: string): unknown; set(key: string, value: unknown): void } } | undefined,
 }));
 vi.mock('./channel-registry.js', () => ({
   registerChannelAdapter: (name: string, registration: ChannelRegistration) =>
@@ -16,20 +19,25 @@ vi.mock('../env.js', () => ({ readEnvFile: () => ({ WHATSAPP_ENABLED: 'true', AS
 vi.mock('fs', () => ({ default: { existsSync: () => false, mkdirSync: vi.fn(), writeFileSync: fixture.writeFile } }));
 vi.mock('@whiskeysockets/baileys', () => ({
   downloadMediaMessage: fixture.download,
-  makeWASocket: () => ({
-    ev: {
-      on: (event: string, handler: (event: Record<string, unknown>) => unknown) => fixture.handlers.set(event, handler),
-    },
-    sendMessage: fixture.send,
-    sendPresenceUpdate: async () => {},
-    groupFetchAllParticipating: async () => ({}),
-    end: vi.fn(),
-  }),
+  makeWASocket: (config: never) => {
+    fixture.socketConfig = config;
+    fixture.sockets++;
+    return {
+      ev: {
+        on: (event: string, handler: (event: Record<string, unknown>) => unknown) =>
+          fixture.handlers.set(event, handler),
+      },
+      sendMessage: fixture.send,
+      sendPresenceUpdate: async () => {},
+      groupFetchAllParticipating: async () => ({}),
+      end: vi.fn(),
+    };
+  },
   useMultiFileAuthState: async () => ({ state: { creds: { me: { id: 'bot' } }, keys: {} }, saveCreds: vi.fn() }),
   makeCacheableSignalKeyStore: () => ({}),
   normalizeMessageContent: (message: unknown) => message,
   Browsers: { macOS: () => [] },
-  DisconnectReason: {},
+  DisconnectReason: { loggedOut: 401 },
 }));
 import './whatsapp.js';
 
@@ -186,4 +194,178 @@ it('hands inbound media to the host as base64, never as a path of its own', asyn
   } finally {
     await adapter.teardown();
   }
+});
+
+describe('deliver() when WhatsApp refuses a send or the connection goes', () => {
+  const CHAT = 'c@g.us';
+  const OK = { key: { id: 'sent' } };
+  const refusal = () => Object.assign(new Error('not-acceptable'), { data: 406 });
+  const closed = () => Object.assign(new Error('Connection Closed'), { output: { statusCode: 428 } });
+  const text = (markdown: string) => ({ kind: 'chat', content: { markdown } });
+  const withFile = (markdown?: string) => ({
+    kind: 'chat',
+    content: markdown === undefined ? {} : { markdown },
+    files: [{ filename: 'report.pdf', data: Buffer.from('pdf') }],
+  });
+  const update = (connection: string) => fixture.handlers.get('connection.update')!({ connection });
+  const sentTexts = () =>
+    (fixture.send.mock.calls as unknown as Array<[string, { text?: string }]>).map(([, payload]) => payload.text);
+  let adapter: ChannelAdapter;
+
+  beforeEach(async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => new Response('2.3000.123456')),
+    );
+    vi.spyOn(globalThis, 'setInterval').mockImplementation(() => 0 as never);
+    adapter = (await fixture.registrations.get('whatsapp')!.factory())!;
+    const setup = adapter.setup({ onAction: vi.fn(), onInbound: vi.fn(), onMetadata: vi.fn() } as never);
+    await vi.waitFor(() => expect(fixture.handlers.has('messages.upsert')).toBe(true));
+    update('open');
+    await setup;
+    fixture.send.mockReset().mockResolvedValue(OK);
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+  });
+
+  afterEach(async () => {
+    vi.useRealTimers();
+    await adapter.teardown();
+    fixture.send.mockReset().mockResolvedValue(OK);
+  });
+
+  /** The socket reports its close, and the adapter builds a new one. */
+  async function drop(): Promise<void> {
+    const before = fixture.sockets;
+    update('close');
+    await vi.waitFor(() => expect(fixture.sockets).toBe(before + 1));
+    await vi.advanceTimersByTimeAsync(0);
+  }
+
+  /** Drop, then open again, which flushes the queue. */
+  async function reconnect(): Promise<void> {
+    await drop();
+    update('open');
+    await vi.advanceTimersByTimeAsync(0);
+  }
+
+  it('throws a text refused with 406 every time, after the retries, and does not queue it', async () => {
+    fixture.send.mockRejectedValue(refusal());
+    const delivery = expect(adapter.deliver(CHAT, null, text('hello'))).rejects.toThrow('not-acceptable');
+    await vi.advanceTimersByTimeAsync(30_000);
+    await delivery;
+    expect(fixture.send).toHaveBeenCalledTimes(4);
+
+    fixture.send.mockClear().mockResolvedValue(OK);
+    await reconnect();
+    expect(sentTexts()).toEqual([]);
+  });
+
+  it('queues a text that fails with 428 while the adapter still reads as connected, and sends it once', async () => {
+    fixture.send.mockRejectedValue(closed());
+    await expect(adapter.deliver(CHAT, null, text('hello'))).resolves.toBeUndefined();
+    expect(fixture.send).toHaveBeenCalledTimes(1);
+
+    fixture.send.mockClear().mockResolvedValue(OK);
+    await reconnect();
+    expect(sentTexts()).toEqual(['hello']);
+  });
+
+  it('queues a text whose retry after a 406 finds the socket closing', async () => {
+    fixture.send.mockRejectedValueOnce(refusal()).mockRejectedValue(closed());
+    const delivery = adapter.deliver(CHAT, null, text('hello'));
+    await vi.advanceTimersByTimeAsync(2_000);
+    await expect(delivery).resolves.toBeUndefined();
+
+    fixture.send.mockClear().mockResolvedValue(OK);
+    await reconnect();
+    expect(sentTexts()).toEqual(['hello']);
+  });
+
+  it('queues a text whose socket drops between a 406 and its retry, and sends it once', async () => {
+    fixture.send.mockRejectedValueOnce(refusal());
+    const delivery = adapter.deliver(CHAT, null, text('hello'));
+    await drop();
+    await vi.advanceTimersByTimeAsync(2_000);
+    await expect(delivery).resolves.toBeUndefined();
+    expect(fixture.send).toHaveBeenCalledTimes(1);
+
+    fixture.send.mockClear().mockResolvedValue(OK);
+    update('open');
+    await vi.advanceTimersByTimeAsync(0);
+    expect(sentTexts()).toEqual(['hello']);
+  });
+
+  it.each(['offline', 'closing'])(
+    'sends the text of a message with a file after the reconnect when %s',
+    async (state) => {
+      fixture.send.mockRejectedValue(closed());
+      if (state === 'offline') await drop();
+      await expect(adapter.deliver(CHAT, null, withFile('see attached'))).resolves.toBeUndefined();
+
+      fixture.send.mockClear().mockResolvedValue(OK);
+      await reconnect();
+      expect(sentTexts()).toEqual(['see attached']);
+    },
+  );
+
+  it('still throws when a file with no text fails offline, or a file is refused while connected', async () => {
+    fixture.send.mockRejectedValue(closed());
+    await expect(adapter.deliver(CHAT, null, withFile())).rejects.toThrow('none of 1 attachment');
+
+    fixture.send.mockRejectedValue(new Error('forbidden'));
+    await expect(adapter.deliver(CHAT, null, withFile('see attached'))).rejects.toThrow('none of 1 attachment');
+    fixture.send.mockClear().mockResolvedValue(OK);
+    await reconnect();
+    expect(sentTexts()).toEqual([]);
+  });
+
+  async function queueOffline(...texts: string[]): Promise<void> {
+    await drop();
+    for (const t of texts) await adapter.deliver(CHAT, null, text(t));
+    expect(fixture.send).not.toHaveBeenCalled();
+  }
+
+  it('retries a queued text that gets a 406 during the flush, in order', async () => {
+    await queueOffline('one', 'two');
+    fixture.send.mockRejectedValueOnce(refusal()).mockResolvedValue(OK);
+    update('open');
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(sentTexts()).toEqual(['one', 'one', 'two']);
+  });
+
+  it('keeps a queued text when the flush meets a closing socket, and drops one refused every time', async () => {
+    await queueOffline('one', 'two');
+    fixture.send.mockRejectedValueOnce(closed()).mockResolvedValue(OK);
+    update('open');
+    await vi.advanceTimersByTimeAsync(0);
+    expect(sentTexts()).toEqual(['one']);
+    fixture.send.mockClear();
+    await reconnect();
+    expect(sentTexts()).toEqual(['one', 'two']);
+
+    fixture.send.mockClear();
+    await queueOffline('bad', 'good');
+    fixture.send.mockImplementation((async (_jid: string, payload: { text: string }) => {
+      if (payload.text === 'bad') throw refusal();
+      return OK;
+    }) as never);
+    update('open');
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(sentTexts()).toEqual(['bad', 'bad', 'bad', 'bad', 'good']);
+  });
+
+  it('drops cached device lists when it reconnects', async () => {
+    const cache = fixture.socketConfig!.userDevicesCache;
+    cache.set('user', ['stale']);
+    await reconnect();
+    expect(cache.get('user')).toBeUndefined();
+  });
+
+  it('leaves the message to the host, not the queue, once shutting down', async () => {
+    fixture.send.mockImplementation((async () => {
+      await adapter.teardown();
+      throw closed();
+    }) as never);
+    await expect(adapter.deliver(CHAT, null, text('hello'))).rejects.toThrow('shutting down');
+  });
 });
