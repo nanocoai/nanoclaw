@@ -580,6 +580,8 @@ registerChannelAdapter('whatsapp', {
     let sock: WASocket;
     let connected = false;
     let shuttingDown = false;
+    // Logged out, or the reconnect failed twice: nothing will open a connection before a restart.
+    let gaveUp = false;
     let setupConfig: ChannelSetup;
     // Baileys' device-list cache, held here so a refused send can drop stale lists before retrying.
     const userDevicesCache = createTtlCache(5 * 60_000);
@@ -723,10 +725,15 @@ registerChannelAdapter('whatsapp', {
           // time while connected is dropped, or it would stall the rest.
           const item = outgoingQueue[0];
           if (!waits.has(item.jid)) waits.set(item.jid, newRetryWaits());
-          const used = sock;
+          let used = sock;
+          const send = () => {
+            used = sock;
+            return sendTextNow(item);
+          };
           try {
-            await sendRetryingRefusals(item.jid, () => sendTextNow(item), waits.get(item.jid));
+            await sendRetryingRefusals(item.jid, send, waits.get(item.jid));
             outgoingQueue.shift();
+            waits.delete(item.jid);
           } catch (err) {
             // The socket was replaced while this was failing, and its 'open' found this flush
             // already running: carry on here with the new one.
@@ -890,6 +897,8 @@ registerChannelAdapter('whatsapp', {
     async function sendForDelivery(item: OutgoingText, waits = newRetryWaits()): Promise<string | undefined> {
       assertNotShuttingDown();
       if (!connected) {
+        // Queued, it would be recorded as delivered and then lost at the restart.
+        if (gaveUp) throw new Error('WhatsApp is disconnected and will not reconnect until restarted or re-linked');
         queueForReconnect(item);
         return;
       }
@@ -1012,6 +1021,7 @@ registerChannelAdapter('whatsapp', {
               log.error('Failed to reconnect, retrying in 5s', { err });
               setTimeout(() => {
                 connectSocket().catch((err2) => {
+                  gaveUp = true;
                   log.error('Reconnection retry failed', { err: err2 });
                 });
               }, RECONNECT_DELAY_MS);
@@ -1021,6 +1031,7 @@ registerChannelAdapter('whatsapp', {
             // the next start prompts for a fresh pair — stale creds would
             // 401 again and risk WhatsApp's "can't link new devices now"
             // cooldown.
+            gaveUp = true;
             log.info('WhatsApp logged out');
             try {
               fs.rmSync(authDir, { recursive: true, force: true });
@@ -1359,6 +1370,8 @@ registerChannelAdapter('whatsapp', {
         if (text) {
           const { text: formatted, mentions } = formatWhatsApp(text);
           const prefixed = WHATSAPP_SHARED ? `${ASSISTANT_NAME}: ${formatted}` : formatted;
+          // A refusal is thrown even when some file went out: the host's retry sends that
+          // file twice, but swallowing it would lose the text with nobody told.
           return sendForDelivery({ jid: platformId, text: prefixed, mentions }, waits);
         }
       },

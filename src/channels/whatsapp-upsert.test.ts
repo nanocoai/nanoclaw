@@ -7,6 +7,7 @@ const fixture = vi.hoisted(() => ({
   send: vi.fn(async () => ({ key: { id: 'sent' } })),
   download: vi.fn(async () => Buffer.from('ogg')),
   writeFile: vi.fn(),
+  failSockets: false,
   sockets: 0,
   socketConfig: undefined as
     { userDevicesCache: { get(key: string): unknown; set(key: string, value: unknown): void } } | undefined,
@@ -20,6 +21,7 @@ vi.mock('fs', () => ({ default: { existsSync: () => false, mkdirSync: vi.fn(), w
 vi.mock('@whiskeysockets/baileys', () => ({
   downloadMediaMessage: fixture.download,
   makeWASocket: (config: never) => {
+    if (fixture.failSockets) throw new Error('no network');
     fixture.socketConfig = config;
     fixture.sockets++;
     return {
@@ -486,6 +488,48 @@ describe('deliver() when WhatsApp refuses a send or the connection goes', () => 
     await vi.advanceTimersByTimeAsync(0);
     await approve();
     expect(answered()).toEqual(['on-screen', 'queued']);
+  });
+
+  it('starts a chat’s retry waits afresh once a queued text has gone out', async () => {
+    await queueOffline('one', 'two');
+    for (let i = 0; i < 3; i++) fixture.send.mockRejectedValueOnce(refusal());
+    fixture.send.mockResolvedValueOnce(OK).mockRejectedValueOnce(refusal());
+    update('open');
+    await vi.advanceTimersByTimeAsync(40_000);
+    expect(sentTexts()).toEqual(['one', 'one', 'one', 'one', 'two', 'two']);
+  });
+
+  it('drops a queued text the new socket itself fails, though its first try was on the old one', async () => {
+    await queueOffline('one', 'two');
+    fixture.send.mockRejectedValueOnce(refusal()).mockRejectedValueOnce(new Error('Timed Out'));
+    update('open');
+    await vi.advanceTimersByTimeAsync(0);
+    await reconnect();
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(sentTexts()).toEqual(['one', 'one', 'two']);
+  });
+
+  it('tells the host instead of queueing once logged out, for text and for a file with text', async () => {
+    fixture.handlers.get('connection.update')!({
+      connection: 'close',
+      lastDisconnect: { error: { output: { statusCode: 401 } } },
+    });
+    fixture.send.mockRejectedValue(closed());
+    await expect(adapter.deliver(CHAT, null, text('hello'))).rejects.toThrow('will not reconnect');
+    await expect(adapter.deliver(CHAT, null, withFile('see attached'))).rejects.toThrow('will not reconnect');
+  });
+
+  it('queues through the first failed reconnect, and tells the host once the retry has failed too', async () => {
+    fixture.failSockets = true;
+    try {
+      update('close');
+      await vi.advanceTimersByTimeAsync(1_000);
+      await expect(adapter.deliver(CHAT, null, text('hello'))).resolves.toBeUndefined();
+      await vi.advanceTimersByTimeAsync(5_000);
+      await expect(adapter.deliver(CHAT, null, text('hello'))).rejects.toThrow('will not reconnect');
+    } finally {
+      fixture.failSockets = false;
+    }
   });
 
   it('refuses new messages once shut down', async () => {
