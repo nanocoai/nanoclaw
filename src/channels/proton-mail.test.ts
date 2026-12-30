@@ -246,7 +246,9 @@ describe('mailText hidden elements', () => {
     const read = (html: string) => mailText({ text: undefined, html }, undefined, { token: 'feedface' });
     expect(await read('<html hidden><body>SMUG</body></html>')).toBe('[hidden feedface: SMUG /hidden feedface]');
     expect(await read('<div>Before</div><body>Inside</body>')).toBe('Before\nInside');
-    expect(await read('<p style="font:12px/1.5 Arial">shown</p>')).toBe('shown');
+    for (const font of ['12px/1.5 Arial', 'bold 0.5in Arial', '1em Arial'])
+      expect(await read(`<p style="font:${font}">shown</p>`)).toBe('shown');
+    expect(await read('<p style="font-size:0.01in">tiny</p>')).toContain('[hidden feedface: tiny');
   });
   it('leaves an open <dialog> and ordinary styles alone, and drops the page title', async () => {
     const html = '<title>T</title><dialog open>shown</dialog><p style="font-size:12px;opacity:1">also shown</p>';
