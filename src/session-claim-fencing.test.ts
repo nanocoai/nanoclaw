@@ -9,9 +9,13 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import type { SupervisedHandle, SupervisedSnapshot } from './drivers/session-events.js';
 
 const snapshots: SupervisedSnapshot[] = [];
+const listFailure: { error?: Error } = {};
 vi.mock('./drivers/index.js', () => ({
   getSessionDriver: () => ({
-    listSessions: async () => snapshots,
+    listSessions: async () => {
+      if (listFailure.error) throw listFailure.error;
+      return snapshots;
+    },
     capabilities: () => ({}),
   }),
   isSessionEventsDriver: () => false,
@@ -22,7 +26,7 @@ import {
   _setFinishFenceScheduleForTesting,
   adoptRunningSessions,
   hasHostRuntime,
-  hasRunningContainer,
+  mayHaveUnregisteredContainer,
   honorPendingStopIntents,
   isContainerRunning,
   killContainer,
@@ -110,6 +114,7 @@ beforeEach(async () => {
     approvals: { subscribe: async () => {} },
   });
   snapshots.length = 0;
+  listFailure.error = undefined;
   _resetAdoptionRetryStateForTesting();
   _setFinishFenceScheduleForTesting();
   const db = await initTestDb();
@@ -232,21 +237,41 @@ describe('a survivor whose claim is still leased to another host', () => {
 
   it('is forgotten once its container is gone', async () => {
     await restartInsideLease();
+    expect(hasHostRuntime('sess-1')).toBe(true);
     snapshots.length = 0;
+    // Unlisted is not enough while this host still tracks it (a spawn is tracked before it is listed).
+    await expireOldLease();
+    expect(await mayHaveUnregisteredContainer('sess-1')).toBe(true);
     await retryPendingAdoptions();
     expect(hasHostRuntime('sess-1')).toBe(false);
+    expect(await mayHaveUnregisteredContainer('sess-1')).toBe(false);
   });
 });
 
-describe('hasRunningContainer', () => {
-  it('reads the runtime, not this host’s registry', async () => {
-    expect(await hasRunningContainer('sess-1')).toBe(false);
+describe('mayHaveUnregisteredContainer', () => {
+  it('sees a running container no host tracks, but not a corpse or another session', async () => {
     snapshots.push({ handle: fakeHandle('sess-1', 'corpse').handle, phase: 'terminal' } as SupervisedSnapshot);
     snapshots.push({ handle: fakeHandle('sess-2', 'other').handle, phase: 'running' } as SupervisedSnapshot);
-    expect(await hasRunningContainer('sess-1')).toBe(false);
+    expect(await mayHaveUnregisteredContainer('sess-1')).toBe(false);
     snapshots.push({ handle: fakeHandle('sess-1', 'untracked').handle, phase: 'running' } as SupervisedSnapshot);
-    expect(await hasRunningContainer('sess-1')).toBe(true);
     expect(hasHostRuntime('sess-1')).toBe(false);
+    expect(await mayHaveUnregisteredContainer('sess-1')).toBe(true);
+  });
+
+  it('is true while a live peer holds the claim, even with no container listed yet', async () => {
+    await registerHostInstance({
+      instanceId: 'peer',
+      installId: 'test-install',
+      now: now(),
+      leaseExpiresAt: new Date(Date.now() + 60_000).toISOString(),
+    });
+    await tryClaimSession({ sessionId: 'sess-1', instanceId: 'peer', expectedIncarnation: 0, now: now() });
+    expect(await mayHaveUnregisteredContainer('sess-1')).toBe(true);
+  });
+
+  it('is true when the runtime cannot be asked', async () => {
+    listFailure.error = new Error('daemon unreachable');
+    expect(await mayHaveUnregisteredContainer('sess-1')).toBe(true);
   });
 });
 
@@ -513,13 +538,17 @@ describe('fail-closed adoption', () => {
     await retryPendingAdoptions();
     controls.handle.stop = stop;
     const coordination = await import('./db/coordination.js');
-    const casSpy = vi.spyOn(coordination, 'tryClaimSession').mockResolvedValueOnce(null);
+    const casSpy = vi.spyOn(coordination, 'tryClaimSession').mockResolvedValue(null);
 
     await retryPendingAdoptions();
     await retryPendingAdoptions();
-    casSpy.mockRestore();
-
     expect(controls.stopped).toHaveLength(0);
+    expect(hasHostRuntime('sess-1')).toBe(true);
+
+    // The peer is gone and its container is not: the stop is ours to finish.
+    casSpy.mockRestore();
+    await retryPendingAdoptions();
+    expect(controls.stopped).toEqual(['gateway-adoption-failed']);
   });
 
   it('the sweep retry stops a deferred container the gateway cannot adopt', async () => {

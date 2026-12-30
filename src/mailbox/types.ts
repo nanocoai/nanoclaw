@@ -172,9 +172,8 @@ export interface OutboundMailbox {
   /**
    * Clear crash residue a runtime killed mid-write left behind (see
    * AgentMailbox.isRecoverableResidue). Call only while no runtime can be
-   * writing the session: none registered, spawning, being adopted or stopped
-   * by this host, and no live peer host holding its claim. isContainerRunning
-   * alone is not enough.
+   * writing the session (container-runner's mayHaveUnregisteredContainer);
+   * isContainerRunning alone is not enough.
    */
   recoverResidue?(): void;
   getContainerState(): ContainerState | null;

@@ -44,10 +44,9 @@ import { heartbeatPath, withExistingMailboxSession } from './session-manager.js'
 import {
   getContainerStartedAtMs,
   hasHostRuntime,
-  hasRunningContainer,
-  isClaimedByLivePeer,
   isContainerRunning,
   killContainer,
+  mayHaveUnregisteredContainer,
 } from './container-runner.js';
 import { requestWake } from './request-wake.js';
 import type { Session } from './types.js';
@@ -222,25 +221,15 @@ async function reconcileActiveSession(session: Session, afterRecovery = false): 
  * woken, and its messages and tasks would wait for an unrelated inbound
  * message (upstream #4056). Clears it through the mailbox's writable path
  * (the one deleteOrphanProcessingClaims already uses) only while no runtime
- * can be writing it: nothing in this host holds the session (not registered,
- * spawning, adopting, awaiting adoption or a pending stop), the runtime lists
- * no running container for it, and no other live host process holds its claim.
- * The error itself proves nothing: where file locks do not cross the VM
+ * can be writing it (`mayHaveUnregisteredContainer`). The error itself proves nothing: where file locks do not cross the VM
  * (Docker Desktop), a live container mid-write reads the same as a dead one,
  * and clearing its journal corrupts the database. Spawns nothing. Never throws;
  * true when residue was cleared.
  */
 async function recoverResidue(err: unknown, agentGroupId: string, session: Session): Promise<boolean> {
   try {
-    if (hasHostRuntime(session.id) || !getAgentMailbox().isRecoverableResidue?.(err)) return false;
-    if (await hasRunningContainer(session.id)) {
-      log.warn('Session storage recovery skipped: its container is still running', {
-        agentGroupId,
-        sessionId: session.id,
-      });
-      return false;
-    }
-    if (await isClaimedByLivePeer(session.id)) return false;
+    if (!getAgentMailbox().isRecoverableResidue?.(err)) return false;
+    if (await mayHaveUnregisteredContainer(session.id)) return false;
     const recovered = await withExistingMailboxSession(agentGroupId, session.id, (mailbox) => {
       // Checked again with no await before the writable open: a wake may have
       // started a spawn while the mailbox session opened.
@@ -266,8 +255,15 @@ async function maintainSessionMailbox(
   if (alive) {
     await enforceRunningContainerSla(mailbox, mailbox, session, agentGroupId);
   }
-  if (!alive) {
-    resetStuckProcessingRows(mailbox, mailbox, session, 'container not running');
+  // Not registered is not the same as not running: a container that survived a
+  // host restart still owns its claims until it is adopted or gone. Taking them
+  // would run its message twice, and the delete writes to a database it may be
+  // writing. Asked only when there is a claim to clear.
+  if (!alive && mailbox.getProcessingClaims().length > 0 && !(await mayHaveUnregisteredContainer(session.id))) {
+    // A wake may have started during the await; its container cleans up at start.
+    if (!hasHostRuntime(session.id)) {
+      resetStuckProcessingRows(mailbox, mailbox, session, 'container not running');
+    }
   }
 
   // MODULE-HOOK:scheduling-recurrence:start

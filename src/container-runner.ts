@@ -242,8 +242,8 @@ export function isContainerRunning(sessionId: string): boolean {
  * True while any path in this host holds, or is about to hold, the session's
  * runtime: registered, spawning (its container may be starting before it
  * registers), being re-adopted, or a live survivor awaiting adoption or a stop.
- * Part of the guard for host writes to container-owned storage; see
- * `hasRunningContainer` for what it cannot see.
+ * Only what this process knows: the guard for host writes to container-owned
+ * storage is `mayHaveUnregisteredContainer`.
  */
 export function hasHostRuntime(sessionId: string): boolean {
   return (
@@ -259,11 +259,30 @@ export function hasHostRuntime(sessionId: string): boolean {
  * True when the runtime itself lists a running container for this session,
  * whether or not any host tracks it: a startup listing or a stop that failed
  * leaves one alive that `hasHostRuntime` knows nothing about. Throws when the
- * runtime cannot be asked; a caller must read that as "maybe".
+ * runtime cannot be asked.
  */
-export async function hasRunningContainer(sessionId: string): Promise<boolean> {
+async function hasRunningContainer(sessionId: string): Promise<boolean> {
   const snapshots = await getSessionDriver().listSessions(INSTALL_SLUG);
   return snapshots.some(({ handle, phase }) => handle.key.sessionId === sessionId && phase === 'running');
+}
+
+/**
+ * The guard for host writes to storage a container owns, for a session this
+ * host has not registered (`isContainerRunning` false): true unless it is
+ * certain that no container can be writing. An unregistered container may be a
+ * survivor awaiting adoption, another live host's, or one nothing tracks.
+ * Fails closed when the runtime cannot be asked. Asks the runtime, so call it
+ * only when there is something to write, and check `hasHostRuntime` again right
+ * before the write: a wake may have started during the awaits.
+ */
+export async function mayHaveUnregisteredContainer(sessionId: string): Promise<boolean> {
+  if (hasHostRuntime(sessionId)) return true;
+  try {
+    return (await hasRunningContainer(sessionId)) || (await isClaimedByLivePeer(sessionId));
+  } catch (err) {
+    log.warn('Could not tell whether a container is running — treating it as running', { sessionId, err });
+    return true;
+  }
 }
 
 export function getContainerStartedAtMs(sessionId: string): number | undefined {
@@ -309,7 +328,7 @@ export function resumeGatewaySessionAdmission(): void {
  * within the lease). They are deliberately NOT in the registry — nothing
  * supervises them yet — but they are alive, so the wake path must reclaim them
  * instead of spawning a duplicate, and nothing may write the storage their
- * container owns (`hasHostRuntime`). Cleared on a successful retry or on
+ * container owns (`mayHaveUnregisteredContainer`). Cleared on a successful retry or on
  * discovering the container gone. Losing the claim again keeps the entry: the
  * holder's lease may run out while its container lives on, and only a later
  * retry can then adopt it.
@@ -329,8 +348,8 @@ export function _resetAdoptionRetryStateForTesting(): void {
 }
 
 /**
- * Retry the claim-fenced adoption of a container that survived a failed claim
- * write. Re-lists from the driver (fresher truth than any cached handle):
+ * Retry the claim-fenced adoption of a container startup could not claim (see
+ * `pendingAdoptions`). Re-lists from the driver (fresher truth than any cached handle):
  * container gone → false, a fresh spawn is correct; claim lost to a live
  * host → throws, no spawn either; store still down → throws, wake retries.
  * Otherwise it follows startup adoption: a closed or deleted session's
@@ -361,8 +380,7 @@ async function retryPendingAdoption(sessionId: string): Promise<boolean> {
     // Re-fence first: a live peer may have claimed the session since, making the container its own.
     const incarnation = await claimSessionRun(sessionId, snapshot.handle.name);
     if (incarnation === null) {
-      pendingAdoptions.delete(sessionId);
-      pendingStops.delete(sessionId);
+      // Both entries stay: should that host's lease run out, the container is ours to stop again.
       throw new Error(`session ${sessionId} is claimed by another live host process — leaving its container alone`);
     }
     try {
@@ -374,7 +392,7 @@ async function retryPendingAdoption(sessionId: string): Promise<boolean> {
   }
   const session = await getSession(sessionId);
   if (!session || session.status !== 'active') {
-    // A live peer's container is its own to stop, whatever became of the session.
+    // A live peer's container is its own to stop.
     if (await isClaimedByLivePeer(sessionId)) {
       throw new Error(`session ${sessionId} is claimed by another live host process — leaving its container alone`);
     }
@@ -427,7 +445,7 @@ async function retryPendingAdoption(sessionId: string): Promise<boolean> {
   }
   await markContainerRunning(session.id);
   pendingAdoptions.delete(session.id);
-  log.info('Adopted surviving container on retry after a failed claim write', { sessionId: session.id });
+  log.info('Adopted surviving container on retry', { sessionId: session.id });
   return true;
 }
 
@@ -494,8 +512,8 @@ function logPolicyRefusal(sessionId: string, err: unknown): void {
 
 async function spawnContainer(session: Session): Promise<void> {
   if (pendingAdoptions.has(session.id)) {
-    // A running container is waiting to be re-fenced after a failed adoption
-    // claim. Reclaim it rather than spawning a duplicate; its poll loop picks
+    // A running container is waiting to be re-fenced after startup could not
+    // claim it. Reclaim it rather than spawning a duplicate; its poll loop picks
     // up any pending mail the moment it is ours again.
     if (await retryPendingAdoption(session.id)) return;
     // The retry stops a closed session's survivor; never respawn it from a stale snapshot.
@@ -1104,7 +1122,7 @@ export async function stopOrphanedSessions(): Promise<number> {
 }
 
 /**
- * Retry adoptions a failed claim write deferred. Without this an idle session's
+ * Retry the adoptions startup deferred (see `pendingAdoptions`). Without this an idle session's
  * surviving container stays unadopted, and unchecked against the network
  * policy, until a message wakes it. Never spawns; a wake that arrives meanwhile
  * waits on `adoptionRetries`, then wakes as usual.
