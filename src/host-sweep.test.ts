@@ -442,6 +442,8 @@ describe('getDueInboundMessages', () => {
       { messageId: 'late', dueSince: '2026-04-20T12:00:00.000Z' },
       { messageId: 'task', dueSince: '2026-04-20T11:30:00.000Z' },
     ]);
+    // The three due ones and the future task; never the system row, which no new container reads.
+    expect(inDb.countPendingMessages()).toBe(4);
   });
 });
 

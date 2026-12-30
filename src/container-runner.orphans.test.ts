@@ -222,6 +222,22 @@ describe('a wake that reaches a closed session', () => {
     expect(await stopOrphanedSessions()).toBe(0);
   });
 
+  it('stays closed for an answer only the dead container could read', async () => {
+    await ensureContainerConfig('ag-1');
+    initSessionFolder('ag-1', 'sess-1');
+    await closeSession();
+    await writeSessionMessage('ag-1', 'sess-1', {
+      id: 'qr-1',
+      kind: 'system',
+      timestamp: now(),
+      content: JSON.stringify({ type: 'question_response', questionId: 'q-1', selectedOption: 'yes' }),
+    });
+
+    expect(await wakeContainer({ ...session('sess-1'), status: 'closed' })).toBe(true);
+    expect(prepare).not.toHaveBeenCalled();
+    expect((await getSession('sess-1'))?.status).toBe('closed');
+  });
+
   it('spawns nothing for a deleted session', async () => {
     await getDb().run('DELETE FROM sessions WHERE id = ?', 'sess-1');
     expect(await wakeContainer(session('sess-1'))).toBe(true);

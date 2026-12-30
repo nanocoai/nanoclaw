@@ -450,9 +450,14 @@ function logPolicyRefusal(sessionId: string, err: unknown): void {
   });
 }
 
+/** Due messages a container would pick up: reopening for a system row nobody reads would loop. */
 async function countDue(session: Session): Promise<number> {
   return (
-    (await withExistingMailboxSession(session.agent_group_id, session.id, (mailbox) => mailbox.countDueMessages())) ?? 0
+    (await withExistingMailboxSession(
+      session.agent_group_id,
+      session.id,
+      (mailbox) => mailbox.getDueInboundMessages().length,
+    )) ?? 0
   );
 }
 

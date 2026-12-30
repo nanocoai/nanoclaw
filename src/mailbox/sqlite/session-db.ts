@@ -119,12 +119,18 @@ export function countDueMessages(db: Database.Database): number {
   ).count;
 }
 
-/** Pending messages that will wake the agent, due now or later (a retry in backoff). */
+/**
+ * Pending messages a container would pick up, due now or later (a retry in
+ * backoff). Not system rows: only the tool call that asked reads its answer, so
+ * one that outlived its container stays pending for ever.
+ */
 export function countPendingMessages(db: Database.Database): number {
   return (
-    db.prepare("SELECT COUNT(*) as count FROM messages_in WHERE status = 'pending' AND trigger = 1").get() as {
-      count: number;
-    }
+    db
+      .prepare(
+        "SELECT COUNT(*) as count FROM messages_in WHERE status = 'pending' AND trigger = 1 AND kind != 'system'",
+      )
+      .get() as { count: number }
   ).count;
 }
 
