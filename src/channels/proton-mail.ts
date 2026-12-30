@@ -696,6 +696,9 @@ const TABLE_FORMATTER_SOURCE = String.raw`
 function tableRowsToText(rows) {
   const grid = [];
   const carry = [];
+  // Characters rowspans may still repeat in this table, so that a small mail
+  // cannot fill the worker's memory; past it, a covered place reads as blank.
+  let repeats = 1000000;
   for (const cells of rows) {
     // null: a place covered by a colspan, shown empty, not as a blank. A
     // rowspan's text is repeated in each row it covers, so every row says
@@ -705,7 +708,8 @@ function tableRowsToText(rows) {
     let carried = 0;
     const takeCarried = () => {
       const c = carry[col];
-      line[col] = c.text;
+      repeats -= (c.text || '').length;
+      line[col] = repeats >= 0 || c.text === null ? c.text : '';
       carried++;
       if (--c.left === 0) carry[col] = undefined;
       col++;
@@ -821,7 +825,8 @@ function formatTableRows(elem, walk, builder) {
       if (isTag(n, ['tr'])) {
         flushStray();
         row(n);
-      } else if (n.type === 'tag' && n.name !== 'table' && hasRow(n)) {
+      } else if (n.type === 'tag' && n.name !== 'table' && n.name !== 'a' && hasRow(n)) {
+        // Not through a link, as in cells().
         flushStray();
         visit(n.children);
       } else {

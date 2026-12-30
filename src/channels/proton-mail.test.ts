@@ -1341,6 +1341,9 @@ describe('HTML tables', () => {
   it('keeps text and wrapped cells that sit directly in a row', async () => {
     expect(await read('<table><tr>Loose<td>a</td><td>b</td></tr></table>')).toBe('Loose | a | b');
     expect(await read('<table><tr><form><td>a</td><td>b</td></form></tr></table>')).toBe('a | b');
+    expect(await read('<table><a href="https://e.example/pay"><tr><td>Pay</td></tr></a></table>')).toBe(
+      'Pay [https://e.example/pay]',
+    );
     expect(await read('<table><tr><!-- c -->\n<td>a</td>\n<td>b</td></tr></table>')).toBe('a | b');
   });
 
@@ -1349,7 +1352,7 @@ describe('HTML tables', () => {
     expect(await read(`<table><tr><td rowspan="2">${long}</td><td>one</td></tr><tr><td>two</td></tr></table>`)).toBe(
       `${long}\n\none\n\ntwo`,
     );
-    const row = `<tr>${`<td rowspan=500>${'x'.repeat(400)}</td>`.repeat(40)}</tr>`;
+    const row = `<tr>${`<td rowspan=500>${'x'.repeat(450)}</td>`.repeat(900)}</tr>`;
     const grown = await read(`<table>${row}${'<tr><td>y</td></tr>'.repeat(400)}</table>`);
     expect(grown.length).toBeLessThan(513_000);
     expect(grown).toContain('HTML body cut by the mail channel');
