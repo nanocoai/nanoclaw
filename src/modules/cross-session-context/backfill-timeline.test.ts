@@ -104,6 +104,7 @@ describe('backfill from the recorded timeline', () => {
         id: 'out-1',
         kind: 'chat',
         channelType: 'slack',
+        platformId: 'slack:D1',
         threadId: null,
         content: JSON.stringify({ text: 'Want a tour?' }),
       },

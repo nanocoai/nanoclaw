@@ -15,9 +15,10 @@
  *
  * Rows older than the backfill's horizon (ECHO_MAX_AGE_MS) are never read and
  * are deleted when their conversation records its next row. A session's rows
- * are deleted with the session.
+ * are deleted with the session (foreign key), and a chat's with the chat.
  */
 import { getDb } from '../../db/connection.js';
+import { getMessagingGroup } from '../../db/messaging-groups.js';
 import { log } from '../../log.js';
 import { withExistingMailboxSession } from '../../session-manager.js';
 import type { Session } from '../../types.js';
@@ -68,7 +69,12 @@ const unrecordableRoots = new Set<string>();
 
 const rootRowId = (session: Session): string => `${session.id}:root`;
 
-async function record(
+/**
+ * Callers do not wait for a recording, so its session can be deleted or lose
+ * the chat meanwhile. The insert checks for that and writes nothing; the
+ * table's foreign key covers a delete that runs at the same moment.
+ */
+export async function recordTimelineRow(
   id: string,
   session: Session,
   messagingGroupId: string,
@@ -80,7 +86,8 @@ async function record(
   const inserted = await db.run(
     `INSERT INTO conversation_timeline
        (id, agent_group_id, messaging_group_id, session_id, timestamp, sender, sender_id, text, self, platform_message_id)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+     SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+      WHERE EXISTS (SELECT 1 FROM sessions WHERE id = ? AND messaging_group_id = ?)
      ON CONFLICT (id) DO NOTHING`,
     id,
     session.agent_group_id,
@@ -92,6 +99,8 @@ async function record(
     row.text.slice(0, TIMELINE_TEXT_MAX_CHARS),
     row.self ? 1 : 0,
     row.platformMessageId ?? null,
+    session.id,
+    messagingGroupId,
   );
   if (inserted.changes === 0) return;
   // The Host's clock sets the cutoff: a row dated ahead must not expire the rows before it.
@@ -114,7 +123,7 @@ async function recordRoot(
   const sender = typeof c.sender === 'string' ? c.sender : undefined;
   const senderId = typeof c.senderId === 'string' ? c.senderId : undefined;
   if (!text || senderId === 'system' || sender === 'system' || text.startsWith('System instruction:')) return false;
-  await record(rootRowId(session), session, messagingGroupId, {
+  await recordTimelineRow(rootRowId(session), session, messagingGroupId, {
     timestamp: message.timestamp,
     sender: sender ?? 'user',
     senderId: senderId ?? '',
@@ -173,13 +182,20 @@ export async function recordExistingSessionRoot(session: Session): Promise<void>
 /**
  * An agent post at the conversation's top level, once delivered: the same rows
  * the mailbox's top-level outbound gave (no system or task-log rows, no
- * agent-to-agent rows, no thread or a thread id that names only the chat).
- * Never throws.
+ * agent-to-agent rows, no thread or a thread id that names only the chat). A
+ * post the session sent to another chat is not part of this one. Never throws.
  */
 export async function recordTopLevelPost(
   session: Session,
   agentGroupName: string,
-  message: { id: string; kind: string; channelType: string | null; threadId: string | null; content: string },
+  message: {
+    id: string;
+    kind: string;
+    channelType: string | null;
+    platformId: string | null;
+    threadId: string | null;
+    content: string;
+  },
   platformMessageId: string | null,
   timestamp: string = new Date().toISOString(),
 ): Promise<void> {
@@ -190,7 +206,9 @@ export async function recordTopLevelPost(
     const c = parse(message.content);
     const text = typeof c.text === 'string' ? c.text : '';
     if (!text) return;
-    await record(`${session.id}:out:${message.id}`, session, session.messaging_group_id, {
+    const chat = await getMessagingGroup(session.messaging_group_id);
+    if (chat?.channel_type !== message.channelType || chat.platform_id !== message.platformId) return;
+    await recordTimelineRow(`${session.id}:out:${message.id}`, session, session.messaging_group_id, {
       timestamp,
       sender: agentGroupName,
       senderId: session.agent_group_id,

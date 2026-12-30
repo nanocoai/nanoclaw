@@ -7,7 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { getDb } from '../../db/connection.js';
 import { closeDb, createAgentGroup, createMessagingGroup, initTestDb, runMigrations } from '../../db/index.js';
-import { createSession, deleteSession } from '../../db/sessions.js';
+import { createSession, deleteSession, getSession } from '../../db/sessions.js';
 import type { Session } from '../../types.js';
 import { ECHO_MAX_AGE_MS } from './config.js';
 import {
@@ -22,10 +22,13 @@ import {
 const mailbox = vi.hoisted(() => ({
   roots: new Map<string, { content: string; timestamp: string } | Error>(),
   opened: [] as string[],
+  /** Set: each read waits for it before it answers. */
+  hold: undefined as Promise<void> | undefined,
 }));
 vi.mock('../../session-manager.js', () => ({
   withExistingMailboxSession: async (_g: string, sessionId: string, action: (m: unknown) => unknown) => {
     mailbox.opened.push(sessionId);
+    await mailbox.hold;
     const root = mailbox.roots.get(sessionId);
     if (root instanceof Error) throw root;
     return action({ getConversationRoot: () => root });
@@ -50,15 +53,29 @@ function session(id: string, mg: string | null = 'mg-dm'): Session {
   };
 }
 
+/** The session, with its row in the central DB: nothing is recorded for a session that is gone. */
+async function stored(s: Session): Promise<Session> {
+  if (!(await getSession(s.id))) await createSession(s);
+  return s;
+}
+
 const chat = (text: string, extra: Record<string, string> = {}) =>
   JSON.stringify({ text, sender: 'Alex', senderId: 'U1', ...extra });
-const root = (s: Session, content: string, minutesAgo = 10, kind = 'chat-sdk', channelType = 'slack') =>
-  recordConversationRoot(s, { kind, channelType, content, timestamp: at(minutesAgo) });
-const post = (s: Session, id: string, text: string, threadId: string | null = null, kind = 'chat', minutesAgo = 5) =>
+const root = async (s: Session, content: string, minutesAgo = 10, kind = 'chat-sdk', channelType = 'slack') =>
+  recordConversationRoot(await stored(s), { kind, channelType, content, timestamp: at(minutesAgo) });
+const post = async (
+  s: Session,
+  id: string,
+  text: string,
+  threadId: string | null = null,
+  kind = 'chat',
+  minutesAgo = 5,
+  to = { channelType: 'slack', platformId: 'slack:D1' },
+) =>
   recordTopLevelPost(
-    s,
+    await stored(s),
     'Pete',
-    { id, kind, channelType: 'slack', threadId, content: JSON.stringify({ text }) },
+    { id, kind, ...to, threadId, content: JSON.stringify({ text }) },
     `pm-${id}`,
     at(minutesAgo),
   );
@@ -70,7 +87,23 @@ beforeEach(async () => {
   vi.setSystemTime(NOW);
   mailbox.roots.clear();
   mailbox.opened.length = 0;
+  mailbox.hold = undefined;
   await runMigrations(await initTestDb());
+  await createAgentGroup({ id: 'ag-1', name: 'Pete', folder: 'pete', agent_provider: null, created_at: at(100) });
+  for (const [id, platformId] of [
+    ['mg-dm', 'slack:D1'],
+    ['mg-other', 'slack:C2'],
+  ]) {
+    await createMessagingGroup({
+      id,
+      channel_type: 'slack',
+      platform_id: platformId,
+      name: id,
+      is_group: 0,
+      unknown_sender_policy: 'public',
+      created_at: at(100),
+    });
+  }
 });
 
 afterEach(async () => {
@@ -121,6 +154,14 @@ describe('recording', () => {
     ]);
   });
 
+  it('records only posts to the chat of the session, not those it sends to another chat', async () => {
+    const a = session('a');
+    await post(a, 'o1', 'for this chat');
+    await post(a, 'o2', 'for another chat', null, 'chat', 4, { channelType: 'slack', platformId: 'slack:C2' });
+    await post(a, 'o3', 'same id, another platform', null, 'chat', 3, { channelType: 'teams', platformId: 'slack:D1' });
+    expect((await read(['a'])).map((r) => r.text)).toEqual(['for this chat']);
+  });
+
   it('keeps one row per message when it is recorded again (a redelivery)', async () => {
     const a = session('a');
     await post(a, 'o1', 'once');
@@ -155,14 +196,14 @@ describe('recording', () => {
 describe('the root of a session that already existed', () => {
   it('is the message its mailbox says woke it first', async () => {
     mailbox.roots.set('a', { content: chat('the first mention'), timestamp: at(10) });
-    await recordExistingSessionRoot(session('a'));
+    await recordExistingSessionRoot(await stored(session('a')));
     expect((await read(['a'])).map((r) => [r.text, r.sender, r.self])).toEqual([['the first mention', 'Alex', false]]);
   });
 
   it('is read from the mailbox only while none is recorded', async () => {
     mailbox.roots.set('a', { content: chat('the first mention'), timestamp: at(10) });
-    await recordExistingSessionRoot(session('a'));
-    await recordExistingSessionRoot(session('a'));
+    await recordExistingSessionRoot(await stored(session('a')));
+    await recordExistingSessionRoot(await stored(session('a')));
     expect(mailbox.opened).toEqual(['a']);
   });
 
@@ -173,14 +214,14 @@ describe('the root of a session that already existed', () => {
     ['injected by the Host', 'injected', chat('System instruction: run /welcome'), 10],
   ])('is not recorded when it is %s, and the mailbox is read for it only once', async (_case, id, content, age) => {
     mailbox.roots.set(id, { content, timestamp: at(age) });
-    await recordExistingSessionRoot(session(id));
-    await recordExistingSessionRoot(session(id));
+    await recordExistingSessionRoot(await stored(session(id)));
+    await recordExistingSessionRoot(await stored(session(id)));
     expect(await getDb().all('SELECT id FROM conversation_timeline')).toEqual([]);
     expect(mailbox.opened).toEqual([id]);
   });
 
   it('is read once more when its recorded row has expired, then left alone', async () => {
-    const s = session('outlived');
+    const s = await stored(session('outlived'));
     mailbox.roots.set(s.id, { content: chat('the first mention'), timestamp: at(10) });
     await recordExistingSessionRoot(s);
     vi.setSystemTime(NOW + ECHO_MAX_AGE_MS);
@@ -192,7 +233,7 @@ describe('the root of a session that already existed', () => {
   });
 
   it('is recorded at the next wake after a mailbox read failed', async () => {
-    const a = session('a');
+    const a = await stored(session('a'));
     mailbox.roots.set('a', new Error('mailbox unavailable'));
     await recordExistingSessionRoot(a);
     mailbox.roots.set('a', { content: chat('the first mention'), timestamp: at(10) });
@@ -226,21 +267,55 @@ describe('reading', () => {
 });
 
 describe('clearing', () => {
+  const rows = () => getDb().all('SELECT 1 FROM conversation_timeline');
+
   it("deletes a session's rows with the session", async () => {
-    await createAgentGroup({ id: 'ag-1', name: 'Pete', folder: 'pete', agent_provider: null, created_at: at(100) });
-    await createMessagingGroup({
-      id: 'mg-dm',
-      channel_type: 'slack',
-      platform_id: 'slack:D1',
-      name: 'dm',
-      is_group: 0,
-      unknown_sender_policy: 'public',
-      created_at: at(100),
-    });
-    const a = session('a');
-    await createSession(a);
-    await root(a, chat('gone with it'));
+    await root(session('a'), chat('gone with it'));
+    expect(await rows()).toHaveLength(1);
     await deleteSession('a');
-    expect(await getDb().all('SELECT 1 FROM conversation_timeline')).toEqual([]);
+    expect(await rows()).toEqual([]);
+  });
+
+  it('records nothing for a session deleted while its mailbox was read for the root', async () => {
+    const a = await stored(session('a'));
+    mailbox.roots.set('a', { content: chat('the first mention'), timestamp: at(10) });
+    let release!: () => void;
+    mailbox.hold = new Promise((resolve) => (release = resolve));
+    const recording = recordExistingSessionRoot(a);
+    await vi.waitFor(() => expect(mailbox.opened).toEqual(['a']));
+    await deleteSession('a');
+    release();
+    await recording;
+    expect(await rows()).toEqual([]);
+  });
+
+  it('records nothing once the session is gone or no longer has the chat', async () => {
+    const message = { kind: 'chat', channelType: 'slack', content: chat('too late'), timestamp: at(1) };
+    const outbound = { id: 'o1', kind: 'chat', channelType: 'slack', platformId: 'slack:D1', threadId: null };
+    const gone = await stored(session('gone'));
+    await deleteSession('gone');
+    const unbound = await stored(session('unbound'));
+    await getDb().run('UPDATE sessions SET messaging_group_id = NULL WHERE id = ?', 'unbound');
+    for (const s of [gone, unbound]) {
+      await recordConversationRoot(s, message);
+      await recordTopLevelPost(s, 'Pete', { ...outbound, content: chat('too late') }, null);
+    }
+    expect(await rows()).toEqual([]);
+  });
+
+  it("deletes a session's rows wherever the session is deleted, and refuses a row for a missing one", async () => {
+    const a = await stored(session('a'));
+    const message = { id: 'o1', kind: 'chat', channelType: 'slack', platformId: 'slack:D1', threadId: null };
+    await recordTopLevelPost(a, 'Pete', { ...message, content: chat('posted') }, null);
+    expect(await rows()).toHaveLength(1);
+    await getDb().run("DELETE FROM sessions WHERE id = 'a'");
+    expect(await rows()).toEqual([]);
+    await expect(
+      getDb().run(
+        `INSERT INTO conversation_timeline (id, agent_group_id, messaging_group_id, session_id, timestamp, sender, sender_id, text, self)
+         VALUES ('late', 'ag-1', 'mg-dm', 'a', ?, 'Pete', 'ag-1', 'late', 1)`,
+        at(1),
+      ),
+    ).rejects.toThrow(/foreign key/i);
   });
 });

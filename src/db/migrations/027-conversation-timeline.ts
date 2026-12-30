@@ -5,8 +5,11 @@ import type { Migration } from './index.js';
  * session backfill (src/modules/cross-session-context/timeline.ts): a
  * session's root user message and its top-level agent posts. The backfill
  * reads these rows instead of opening each sibling session's mailbox.
- * No foreign key, like the host-coordination tables: a deleted session's rows
- * are cleared where the session is deleted.
+ * Nothing waits for a row to be written, so one can be on its way in while its
+ * session is deleted. The foreign key settles that in the database: the delete
+ * takes the rows with it, and a row that comes later is refused. There is none
+ * to the chat: an insert locks each row it refers to, and with two it can
+ * deadlock with a chat delete on PostgreSQL.
  */
 export const migration027: Migration = {
   version: 27,
@@ -17,7 +20,7 @@ export const migration027: Migration = {
         id TEXT PRIMARY KEY,
         agent_group_id TEXT NOT NULL,
         messaging_group_id TEXT NOT NULL,
-        session_id TEXT NOT NULL,
+        session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
         timestamp TEXT NOT NULL,
         sender TEXT NOT NULL,
         sender_id TEXT NOT NULL,

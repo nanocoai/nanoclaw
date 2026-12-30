@@ -417,7 +417,7 @@ CREATE TABLE conversation_timeline (
   id                  TEXT PRIMARY KEY,   -- '<session id>:root' or '<session id>:out:<outbound message id>'
   agent_group_id      TEXT NOT NULL,
   messaging_group_id  TEXT NOT NULL,
-  session_id          TEXT NOT NULL,
+  session_id          TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
   timestamp           TEXT NOT NULL,
   sender              TEXT NOT NULL,
   sender_id           TEXT NOT NULL,
@@ -430,7 +430,8 @@ CREATE INDEX idx_conversation_timeline_conversation
 CREATE INDEX idx_conversation_timeline_session ON conversation_timeline(session_id);
 ```
 
-- No foreign keys: a session's rows are deleted where the session is deleted (`deleteSession`, group delete, messaging-group delete).
+- A session's rows are deleted with the session (`ON DELETE CASCADE`), and a chat's rows by the chat delete. There is no foreign key to the chat: with two, an insert can deadlock with a chat delete on PostgreSQL. A row is inserted only while its session still has that chat, so a recording that lands after the delete leaves nothing.
+- A post a session sends to another chat is not recorded.
 - A new session's root is the message it was created for. For a session that existed before the message now waking it, with no root recorded, the root is read from its own mailbox, so a later message is never recorded as the root.
 - Rows older than the backfill horizon (`ECHO_MAX_AGE_MS`, by the Host's clock) are never read, and are deleted when their conversation records its next row.
 - Access layer: `src/modules/cross-session-context/timeline.ts`
