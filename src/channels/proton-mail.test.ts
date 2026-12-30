@@ -1356,6 +1356,11 @@ describe('HTML tables', () => {
     expect(await read('<table><a href="https://e.example/pay"><tr><td>Pay</td></tr></a></table>')).toBe(
       'Pay [https://e.example/pay]',
     );
+    expect(
+      await read(
+        '<table><tr><input type=hidden><br><td>Apple</td><td>3</td></tr><tr><td>Pear</td><td>4</td></tr></table>',
+      ),
+    ).toBe('Apple | 3\nPear | 4');
     expect(await read('<table><tr><!-- c -->\n<td>a</td>\n<td>b</td></tr></table>')).toBe('a | b');
   });
 

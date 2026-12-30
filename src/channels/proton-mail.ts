@@ -780,7 +780,11 @@ function formatTableRows(elem, walk, builder) {
     (n.children || []).some((c) => isTag(c, ['tr']) || (c.type === 'tag' && c.name !== 'table' && hasRow(c)));
   const hasCell = (n) =>
     (n.children || []).some((c) => isTag(c, ['td', 'th']) || (c.type === 'tag' && c.name !== 'table' && hasCell(c)));
-  const shows = (n) => (n.type === 'text' ? !!n.data.trim() : n.type === 'tag');
+  // Whether it prints anything: a stray <br> or <input> is no column.
+  const shows = (n) =>
+    n.type === 'text'
+      ? !!n.data.trim()
+      : n.type === 'tag' && ((n.name === 'a' && !!(n.attribs || {}).href) || (n.children || []).some(shows));
   const cells = (nodes) => {
     let stray = [];
     const flushStray = () => {
