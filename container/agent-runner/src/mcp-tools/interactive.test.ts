@@ -23,7 +23,8 @@ describe('ask_user_question cancellation', () => {
     const controller = new AbortController();
     const waiting = askUserQuestion.handler(args, { signal: controller.signal });
     while (!getUndeliveredMessages().length) await Bun.sleep(1);
-    const { questionId } = JSON.parse(getUndeliveredMessages()[0].content);
+    const { questionId, expiresAt } = JSON.parse(getUndeliveredMessages()[0].content);
+    expect(Date.parse(expiresAt)).toBeGreaterThan(Date.now());
     const started = Date.now();
     controller.abort();
     const result = await waiting;
