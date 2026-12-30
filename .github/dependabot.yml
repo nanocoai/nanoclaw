@@ -34,6 +34,11 @@ updates:
       default-days: 7
       semver-major-days: 14
     groups:
+      # @clack/prompts pins one exact @clack/core, and each core has its own
+      # cancel symbol: two cores break isCancel. Majors move together too. A
+      # lone core patch can still split them; bright-select.test.ts fails then.
+      clack:
+        patterns: ["@clack/*"]
       dev-minor-patch:
         dependency-type: development
         update-types: [minor, patch]
@@ -44,6 +49,10 @@ updates:
       # Typings follow the Node floor (engines >=22), not the newest Node.
       - dependency-name: "@types/node"
         update-types: ["version-update:semver-major"]
+      # TypeScript 7 moved its compiler API under typescript/unstable/*, and
+      # typescript-eslint supports only <6.1. Stay on 6.x until both catch up.
+      - dependency-name: typescript
+        versions: [">=7.0.0"]
     labels: [dependencies, javascript]
     commit-message:
       prefix: chore

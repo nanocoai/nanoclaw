@@ -210,6 +210,18 @@ Teams CLI:
 "$(npm prefix -g 2>/dev/null)/bin/teams" app update {{teams_app_id}} --color-icon setup/assets/teams/color.png --outline-icon setup/assets/teams/outline.png --json || echo "Icon update failed — cosmetic only, continuing."
 ```
 
+### Turn on file attachments
+
+The CLI creates the app with file support off, and Teams then hides the
+attach button in private chats with the bot. This turns it on before the app
+is installed and checks that Teams kept the change, up to three times because
+Microsoft's service can be briefly unavailable. A failure doesn't stop setup;
+the install message below shows the result:
+
+```nc:run effect:external when:have_creds=no capture:files_state
+for try in 1 2 3; do out=$("$(npm prefix -g 2>/dev/null)/bin/teams" app manifest update {{teams_app_id}} --set-json 'bots[0].supportsFiles=true' --yes --json) && printf '%s' "$out" | jq -e 'if has("verified") then .verified == true else .changes == [] end' >/dev/null && echo on && exit 0; sleep "$try"; done; echo 'not confirmed as on (see "People can'"'"'t attach files" in the add-teams Troubleshooting)'
+```
+
 ### Who owns this bot
 
 The account signed into the Teams CLI is the account that just created the
@@ -272,6 +284,7 @@ Install the bot into Teams:
 1. Open {{install_link}} — Teams opens with the app's install dialog. Click Add.
 2. If you need the link again later, run: teams app get {{teams_app_id}} --install-link
 3. If Teams refuses with a custom-app-upload error, a tenant admin must enable sideloading: Teams Admin Center > Teams apps > Setup policies > Global > "Upload custom apps" = On.
+4. File attachments in private chats with the bot are {{files_state}}.
 Once the app shows up in your Teams sidebar (or app list), continue.
 ```
 
@@ -396,6 +409,7 @@ credentials step):
 
 ```bash
 "$(npm prefix -g)/bin/teams" app create --name "YourBot" --endpoint "https://your-domain/webhook/teams" --sign-in-audience multipleOrgs --json
+"$(npm prefix -g)/bin/teams" app manifest update <teamsAppId from the output> --set-json 'bots[0].supportsFiles=true'
 ```
 
 ```bash
@@ -531,6 +545,20 @@ NOT this failure — that fallback persists fine and is safe to ignore.)
 
 After fixing, sign in again and confirm `teams status` shows logged in, then
 re-run this skill.
+
+### People can't attach files
+
+Teams hides the attach button in private chats when the app has file support
+off. Apps created by an earlier version of this setup have it off too. Sign in
+with `teams login`, then turn it on:
+
+```bash
+teams app manifest update <teams-app-id> --set-json 'bots[0].supportsFiles=true'
+```
+
+Then update the app in Teams. On the manual path, set a higher `version` in
+`setup/assets/teams/manifest.template.json`, build the package again and upload
+it.
 
 ### Bot never receives messages
 

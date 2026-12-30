@@ -33,7 +33,15 @@ import { SqliteStateAdapter } from '../state-sqlite.js';
 import { registerWebhookAdapter } from '../webhook-server.js';
 import { cardProblems, isCardPart, isRecord, type CardPart } from './card-parts.js';
 import { CardTooLongError, cardQuestionTooLong, normalizeOptions, type NormalizedOption } from './ask-question.js';
-import type { ChannelAdapter, ChannelDefaults, ChannelSetup, InboundMessage } from './adapter.js';
+import type {
+  ChannelAdapter,
+  ChannelDefaults,
+  ChannelSetup,
+  HistoryLine,
+  InboundMessage,
+  OutboundFile,
+} from './adapter.js';
+import { markThreadNotFound } from './adapter.js';
 import { INSTANCE_KEY_RE } from './channel-registry.js';
 import { resolveQuestionRender, dispatchQuestionAction } from './question-render-registry.js';
 
@@ -209,7 +217,7 @@ export function attachmentBytesToBase64(data: Buffer | ArrayBuffer | Uint8Array)
  * The Chat SDK reports a handler that throws or a failed state write only
  * through its logger, so `logger: 'silent'` dropped such a message without a
  * trace. Warn and error reach our log; the SDK's debug and info lines go to
- * our debug level.
+ * our debug level, except the info lines that report a lost inbound message.
  */
 export function chatSdkLogger(prefix = 'chat-sdk'): Logger {
   const to =
@@ -220,10 +228,22 @@ export function chatSdkLogger(prefix = 'chat-sdk'): Logger {
     child: (name: string) => chatSdkLogger(`${prefix}:${name}`),
     // SDK debug lines print each message's full text; drop them.
     debug: () => {},
-    info: to('debug'),
+    info: (message, ...args) => to(isLostMessage(message, args[0]) ? 'warn' : 'debug')(message, ...args),
     warn: to('warn'),
     error: to('error'),
   };
+}
+
+/**
+ * In queue mode the SDK drops a held message that waited past its TTL, and
+ * passes older held messages over for the newest (our handlers ignore the
+ * skipped list). It reports both only at info.
+ */
+function isLostMessage(message: string, data: unknown): boolean {
+  if (message === 'message-expired') return true;
+  return (
+    message === 'message-dequeued' && isRecord(data) && typeof data.skippedCount === 'number' && data.skippedCount > 0
+  );
 }
 
 /** Message-text fields the SDK puts in its log data. */
@@ -463,6 +483,14 @@ export interface ChatSdkBridgeConfig {
    * and reactions still target the head of the reply.
    */
   maxTextLength?: number;
+  /**
+   * Whether a send error means the thread no longer exists on the platform.
+   * Such a post into a thread, with nothing of it posted yet, is branded (see
+   * isThreadNotFoundError), so delivery can re-post at the chat's top level.
+   * Never true for other errors. Leave it unset where a thread can have fewer
+   * readers than its chat (a private thread): the re-post would reach more people.
+   */
+  isThreadNotFoundError?: (err: unknown) => boolean;
 }
 
 /**
@@ -592,11 +620,75 @@ export function splitForLimit(text: string, limit: number): string[] {
     if (cut <= 0) cut = remaining.lastIndexOf('\n', limit);
     if (cut <= 0) cut = remaining.lastIndexOf(' ', limit);
     if (cut <= 0) cut = limit;
+    // A lone half of an emoji can't be encoded: Slack's client throws "URI malformed" and retries for ~30 min.
+    if (cut > 1 && isHighSurrogate(remaining.charCodeAt(cut - 1))) cut--;
     chunks.push(remaining.slice(0, cut).trimEnd());
     remaining = remaining.slice(cut).trimStart();
   }
   if (remaining.length > 0) chunks.push(remaining);
   return chunks;
+}
+
+/** How long split-reply progress is kept for a retry, host downtime included. */
+const SPLIT_PROGRESS_TTL_MS = 7 * 24 * 60 * 60_000;
+
+interface SplitProgress {
+  digest: string;
+  posted: number;
+  firstId?: string;
+}
+
+/** Errors from a reply that failed after part of it was posted. */
+const partlyPosted = new WeakSet<object>();
+
+/**
+ * How many parts of one split reply are posted, kept in the bridge's state
+ * store so a delivery retry, even after a restart, resumes there. Kept after
+ * the last part too, for a retry after a failed delivery ack (the outbox files
+ * are gone by then, so they stay out of the digest). A changed text or limit
+ * starts over. Best effort: on a store error the retry posts from part 1.
+ */
+class SplitProgressStore {
+  private readonly key: string;
+  private readonly digest: string;
+  /** Set when the read failed: saving then could overwrite progress this attempt never saw. */
+  private unread = false;
+
+  constructor(
+    private readonly state: SqliteStateAdapter,
+    deliveryId: string,
+    threadId: string,
+    chunks: string[],
+  ) {
+    this.key = `split-progress:${deliveryId}`;
+    this.digest = createHash('sha256')
+      .update(JSON.stringify([threadId, chunks]))
+      .digest('hex');
+  }
+
+  async read(): Promise<SplitProgress | undefined> {
+    const saved = await this.attempt('read', () => this.state.get<SplitProgress>(this.key));
+    if (saved === undefined) this.unread = true; // a missing key reads as null
+    if (!saved || saved.digest !== this.digest) return undefined;
+    log.info('Resuming a split reply after the parts already posted', { key: this.key, posted: saved.posted });
+    return saved;
+  }
+
+  async save(posted: number, firstId: string | undefined): Promise<void> {
+    if (this.unread) return;
+    const progress: SplitProgress = { digest: this.digest, posted, firstId };
+    await this.attempt('save', () => this.state.set(this.key, progress, SPLIT_PROGRESS_TTL_MS));
+  }
+
+  private async attempt<T>(op: string, run: () => Promise<T>): Promise<T | undefined> {
+    try {
+      return await run();
+      // eslint-disable-next-line no-catch-all/no-catch-all -- progress is best effort; the send goes on without it
+    } catch (err) {
+      log.warn('Split reply progress unavailable', { op, key: this.key, err });
+      return undefined;
+    }
+  }
 }
 
 /**
@@ -1265,10 +1357,14 @@ export function createChatSdkBridge(config: ChatSdkBridgeConfig): ChannelAdapter
       const rawText = (content.markdown as string) || (content.text as string);
       const text = rawText ? transformText(rawText) : rawText;
       if (text) {
-        // Attach files if present (FileUpload format: { data, filename })
-        const fileUploads = message.files?.map((f: { data: Buffer; filename: string }) => ({
+        // Attach files if present (FileUpload format: { data, filename, mimeType }).
+        // mimeType must be forwarded: adapters that inline the bytes as a
+        // data URI put it in the content type, and Teams 400s on
+        // application/octet-stream — the adapter's fallback when it's absent.
+        const fileUploads = message.files?.map((f: OutboundFile) => ({
           data: f.data,
           filename: f.filename,
+          mimeType: f.mimeType,
         }));
         // Split if over the adapter's max length. Files ride on the first
         // chunk so the head of the reply still carries them.
@@ -1276,22 +1372,38 @@ export function createChatSdkBridge(config: ChatSdkBridgeConfig): ChannelAdapter
           config.maxTextLength && text.length > config.maxTextLength
             ? splitForLimit(text, config.maxTextLength)
             : [text];
-        let firstId: string | undefined;
-        for (let i = 0; i < chunks.length; i++) {
+        // A retry of a reply that failed mid-split starts at the failed part:
+        // posting from part 1 again repeats what the user already has.
+        const progress =
+          chunks.length > 1 && message.deliveryId && state
+            ? new SplitProgressStore(state, message.deliveryId, tid, chunks)
+            : undefined;
+        const resumed = await progress?.read();
+        let firstId = resumed?.firstId;
+        for (let i = resumed?.posted ?? 0; i < chunks.length; i++) {
           const chunk = chunks[i];
           const attachFiles = i === 0 && fileUploads && fileUploads.length > 0;
-          const result = await adapter.postMessage(
-            tid,
-            attachFiles ? { markdown: chunk, files: fileUploads } : { markdown: chunk },
-          );
-          if (i === 0) firstId = result?.id;
+          try {
+            const result = await adapter.postMessage(
+              tid,
+              attachFiles ? { markdown: chunk, files: fileUploads } : { markdown: chunk },
+            );
+            if (i === 0) firstId = result?.id;
+          } catch (err) {
+            // Teams sends files and caption in one activity. Other adapters may upload files before the caption fails.
+            const filesMayBePosted = attachFiles && adapter.name !== 'teams';
+            if ((i > 0 || filesMayBePosted) && err && typeof err === 'object') partlyPosted.add(err);
+            throw err;
+          }
+          await progress?.save(i + 1, firstId);
         }
         return firstId;
       } else if (message.files && message.files.length > 0) {
         // Files only, no text
-        const fileUploads = message.files.map((f: { data: Buffer; filename: string }) => ({
+        const fileUploads = message.files.map((f: OutboundFile) => ({
           data: f.data,
           filename: f.filename,
+          mimeType: f.mimeType,
         }));
         const result = await adapter.postMessage(tid, { markdown: '', files: fileUploads });
         return result?.id;
@@ -1322,6 +1434,38 @@ export function createChatSdkBridge(config: ChatSdkBridgeConfig): ChannelAdapter
       // the original inbound event.
       await state.subscribe(threadId);
     },
+
+    async readHistory(
+      platformId: string,
+      threadId: string | null,
+      { limit }: { limit: number },
+    ): Promise<HistoryLine[]> {
+      if (threadId !== null && adapter.channelIdFromThreadId(threadId) !== platformId) {
+        throw new Error('History read refused: thread is not in this chat');
+      }
+      // The library reads the platform, or its own cache on platforms without
+      // server-side history.
+      const { messages } =
+        threadId === null
+          ? await chat.history.channel.listMessages(platformId, { limit })
+          : await chat.history.thread.list(threadId, { limit });
+      return messages.map((m) => {
+        // The text an inbound message of this line would carry.
+        const read = { text: m.text };
+        if (m.raw) appendRawText(read, m.raw as Record<string, unknown>, config.extractRawText);
+        return {
+          id: m.id,
+          timestamp: m.metadata.dateSent.toISOString(),
+          senderId: m.author.userId,
+          senderName: m.author.fullName || m.author.userName,
+          text: read.text,
+          isBot: m.author.isBot === true,
+          isSelf: m.author.isMe,
+          threadId: m.threadId,
+          raw: m.raw,
+        };
+      });
+    },
   };
 
   // Only expose openDM when the underlying Chat SDK adapter implements it.
@@ -1334,6 +1478,23 @@ export function createChatSdkBridge(config: ChatSdkBridgeConfig): ChannelAdapter
   // which matches what onInbound stores in messaging_groups — avoiding a
   // duplicate-row / decode-error cascade at delivery time. See user-dm.ts for
   // the direct-addressable fallback when the adapter has no openDM at all.
+  const threadGone = config.isThreadNotFoundError;
+  if (threadGone) {
+    const deliver = bridge.deliver.bind(bridge);
+    bridge.deliver = async (platformId, threadId, message) => {
+      try {
+        return await deliver(platformId, threadId, message);
+      } catch (err) {
+        // Only a new post with nothing of it posted yet: an edit or reaction failing names a
+        // gone message, and a partly posted reply would repeat its posted part elsewhere.
+        const operation = (message.content as Record<string, unknown> | null)?.operation;
+        const isPost = operation !== 'edit' && operation !== 'reaction';
+        const nothingPosted = !(err && typeof err === 'object' && partlyPosted.has(err));
+        throw threadId !== null && isPost && nothingPosted && threadGone(err) ? markThreadNotFound(err) : err;
+      }
+    };
+  }
+
   if (adapter.openDM) {
     bridge.openDM = async (userHandle: string): Promise<string> => {
       const threadId = await adapter.openDM!(userHandle);

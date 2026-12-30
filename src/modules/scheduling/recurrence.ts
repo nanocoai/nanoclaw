@@ -13,13 +13,13 @@
  * direct dynamic import. When scheduling moves to the modules branch in
  * PR #8, the install skill re-fills the marker on install.
  */
-import { CronExpressionParser } from 'cron-parser';
-
 import { resolveGroupTimezone } from '../../container-config.js';
 import { log } from '../../log.js';
 import type { Session } from '../../types.js';
 import type { InboundMailbox } from '../../mailbox/index.js';
+import { parseCronExpression } from './cron.js';
 import { appendRunLog } from './run-log.js';
+import { parseTaskContent } from './task-content.js';
 
 // Consecutive pre-task-script failures (the series' trailing FAILED runs —
 // derived from occurrence rows, no stored counter) throttle a broken monitor
@@ -50,20 +50,48 @@ async function appendHostTaskNote(agentGroupId: string, seriesId: string, note: 
 
 export async function handleRecurrence(inDb: InboundMailbox, session: Session): Promise<void> {
   const recurring = inDb.getCompletedRecurring();
-  // Resolved per call, not cached at module load: a group timezone change
-  // (approved `groups config update --timezone`) must shift the series from
-  // the very next re-arm.
-  const tz = await resolveGroupTimezone(session.agent_group_id);
+  // Unpinned series follow group changes on their next run.
+  let groupTimezone: string | undefined;
 
   for (const msg of recurring) {
     try {
-      // Interpret the cron expression in the user's timezone. v1 did this
+      const tz =
+        parseTaskContent(msg.content).scheduleTimezone ??
+        (groupTimezone ??= await resolveGroupTimezone(session.agent_group_id));
+      // Interpret the cron expression in the schedule's or group's timezone. v1 did this
       // (src/v1/task-scheduler.ts:20-49); without it, a task written "0 9 * * *"
       // by an agent running in a user's local TZ fires at 09:00 UTC instead of
       // 09:00 user-local.
-      const interval = CronExpressionParser.parse(msg.recurrence, { tz });
-      const cronNext = interval.next().toDate();
       const newId = `task-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+      let cronNext: Date;
+      try {
+        cronNext = parseCronExpression(msg.recurrence, { tz }).next().toDate();
+      } catch (err) {
+        // A schedule that cannot produce a next run would fail again on every
+        // sweep. Re-arm PAUSED so the series stays listed and
+        // `ncl tasks update --recurrence` can repair it in place.
+        await inDb.armNextTask(msg.id, {
+          id: newId,
+          seriesId: msg.seriesId,
+          processAfter: new Date().toISOString(),
+          recurrence: msg.recurrence,
+          content: msg.content,
+          status: 'paused',
+        });
+        const reason = err instanceof Error ? err.message : String(err);
+        await appendHostTaskNote(
+          session.agent_group_id,
+          msg.seriesId,
+          `auto-paused: the schedule \`${msg.recurrence}\` cannot be read (${reason}) (host); fix it with \`ncl tasks update --id ${msg.seriesId} --recurrence "<cron>"\`, then \`ncl tasks resume ${msg.seriesId}\``,
+        );
+        log.error('Task series auto-paused: schedule cannot be read', {
+          seriesId: msg.seriesId,
+          recurrence: msg.recurrence,
+          sessionId: session.id,
+          err,
+        });
+        continue;
+      }
 
       const scriptFails = inDb.trailingFailedRuns(msg.seriesId);
 

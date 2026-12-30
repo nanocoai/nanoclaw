@@ -14,6 +14,8 @@ interface TaskListRow {
   failed_runs?: number;
   last_run?: string | null;
   next_run?: string | null;
+  next_run_local?: string | null;
+  timezone?: string;
   status?: string;
   log?: string | null;
   created_at?: string | null;
@@ -69,7 +71,9 @@ export function formatTasksTable(rows: TaskListRow[], now: number = Date.now()):
     String(r.runs ?? 0),
     String(r.failed_runs ?? 0),
     lastRun(r.last_run, now),
-    nextRun(r.next_run, now),
+    r.next_run_local && r.timezone
+      ? `${r.next_run_local} ${r.timezone} (${nextRun(r.next_run, now)})`
+      : nextRun(r.next_run, now),
     r.status ?? '-',
     age(r.created_at, now),
     clip(r.prompt, 40),

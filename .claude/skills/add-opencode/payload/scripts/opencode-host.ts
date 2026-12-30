@@ -8,7 +8,9 @@ import * as p from '@clack/prompts';
 
 import { pathToFileURL } from 'url';
 
-export const OPENCODE_HOST_INSTALL_VERSION = '1.18.25';
+export const OPENCODE_HOST_INSTALL_VERSION = '1.19.6';
+// Oldest host CLI with the maintenance `--prompt` option.
+export const OPENCODE_HOST_MIN_VERSION = '1.18.25';
 
 function managedBinary(root: string): string {
   return path.join(root, 'data', 'host-harness', 'opencode', 'node_modules', '.bin', 'opencode');
@@ -57,7 +59,7 @@ export function findHostOpenCode(root: string): { binary: string; version: strin
     const installed = version(binary, root);
     if (
       installed &&
-      compareVersions(installed, OPENCODE_HOST_INSTALL_VERSION) >= 0 &&
+      compareVersions(installed, OPENCODE_HOST_MIN_VERSION) >= 0 &&
       (!selected || compareVersions(installed, selected.version) > 0) &&
       supportsMaintenancePrompt(binary, root)
     )

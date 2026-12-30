@@ -6,6 +6,7 @@ import { sessionMailboxDir, sessionMailboxPath } from './paths.js';
 export { inboundDbPath, outboundDbPath, sessionMailboxDir, sessionMailboxPath } from './paths.js';
 import {
   countDueMessages,
+  getDueInboundMessages,
   deleteOrphanProcessingClaims,
   ensureSchema,
   getContainerState,
@@ -42,6 +43,7 @@ import {
   cancelAllTasks,
   cancelTask,
   clearRecurrence,
+  compactSupersededOccurrences,
   deleteTask,
   getCompletedRecurring,
   insertTaskRow,
@@ -199,6 +201,12 @@ export function wrapSqliteInbound(db: Database.Database, nextSequence = () => ne
       ),
     insertMessage: async (message) => insertMessage(db, message, nextSequence()),
     countDueMessages: () => countDueMessages(db),
+    getDueInboundMessages: () =>
+      getDueInboundMessages(db).map((row) => {
+        const received = sqliteTimestamp(row.receivedAt);
+        const due = row.processAfter === null ? null : sqliteTimestamp(row.processAfter);
+        return { messageId: row.id, dueSince: due !== null && Date.parse(due) > Date.parse(received) ? due : received };
+      }),
     markMessageFailed: (messageId) => markMessageFailed(db, messageId),
     retryWithBackoff: (messageId, backoffSec) => retryWithBackoff(db, messageId, backoffSec),
     getMessageForRetry: (messageId, status) => {
@@ -209,6 +217,15 @@ export function wrapSqliteInbound(db: Database.Database, nextSequence = () => ne
           processAfter: row.processAfter === null ? null : sqliteTimestamp(row.processAfter),
         }
       );
+    },
+    getInboundRoute: (messageId) => {
+      const row = db
+        .prepare(
+          "SELECT channel_type, platform_id, thread_id FROM messages_in WHERE id = ? AND kind IN ('chat', 'chat-sdk')",
+        )
+        .get(messageId) as
+        { channel_type: string | null; platform_id: string | null; thread_id: string | null } | undefined;
+      return row && { channelType: row.channel_type, platformId: row.platform_id, threadId: row.thread_id };
     },
     applyProcessingAcks: (acks) => applyProcessingAcks(db, acks),
     getDeliveredIds: () => getDeliveredIds(db),
@@ -239,6 +256,7 @@ export function wrapSqliteInbound(db: Database.Database, nextSequence = () => ne
       db.transaction(() => {
         insertTaskRow(db, task, sequence);
         clearRecurrence(db, originalId);
+        compactSupersededOccurrences(db, task.seriesId, sequence);
       })();
     },
     cancelTask: (taskId) => (taskId === undefined ? cancelAllTasks(db) : cancelTask(db, taskId)),
@@ -321,8 +339,16 @@ export function wrapSqliteOutbound(
   source: Database.Database | (() => Database.Database),
   writable: () => Database.Database = () => (typeof source === 'function' ? source() : source),
   nextSequence = () => nextEvenAcross(undefined, writable()),
+  /** The inbound DB: its delivered table holds the platform's id for each delivered post. */
+  inbound?: Database.Database,
 ): OutboundMailbox {
   const readable = () => (typeof source === 'function' ? source() : source);
+  let deliveredLookup: Database.Statement | undefined;
+  const platformMessageId = (outboundId: string): string | undefined => {
+    deliveredLookup ??= inbound?.prepare('SELECT platform_message_id FROM delivered WHERE message_out_id = ?');
+    const row = deliveredLookup?.get(outboundId) as { platform_message_id: string | null } | undefined;
+    return row?.platform_message_id ?? undefined;
+  };
   return {
     getTerminalProcessingAcks: () =>
       (
@@ -419,20 +445,28 @@ export function wrapSqliteOutbound(
     getOutboundHistory: (limit) =>
       (
         readable()
-          .prepare('SELECT timestamp, kind, content FROM messages_out ORDER BY seq DESC LIMIT ?')
-          .all(limit) as MailboxHistoryMessage[]
-      ).map((row) => ({ ...row, timestamp: sqliteTimestamp(row.timestamp) })),
+          .prepare('SELECT id, timestamp, kind, content FROM messages_out ORDER BY seq DESC LIMIT ?')
+          .all(limit) as Array<MailboxHistoryMessage & { id: string }>
+      ).map(({ id, ...row }) => ({
+        ...row,
+        timestamp: sqliteTimestamp(row.timestamp),
+        platformMessageId: platformMessageId(id),
+      })),
     getTopLevelOutbound: (limit) =>
       (
         readable()
           .prepare(
-            "SELECT timestamp, content FROM messages_out WHERE kind NOT IN ('system','task_log') " +
+            "SELECT id, timestamp, content FROM messages_out WHERE kind NOT IN ('system','task_log') " +
               "AND (channel_type IS NULL OR channel_type != 'agent') " +
               "AND (thread_id IS NULL OR thread_id = '' OR thread_id LIKE '%:') " +
               'ORDER BY seq DESC LIMIT ?',
           )
-          .all(limit) as MailboxTimelineMessage[]
-      ).map((row) => ({ ...row, timestamp: sqliteTimestamp(row.timestamp) })),
+          .all(limit) as Array<MailboxTimelineMessage & { id: string }>
+      ).map(({ id, ...row }) => ({
+        ...row,
+        timestamp: sqliteTimestamp(row.timestamp),
+        platformMessageId: platformMessageId(id),
+      })),
     hasMessagesToOtherAgents: (selfAgentGroupId) =>
       readable()
         .prepare("SELECT 1 FROM messages_out WHERE channel_type = 'agent' AND platform_id != ? LIMIT 1")
@@ -494,7 +528,7 @@ export class SqliteAgentMailbox implements AgentMailbox {
       // two-DB split exists to avoid exactly that cross-mount coupling.
       return await action({
         ...wrapSqliteInbound(inbound),
-        ...wrapSqliteOutbound(readableOutbound, writableOutbound),
+        ...wrapSqliteOutbound(readableOutbound, writableOutbound, undefined, inbound),
       });
     } finally {
       inbound.close();

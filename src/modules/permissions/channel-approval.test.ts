@@ -1370,6 +1370,37 @@ describe('unknown-channel registration flow', () => {
 
     await expectCreatedAndWired('Newbie', mgId);
   });
+
+  it('does not upsert a user for chatter in an unwired channel when no name prompt matches', async () => {
+    const { routeInbound } = await import('../../router.js');
+    const unwiredChatter = (platformId: string, senderId: string) => ({
+      channelType: 'telegram',
+      platformId,
+      threadId: null,
+      message: {
+        id: `msg-chatter-${senderId}`,
+        kind: 'chat' as const,
+        content: JSON.stringify({ senderId, sender: 'Passerby', text: 'just chatting' }),
+        timestamp: now(),
+        isMention: false,
+        isGroup: true,
+      },
+    });
+
+    // No name prompt pending: unmentioned message in an unwired group creates no users row.
+    await routeInbound(unwiredChatter('chat-unwired-quiet', 'stranger-1'));
+    expect(await countRows("SELECT COUNT(*) AS c FROM users WHERE id = 'telegram:stranger-1'")).toBe(0);
+
+    // Even while a name prompt IS pending in the owner's DM, chatter in another chat creates no users row
+    // and leaves the pending name prompt intact for the owner's DM reply.
+    const mgId = await pendingRegistration('chat-pending-other');
+    await clickNewAgent(mgId);
+    await routeInbound(unwiredChatter('chat-unwired-quiet', 'stranger-2'));
+    expect(await countRows("SELECT COUNT(*) AS c FROM users WHERE id = 'telegram:stranger-2'")).toBe(0);
+
+    await nameReply('name-reply-after-chatter', 'QuietTest');
+    await expectCreatedAndWired('QuietTest', mgId);
+  });
 });
 
 describe('no-owner / no-agent failure modes', () => {
