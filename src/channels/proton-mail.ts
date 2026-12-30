@@ -424,16 +424,10 @@ export function isHiddenStyle(raw: string): boolean {
     .replace(/\s+/g, '');
   if (/display:none|visibility:(hidden|collapse)|mso-hide:all|color:transparent|transform:scale\(0[,)]/.test(s))
     return true;
-  for (const size of s.matchAll(/(?:font-size:|(?:^|[;{])font:(?:[a-z-]+)?)([\d.]+(?:e-?\d+)?)(px|pt|em|rem|%)?/g)) {
-    const v = parseFloat(size[1]);
-    const unit = size[2] ?? 'px';
-    if (
-      ((unit === 'px' || unit === 'pt') && v < 1) ||
-      ((unit === 'em' || unit === 'rem') && v < 0.1) ||
-      (unit === '%' && v < 10)
-    )
-      return true;
-  }
+  // Each unit in px, near enough to tell unreadable from small.
+  const px: Record<string, number> = { em: 10, rem: 10, '%': 0.1, in: 96, cm: 38, mm: 3.8, pc: 16, vw: 8, vh: 8 };
+  const size = /(?:font-size:|(?:^|[;{])font:(?:[a-z-]+)?)([\d.]+(?:e-?\d+)?)(em|rem|%|in|cm|mm|pc|vw|vh)?/g;
+  for (const m of s.matchAll(size)) if (parseFloat(m[1]) * (px[m[2]] ?? 1) < 1) return true;
   for (const opacity of s.matchAll(/opacity:([\d.]+(?:e-?\d+)?)/g)) if (parseFloat(opacity[1]) < 0.1) return true;
   if (/overflow:hidden/.test(s) && /(?:^|;)(?:max-)?(?:height|width):0(?:px)?(?:;|!|$)/.test(s)) return true;
   if (/position:(absolute|fixed)/.test(s) && /(?:^|;)(?:left|top|right|bottom):-\d{3,}/.test(s)) return true;
@@ -2460,7 +2454,7 @@ function pruneCards(state: AdapterState, now = Date.now()): void {
 }
 
 function openCardCount(state: AdapterState): number {
-  return Object.values(state.cards).filter((c) => !c.answeredAt && !c.closedAt).length;
+  return Object.values(state.cards).filter((c) => (!c.answeredAt || c.unsettled) && !c.closedAt).length;
 }
 
 /** A message id: `<local@domain>`, no space, bracket or comment inside (RFC 5322 §3.6.4). */
