@@ -73,7 +73,23 @@ function formatDestinationNames(names: string[]): string {
   return names.length > 0 ? names.map((name) => `\`${name}\``).join(', ') : '(none)';
 }
 
-if (import.meta.main) {
-  const names = getAllDestinations().map((destination) => destination.name);
-  console.log(buildCompactInstructions(names, getTaskSeriesId()));
+/** Runs as its own process, so it registers and starts the session mailbox itself, like `ncl`. */
+async function main(): Promise<void> {
+  await import('./modules/index.js');
+  const { getAgentMailbox, readMailboxContext } = await import('./mailbox/index.js');
+  const mailbox = getAgentMailbox();
+  await mailbox.start(await readMailboxContext());
+  try {
+    const instructions = await mailbox.run(() =>
+      buildCompactInstructions(
+        getAllDestinations().map((destination) => destination.name),
+        getTaskSeriesId(),
+      ),
+    );
+    console.log(instructions);
+  } finally {
+    await mailbox.stop();
+  }
 }
+
+if (import.meta.main) await main();
