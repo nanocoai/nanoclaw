@@ -289,6 +289,11 @@ function decideContinuationRotation(
   return null;
 }
 
+/** A session's transcript path, or null when it cannot be found. */
+export function findClaudeTranscript(sessionId: string): string | null {
+  return findContinuationFile(path.join(claudeConfigDirectory(), 'projects'), `${sessionId}.jsonl`) ?? null;
+}
+
 /** The transcript's path, null when it does not exist, undefined when the lookup itself failed. */
 function findContinuationFile(root: string, fileName: string): string | null | undefined {
   let directories: string[];

@@ -736,14 +736,20 @@ registerResponseHandler(handleChannelApprovalResponse);
 // Captures the next DM from an approver who clicked "Create new agent",
 // creates the agent immediately, wires the channel, and replays.
 
+const isPromptDm = (event: InboundEvent, prompt: PendingNameInput): boolean =>
+  event.channelType === prompt.dmChannelType &&
+  event.platformId === prompt.dmPlatformId &&
+  (event.instance ?? event.channelType) === prompt.dmInstance;
+
 registerMessageInterceptor(async (event: InboundEvent): Promise<boolean> => {
+  // Runs before routing on every inbound message, and resolving the sender writes a users row:
+  // skip unless a pending name prompt is waiting in this DM.
+  if (![...awaitingNameInput.values()].some((prompt) => isPromptDm(event, prompt))) return false;
   const userId = await extractAndUpsertUser(event);
   if (!userId) return false;
 
   const pending = awaitingNameInput.get(userId);
-  if (!pending) return false;
-  if (event.channelType !== pending.dmChannelType || event.platformId !== pending.dmPlatformId) return false;
-  if ((event.instance ?? event.channelType) !== pending.dmInstance) return false;
+  if (!pending || !isPromptDm(event, pending)) return false;
 
   awaitingNameInput.delete(userId);
 

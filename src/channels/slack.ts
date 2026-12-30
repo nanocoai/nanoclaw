@@ -253,6 +253,33 @@ export interface SlackBridgeOptions {
   instanceKey?: string;
 }
 
+const SLACK_THREAD_GONE = new Set(['thread_not_found', 'message_not_found', 'invalid_thread_ts']);
+
+/**
+ * Whether a Slack send failed because the thread it replied in is gone: the exact
+ * Web API error code (`data.error`, a bare `code`, or the Web API's own message),
+ * through any wrapping error. The outermost Slack code found decides, so
+ * channel_not_found, is_archived, ratelimited or a network error is never a gone thread.
+ */
+export function isSlackThreadNotFound(err: unknown): boolean {
+  for (let e = err, depth = 0; e && typeof e === 'object' && depth < 5; depth++) {
+    const { data, code, message, cause, originalError } = e as {
+      data?: { error?: unknown };
+      code?: unknown;
+      message?: unknown;
+      cause?: unknown;
+      originalError?: unknown;
+    };
+    if (typeof data?.error === 'string') return SLACK_THREAD_GONE.has(data.error);
+    // Slack's codes are lower snake case; a wrapper's (NETWORK_ERROR) or Node's (ECONNRESET) is not, so look inside.
+    if (typeof code === 'string' && /^[a-z][a-z0-9_]*$/.test(code)) return SLACK_THREAD_GONE.has(code);
+    const said = typeof message === 'string' ? /^An API error occurred: (\w+)$/.exec(message)?.[1] : undefined;
+    if (said) return SLACK_THREAD_GONE.has(said);
+    e = cause ?? originalError;
+  }
+  return false;
+}
+
 /**
  * Build one Slack bot identity's bridge from its token set. The default app
  * is the zero-suffix call (used by the registration below); named instances
@@ -293,6 +320,8 @@ export function createSlackBridge(options: SlackBridgeOptions = {}): ChannelAdap
     supportsThreads: true,
     maxTextLength: SLACK_MAX_TEXT_LENGTH,
     defaults: SLACK_DEFAULTS,
+    // Spread, so an older core without this option still type-checks (and ignores it).
+    ...{ isThreadNotFoundError: isSlackThreadNotFound },
   });
   bridge.resolveChannelName = async (platformId: string) => {
     try {

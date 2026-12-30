@@ -94,11 +94,11 @@ describe('Slack bridge splits long replies', () => {
     expect(parts.join(' ').split(/\s+/).filter(Boolean)).toEqual(reply.split(/\s+/).filter(Boolean));
   });
 
-  it('a mention-dense part still fits: the gap covers 500 bare @mentions', () => {
-    const mentions = Array.from({ length: 500 }, (_, i) => `@user${i}`).join(' ');
+  it('a mention-dense part still fits: the gap covers 500 bare @member-id mentions', () => {
+    const mentions = Array.from({ length: 500 }, (_, i) => `@U${String(i).padStart(8, '0')}`).join(' ');
     const part = (mentions + ' ' + 'x'.repeat(slack.SLACK_MAX_TEXT_LENGTH)).slice(0, slack.SLACK_MAX_TEXT_LENGTH);
     const sent = slackMarkdownText(part);
-    expect(sent.length).toBe(part.length + 2 * 500); // each bare @mention gains `<` and `>`
+    expect(sent.length).toBe(part.length + 2 * 500); // each bare @member-id gains `<` and `>`
     expect(sent.length).toBeLessThanOrEqual(SLACK_MARKDOWN_LIMIT);
   });
 

@@ -191,7 +191,11 @@ fix, and re-run validation. Do not mutate the live checkout to repair staging.
 ## 4. Confirm and cut over
 
 Before downtime, show the exact changed files, required migrations, detected
-backup tag, and rollback command. Ask for one confirmation to begin cutover.
+backup tag, rollback command, and validate's `snapshotSpace.summary`. When
+`snapshotSpace.fits` is false, cutover refuses, with NanoClaw still running:
+with `neededBytes` set, help free space first; without it, the measure itself
+failed, so fix the cause the summary names. Ask for one confirmation to begin
+cutover.
 
 ```bash
 pnpm exec tsx "$controller_dir/scripts/update-nanoclaw.ts" cutover \
@@ -276,11 +280,29 @@ Report:
 - detected service mode and health result; and
 - remaining diff from official upstream.
 
-Manual rollback remains available while the snapshot is retained:
+Only roll back if the snapshot exists, the old service hasn't restarted,
+and `status` offers rollback.
 
 ```bash
 pnpm exec tsx scripts/update-nanoclaw.ts rollback --id "$id"
 ```
+
+If `finish` rejects a stale snapshot, keep the live data, set `stale_id="$id"`,
+and restart at step 1. If the new update fails, keep both IDs and errors.
+If it succeeds, check the old ID.
+
+```bash
+pnpm exec tsx "$controller_dir/scripts/update-nanoclaw.ts" status --project-root "$PWD" --id "$stale_id"
+```
+
+Only abandon the old ID if `phase: cutover` and `snapshotStale: true`.
+Wait for other update commands to exit and get operator approval first.
+
+```bash
+pnpm exec tsx "$controller_dir/scripts/update-nanoclaw.ts" abandon --project-root "$PWD" --id "$stale_id"
+```
+
+`abandon` keeps the files. Prune with the **new successful ID** as `id`.
 
 Do not describe the Git tag alone as full rollback. The transaction snapshot is
 what restores SQLite and other mutable local state. Keep the newest successful
