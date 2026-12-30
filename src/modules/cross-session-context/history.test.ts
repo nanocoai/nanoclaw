@@ -148,6 +148,11 @@ describe('sessionHistory', () => {
     it.each([
       ['a reply another thread delivered', { self: true, echo: { surface: 'dm-thread' } }, 'delivered'],
       ['a task run’s delivered message', { self: true, echo: { surface: 'task-delivery' } }, 'delivered'],
+      [
+        'a delivered reply copied before `self` was stored',
+        { senderId: AG, echo: { surface: 'dm-thread' } },
+        'delivered',
+      ],
       ['its own words from the DM timeline', { self: true, echo: { surface: 'dm-timeline' } }, 'earlier'],
       ['its own words from the channel timeline', { self: true, echo: { surface: 'channel-timeline' } }, 'earlier'],
       ['a message that arrived in another thread', { echo: { surface: 'dm-thread' } }, 'received'],

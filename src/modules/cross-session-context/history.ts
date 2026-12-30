@@ -26,7 +26,7 @@ export const HISTORY_TEXT_MAX_CHARS = 200;
 /**
  * What a 'session-echo' row is. The agent never received it as a message here,
  * so unmarked it reads as one nobody answered:
- * - `delivered`: its own reply, copied after another session delivered it;
+ * - `delivered`: its own message, copied after another session delivered it;
  * - `earlier`: something it said earlier, seeded as catch-up context;
  * - `received`: a message that arrived in another session;
  * - `context`: a block a wake-context provider added.
@@ -50,9 +50,13 @@ function cell(value: string): string {
   return value.replace(/\s+/g, ' ').replace(/\|/g, '/').trim().slice(0, HISTORY_TEXT_MAX_CHARS);
 }
 
-/** Read from what the echo writers store: `echo.surface`, and `self` on the agent's own messages. */
-function copyOf(raw: string): HistoryCopy {
-  let parsed: { self?: unknown; echo?: { surface?: unknown } } | null;
+/**
+ * Read from what the echo writers store: `echo.surface`, and `self` on the
+ * agent's own messages. Copies older than `self` carry the agent group's id as
+ * their sender instead.
+ */
+function copyOf(raw: string, agentGroupId: string): HistoryCopy {
+  let parsed: { self?: unknown; senderId?: unknown; echo?: { surface?: unknown } } | null;
   try {
     parsed = JSON.parse(raw) as typeof parsed;
   } catch {
@@ -60,7 +64,7 @@ function copyOf(raw: string): HistoryCopy {
   }
   const surface = parsed?.echo?.surface;
   if (surface === undefined) return 'context';
-  if (parsed?.self !== true) return 'received';
+  if (parsed?.self !== true && parsed?.senderId !== agentGroupId) return 'received';
   // Only the delivery hook writes these two with `self`, once the message has gone out.
   return surface === ECHO_SIBLING_SURFACE || surface === ECHO_TASK_SURFACE ? 'delivered' : 'earlier';
 }
@@ -110,7 +114,7 @@ export async function sessionHistory(args: Record<string, unknown>, ctx: CallerC
   if (history) {
     for (const r of history.inbound) {
       const { text, sender } = parseText(r.content);
-      const copy = r.channelType === ECHO_CHANNEL_TYPE ? { copy: copyOf(r.content) } : {};
+      const copy = r.channelType === ECHO_CHANNEL_TYPE ? { copy: copyOf(r.content, session.agent_group_id) } : {};
       rows.push({ timestamp: r.timestamp, direction: 'in', kind: r.kind, sender: sender ?? '', text, ...copy });
     }
     for (const r of history.outbound) {

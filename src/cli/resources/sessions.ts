@@ -60,7 +60,7 @@ registerResource({
         'catch up fully on another conversation of your agent group (you only ever see your own ' +
         "group's sessions).\n\n" +
         'A kind of `copy-*` (`copy` in `--json`) marks a row that is not a message this session received, so ' +
-        'it is not waiting for an answer here: `copy-delivered` is your own reply, already delivered by ' +
+        'it is not waiting for an answer here: `copy-delivered` is your own message, already delivered by ' +
         'another session; `copy-earlier` is something you said earlier; `copy-received` arrived in another ' +
         'session; `copy-context` is background added when the session woke.',
       examples: [`# Catch up on another session of your group:\nncl sessions history sess-1751234-abc123 --limit 100`],
