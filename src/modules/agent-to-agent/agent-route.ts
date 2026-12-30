@@ -165,15 +165,17 @@ export interface RoutableAgentMessage {
  *
  * 2. **Peer-affinity fallback**: if (1) gives no usable session (in_reply_to
  *    is null, the row isn't an a2a inbound, it came from another agent, or
- *    the session is closed), look up the most recent a2a
+ *    the session is closed or deleted), look up the most recent a2a
  *    inbound *from the target agent group* in source's inbound and use its
  *    `source_session_id`. The intuition: the last time this peer talked to
  *    me, which target session was driving? Route the reply there, since
- *    that's the session most plausibly in active conversation.
+ *    that's the session most plausibly in active conversation. It is a guess:
+ *    when two of the target's sessions have asked, nothing here says which
+ *    one a relayed answer is for.
  *
  * 3. **Newest active session**: legacy heuristic. Used when no prior a2a
  *    has been recorded with `source_session_id` (e.g. fresh installs,
- *    pre-migration data), or its session is closed.
+ *    pre-migration data), or its session is closed or deleted.
  */
 async function resolveTargetSession(
   msg: RoutableAgentMessage,
