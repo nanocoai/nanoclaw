@@ -17,7 +17,8 @@ instructions, host, and setup metadata contracts. The host contract remains at
 version 1; the container owns its non-secret ChatGPT placeholder file.
 
 OpenCode is offered by the standard setup provider picker. Existing installs can
-add or authenticate it with `pnpm exec tsx setup/index.ts --step provider-auth opencode`.
+add or authenticate it with `pnpm exec tsx setup/index.ts --step provider-auth opencode`;
+an install that way also rebuilds and restarts the host before auth.
 To replace an installed payload and update its pins, append `--refresh`; back up
 local payload edits first. Ordinary re-authentication leaves installed files and
 the container image alone. Backend defaults are installation-wide; model and
@@ -146,16 +147,16 @@ import './opencode.js';
 ```
 
 Install the SDK in the runner's Bun package and add the matching CLI manifest
-entry with trusted postinstall enabled. Both pins must remain exactly 1.18.25. When refreshing an existing install,
+entry with trusted postinstall enabled. Both pins must remain exactly 1.19.6. When refreshing an existing install,
 replace both old pin entries; presence alone does not establish compatibility.
 This updates the runner package and lockfile; there is no host SDK dependency.
 
 ```nc:dep manager:bun cwd:container/agent-runner when:opencode_core_ready=yes
-@opencode-ai/sdk@1.18.25
+@opencode-ai/sdk@1.19.6
 ```
 
 ```nc:json-merge into:container/cli-tools.json key:name when:opencode_core_ready=yes
-{"name":"opencode-ai","version":"1.18.25","onlyBuilt":true}
+{"name":"opencode-ai","version":"1.19.6","onlyBuilt":true}
 ```
 
 Run the host build, runner typecheck, host/auth tests, and all provider tests.
@@ -223,10 +224,11 @@ whether a manual grant or a manual re-auth after expiry applies. Do not put a ke
 
 After installing on a running NanoClaw host, restart its actual host service
 before waking any OpenCode group. This reloads the host provider registration and
-backend settings. On Linux use `systemctl --user restart nanoclaw-v2-<install-slug>.service`
-(or the installation's system service command); on macOS use its normal launchd
-restart workflow. Confirm the service is running, then select and restart the
-test group:
+backend settings: `bash setup/lib/restart.sh` restarts the launchd, systemd or
+nohup service and waits for the new host. A provider-auth install's own restart
+runs before auth, so it loads the registration but not what auth saves; if auth
+set a new endpoint, run `bash setup/lib/restart.sh` once more. Confirm the
+service is running, then select and restart the test group:
 
 ```bash
 ncl groups config update --id <group-id> --provider opencode
@@ -327,7 +329,7 @@ MCP configuration and container policy. See [ARCHITECTURE.md](ARCHITECTURE.md) f
 turn completion, memory snapshots, offline startup, cancellation, and MCP timeouts.
 
 For reproducible native integration coverage, download the official OpenCode
-1.18.25 binary and run from `container/agent-runner`:
+1.19.6 binary and run from `container/agent-runner`:
 
 ```bash
 OPENCODE_TEST_BINARY=/absolute/path/opencode bun test --isolate src/providers/opencode.native.test.ts

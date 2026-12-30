@@ -118,6 +118,20 @@ export function countDueMessages(db: Database.Database): number {
   ).count;
 }
 
+export function getDueInboundMessages(
+  db: Database.Database,
+): Array<{ id: string; timestamp: string; processAfter: string | null }> {
+  return db
+    .prepare(
+      `SELECT id, timestamp, process_after AS processAfter FROM messages_in
+       WHERE status = 'pending'
+         AND trigger = 1
+         AND kind != 'system'
+         AND (process_after IS NULL OR datetime(process_after) <= datetime('now'))`,
+    )
+    .all() as Array<{ id: string; timestamp: string; processAfter: string | null }>;
+}
+
 export function markMessageFailed(db: Database.Database, messageId: string): void {
   db.prepare("UPDATE messages_in SET status = 'failed' WHERE id = ?").run(messageId);
 }
@@ -309,6 +323,8 @@ export function migrateMessagesInTable(db: Database.Database): void {
     // All existing rows are normal messages, so default 0.
     db.prepare('ALTER TABLE messages_in ADD COLUMN on_wake INTEGER NOT NULL DEFAULT 0').run();
   }
+  // Inboxes created before this index existed (see INBOUND_SCHEMA).
+  db.prepare('CREATE INDEX IF NOT EXISTS idx_messages_in_trigger_seq ON messages_in("trigger", seq)').run();
 }
 
 /**
@@ -319,8 +335,7 @@ export function migrateMessagesInTable(db: Database.Database): void {
  */
 export function getInboundSourceSessionId(db: Database.Database, messageId: string): string | null {
   const row = db.prepare('SELECT source_session_id FROM messages_in WHERE id = ?').get(messageId) as
-    | { source_session_id: string | null }
-    | undefined;
+    { source_session_id: string | null } | undefined;
   return row?.source_session_id ?? null;
 }
 

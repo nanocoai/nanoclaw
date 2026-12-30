@@ -4,6 +4,8 @@ Use `ncl tasks` for one-shot and recurring tasks. Each task runs in its own isol
 
 Pass `--name "<short label>"` on create to get a readable task id (e.g. `--name "sales briefing"` → `sales-briefing-a25c`); without it ids are `t-<hex>`.
 
+A task made in a thread replies in that thread; pass `--top-level` when the user wants its replies at the top level of the chat.
+
 Common commands:
 
 ```bash

@@ -2,7 +2,7 @@
  * WhatsApp channel adapter (v2) — native Baileys v7 implementation.
  *
  * Implements ChannelAdapter directly (no Chat SDK bridge) using
- * @whiskeysockets/baileys 7.0.0-rc.9 (pinned — last release, unmaintained).
+ * @whiskeysockets/baileys 7.0.0-rc14 (pinned exactly in package.json).
  * Ports proven v1 infrastructure: getMessage fallback, outgoing queue,
  * group metadata cache, LID mapping, reconnection with backoff.
  *
@@ -39,7 +39,6 @@ import {
 import type { GroupMetadata, WAMessageKey, WAMessage, WASocket } from '@whiskeysockets/baileys';
 
 import { isSafeAttachmentName } from '../attachment-safety.js';
-import { DATA_DIR } from '../config.js';
 import { readEnvFile } from '../env.js';
 import { log } from '../log.js';
 import { registerChannelAdapter } from './channel-registry.js';
@@ -107,10 +106,57 @@ const GROUP_METADATA_CACHE_TTL_MS = 60_000; // 1 min for outbound sends
 const SENT_MESSAGE_CACHE_MAX = 256;
 const RECONNECT_DELAY_MS = 5000;
 const PENDING_QUESTIONS_MAX = 64;
+/**
+ * Inbound media rides to the host as base64 in the message row, so it is capped
+ * (as iMessage caps inline media). Larger files get the "could not be downloaded" note.
+ */
+const MAX_INBOUND_MEDIA_BYTES = 20 * 1024 * 1024;
+/** Longest filename (bytes) the host can write; a longer one would drop the whole message. */
+const MAX_ATTACHMENT_NAME_BYTES = 255;
 
 /** Normalize an option label to a slash command: "Approve" → "/approve" */
 function optionToCommand(option: string): string {
   return '/' + option.toLowerCase().replace(/\s+/g, '-');
+}
+
+type PendingQuestion = { questionId: string; options: NormalizedOption[] };
+/**
+ * What the host did with an answer, read loosely: this file is copied onto cores
+ * of any age, and one from before click outcomes returns nothing (undefined).
+ */
+type AnswerOutcome = 'accepted' | 'refused' | 'closed' | 'ignored' | undefined;
+
+/**
+ * Answers a pending question from a "/option" reply. The host decides, once: the
+ * chat hears the answer only once it is accepted. A refused answer, or one that
+ * decided nothing, keeps the question open (WhatsApp has no private reply, so
+ * nothing is posted). Undefined, at once, when the text answers no pending
+ * question; else the host has the answer on return, and the promise is the rest.
+ */
+export function answerPendingQuestion(
+  pendingQuestions: Map<string, PendingQuestion>,
+  chatJid: string,
+  text: string,
+  sender: string,
+  onAction: ChannelSetup['onAction'],
+  confirm: (option: NormalizedOption) => Promise<unknown>,
+): Promise<{ questionId: string; value: string; outcome: AnswerOutcome }> | undefined {
+  const pending = pendingQuestions.get(chatJid);
+  if (!pending || !text.startsWith('/')) return undefined;
+  const cmd = text.trim().toLowerCase();
+  const matched = pending.options.find((o) => optionToCommand(o.label) === cmd);
+  if (!matched) return undefined;
+  return (async () => {
+    const result: unknown = await onAction(pending.questionId, matched.value, sender);
+    const outcome = typeof result === 'string' ? (result as AnswerOutcome) : undefined;
+    // A core from before click outcomes returns nothing: answered as before.
+    const shown = outcome ?? 'accepted';
+    // 'ignored' can mean the question is still pending, so only these close it.
+    const closes = shown === 'accepted' || shown === 'closed';
+    if (closes && pendingQuestions.get(chatJid) === pending) pendingQuestions.delete(chatJid);
+    if (shown === 'accepted') await confirm(matched);
+    return { questionId: pending.questionId, value: matched.value, outcome };
+  })();
 }
 
 // --- Markdown → WhatsApp formatting ---
@@ -330,7 +376,7 @@ export function rewriteBotLidMention(
 
 /**
  * Append a visible note for media that failed to download, so the agent knows
- * something was sent rather than silently losing the attachment — or the whole
+ * something was sent rather than silently losing the attachment - or the whole
  * message, when an uncaptioned image would otherwise be dropped by the
  * empty-message guard. Returns `content` unchanged when nothing failed.
  */
@@ -339,6 +385,16 @@ export function appendMediaFailureNote(content: string, failures: string[]): str
   const note = failures.map((t) => `[${t} could not be downloaded]`).join(' ');
   return content ? `${content}\n${note}` : note;
 }
+
+/** An inbound attachment for the host to stage; see downloadInboundMedia. */
+type InboundAttachment = {
+  type: string;
+  name: string;
+  data: string;
+  size: number;
+  mimeType?: string;
+  isVoiceNote?: boolean;
+};
 
 /** Map file extension to Baileys media message type. */
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -440,13 +496,7 @@ registerChannelAdapter('whatsapp', {
 
     // Pending questions: chatJid → { questionId, options }
     // User replies with /approve, /reject, etc. to answer
-    const pendingQuestions = new Map<
-      string,
-      {
-        questionId: string;
-        options: NormalizedOption[];
-      }
-    >();
+    const pendingQuestions = new Map<string, PendingQuestion>();
 
     // Group sync tracking
     let lastGroupSync = 0;
@@ -567,13 +617,18 @@ registerChannelAdapter('whatsapp', {
       }
     }
 
-    /** Download media from an inbound message, save to /workspace/attachments/. */
+    /**
+     * Download media from an inbound message. The bytes go to the host as base64
+     * `data`; the host's extractAttachmentFiles writes them into the session's
+     * inbox/<message_id>/, the directory the container mounts, and sets localPath.
+     * (The router fans a message out to sessions, so the adapter has no session dir.)
+     */
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     async function downloadInboundMedia(
       msg: WAMessage,
       normalized: any,
     ): Promise<{
-      attachments: Array<{ type: string; name: string; localPath: string }>;
+      attachments: InboundAttachment[];
       failures: string[];
     }> {
       const mediaTypes: Array<{ key: string; type: string; ext: string }> = [
@@ -582,10 +637,20 @@ registerChannelAdapter('whatsapp', {
         { key: 'audioMessage', type: 'audio', ext: '.ogg' },
         { key: 'documentMessage', type: 'document', ext: '' },
       ];
-      const results: Array<{ type: string; name: string; localPath: string }> = [];
+      const results: InboundAttachment[] = [];
       const failures: string[] = [];
-      for (const { key, type, ext } of mediaTypes) {
+      for (const { key, type: mediaType, ext } of mediaTypes) {
         if (!normalized[key]) continue;
+        // Push-to-talk audio is a voice note: typed 'voice' as iMessage does, and
+        // flagged for transcription modules that read isVoiceNote.
+        const isVoiceNote = key === 'audioMessage' && normalized[key].ptt === true;
+        const type = isVoiceNote ? 'voice' : mediaType;
+        const declaredSize = Number(normalized[key].fileLength ?? 0);
+        if (declaredSize > MAX_INBOUND_MEDIA_BYTES) {
+          log.warn('Inbound media too large, not downloaded', { type, size: declaredSize, msgId: msg.key.id });
+          failures.push(type);
+          continue;
+        }
         try {
           // Pass reuploadRequest so Baileys can ask WhatsApp to re-upload the
           // media when the direct CDN fetch fails or the media URL has expired
@@ -599,22 +664,34 @@ registerChannelAdapter('whatsapp', {
           );
           // documentMessage.fileName is attacker-controlled and rides through
           // WhatsApp's E2E channel — Meta can't sanitize it server-side. Without
-          // this guard, a `..`-laden fileName escapes attachDir on path.join.
+          // this guard, a `..`-laden fileName escapes the inbox on path.join.
+          // The host checks it again where it writes; this keeps the typed fallback name.
           const rawFilename = normalized[key].fileName;
           const fallback = `${type}-${Date.now()}${ext}`;
-          const filename = isSafeAttachmentName(rawFilename) ? rawFilename : fallback;
+          const filename =
+            isSafeAttachmentName(rawFilename) && Buffer.byteLength(rawFilename) <= MAX_ATTACHMENT_NAME_BYTES
+              ? rawFilename
+              : fallback;
           if (rawFilename && filename !== rawFilename) {
-            log.warn('Refused unsafe attachment filename — would escape attachments dir', {
+            log.warn('Refused unsafe or over-long attachment filename', {
               rawFilename,
               replacement: filename,
             });
           }
-          const attachDir = path.join(DATA_DIR, 'attachments');
-          fs.mkdirSync(attachDir, { recursive: true });
-          const filePath = path.join(attachDir, filename);
-          fs.writeFileSync(filePath, buffer);
-          results.push({ type, name: filename, localPath: `attachments/${filename}` });
-          log.info('Media downloaded', { type, filename });
+          if (buffer.length > MAX_INBOUND_MEDIA_BYTES) {
+            log.warn('Inbound media too large, dropped', { type, size: buffer.length, msgId: msg.key.id });
+            failures.push(type);
+            continue;
+          }
+          results.push({
+            type,
+            name: filename,
+            data: buffer.toString('base64'),
+            size: buffer.length,
+            ...(normalized[key].mimetype && { mimeType: normalized[key].mimetype as string }),
+            ...(isVoiceNote && { isVoiceNote }),
+          });
+          log.info('Media downloaded', { type, filename, size: buffer.length, msgId: msg.key.id });
         } catch (err) {
           log.warn('Failed to download media', { type, err });
           failures.push(type);
@@ -858,13 +935,9 @@ registerChannelAdapter('whatsapp', {
             // Download media attachments (images, video, audio, documents)
             const { attachments, failures } = await downloadInboundMedia(msg, normalized);
 
-            // Surface failed downloads as text so the agent knows media was
-            // sent even when it couldn't be fetched — instead of silently
-            // dropping the attachment (or the whole message, if uncaptioned).
-            content = appendMediaFailureNote(content, failures);
-
-            // Skip empty protocol messages (no text and no attachments)
-            if (!content && attachments.length === 0) continue;
+            // Skip empty protocol messages: no text, no downloaded
+            // attachments, and no failed downloads to report.
+            if (!content && attachments.length === 0 && failures.length === 0) continue;
 
             // Resolve sender: in groups, participant may be LID — use participantAlt
             const rawSender = msg.key.participant || msg.key.remoteJid || '';
@@ -888,22 +961,23 @@ registerChannelAdapter('whatsapp', {
             const isBotMessage = WHATSAPP_SHARED ? content.startsWith(`${ASSISTANT_NAME}:`) : false;
 
             // Check if this reply answers a pending question via slash command
-            const pending = pendingQuestions.get(chatJid);
-            if (pending && content.startsWith('/')) {
-              const cmd = content.trim().toLowerCase();
-              const matched = pending.options.find((o) => optionToCommand(o.label) === cmd);
-              if (matched) {
-                const voterName = msg.pushName || sender.split('@')[0];
-                setupConfig.onAction(pending.questionId, matched.value, sender);
-                pendingQuestions.delete(chatJid);
-                await sendRawMessage(chatJid, `${matched.selectedLabel} by ${voterName}`);
-                log.info('Question answered', {
-                  questionId: pending.questionId,
-                  value: matched.value,
-                  voterName,
-                });
-                continue; // Don't forward this reply to the agent
-              }
+            const voterName = msg.pushName || sender.split('@')[0];
+            const answering = answerPendingQuestion(
+              pendingQuestions,
+              chatJid,
+              content,
+              sender,
+              (...args) => setupConfig.onAction(...args),
+              (option) => sendRawMessage(chatJid, `${option.selectedLabel} by ${voterName}`),
+            );
+            if (answering) {
+              // Not awaited: the host may take its time, and the rest of this batch
+              // (after a reconnect, every chat's buffered messages) must not wait.
+              void answering.then(
+                (answered) => log.info('Question answered', { ...answered, voterName }),
+                (err: unknown) => log.error('Error answering a WhatsApp question', { err, chatJid }),
+              );
+              continue; // Don't forward this reply to the agent
             }
 
             // Detect explicit @-mentions of the bot in groups. Detail in
@@ -931,7 +1005,10 @@ registerChannelAdapter('whatsapp', {
               isMention: computeIsMention(WHATSAPP_SHARED, isGroup, botMentionedInGroup),
               isGroup,
               content: {
-                text: content,
+                // Apply the media-failure note here, at the boundary, so the
+                // raw `content` stays intact for the slash-command and
+                // bot-message matching above.
+                text: appendMediaFailureNote(content, failures),
                 sender,
                 senderName,
                 ...(attachments.length > 0 && { attachments }),

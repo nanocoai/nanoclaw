@@ -7,8 +7,9 @@ import type { McpServerConfig } from './types.js';
 
 // Cap Codex's project-doc loading (AGENTS.md). The host-side composer
 // (src/providers/codex-agents-md.ts) enforces the same cap at compose time —
-// host and container share no modules, so the constant lives in both.
-const CODEX_PROJECT_DOC_MAX_BYTES = 32 * 1024;
+// host and container share no modules, so the constant lives in both
+// (codex-agents-md.test.ts keeps them equal).
+const CODEX_PROJECT_DOC_MAX_BYTES = 64 * 1024;
 
 function log(msg: string): void {
   console.error(`[codex-app-server] ${msg}`);
@@ -338,6 +339,9 @@ export async function startCodexTurn(server: AppServer, params: TurnParams): Pro
   return turnId;
 }
 
+/** The server answered a steer with an error: the input did not reach the turn. */
+export class CodexSteerRejectedError extends Error {}
+
 export async function steerCodexTurn(
   server: AppServer,
   threadId: string,
@@ -349,7 +353,7 @@ export async function steerCodexTurn(
     expectedTurnId: turnId,
     input: [{ type: 'text', text: inputText, text_elements: [] }],
   });
-  if (resp.error) throw new Error(`turn/steer failed: ${resp.error.message}`);
+  if (resp.error) throw new CodexSteerRejectedError(`turn/steer failed: ${resp.error.message}`);
 }
 
 export async function interruptCodexTurn(server: AppServer, threadId: string, turnId: string): Promise<void> {
@@ -459,7 +463,7 @@ export function codexInferenceSection(input: {
   speed?: string;
 }): CodexConfigPlan['inference'] {
   return {
-    model: input.model,
+    model: input.model || undefined,
     effort: normalizeCodexEffort(input.effort),
     fastMode: input.speed === 'fast' || undefined,
   };
