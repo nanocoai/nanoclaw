@@ -8,10 +8,11 @@
  * route byte-identical. Conventions follow PR #2617: real HTTP server on a
  * fixed WEBHOOK_PORT, real fetch.
  */
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 
 import type { Chat } from 'chat';
 
+import { log } from './log.js';
 import { getWebhookStatus, registerWebhookAdapter, stopWebhookServer } from './webhook-server.js';
 
 const PORT = 3917;
@@ -110,5 +111,31 @@ describe('registerWebhookAdapter — route/handler split', () => {
     registerWebhookAdapter(chat, 'slack');
     const res = await post('/webhook/nope', 'x');
     expect(res.status).toBe(404);
+  });
+});
+
+describe('handler errors', () => {
+  it('logs the request path without its query string', async () => {
+    const error = vi.spyOn(log, 'error').mockImplementation(() => {});
+    const chat = {
+      webhooks: {
+        slack: async () => {
+          throw new Error('handler failed');
+        },
+      },
+    } as unknown as Chat;
+    registerWebhookAdapter(chat, 'slack');
+
+    try {
+      const res = await post('/webhook/slack?code=secret-code&state=secret-state', '');
+      expect(res.status).toBe(500);
+      expect(error).toHaveBeenCalledWith(
+        'Webhook handler error',
+        expect.objectContaining({ adapter: 'slack', path: '/webhook/slack' }),
+      );
+      expect(JSON.stringify(error.mock.calls)).not.toContain('secret-');
+    } finally {
+      error.mockRestore();
+    }
   });
 });
