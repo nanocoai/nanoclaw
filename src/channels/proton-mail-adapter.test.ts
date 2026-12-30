@@ -490,6 +490,12 @@ describe('approval card lifecycle', () => {
       return { ...t, id, uid, card: () => Object.values<any>(readState().cards)[0] };
     };
 
+    it('a card whose answer core has not settled is not pruned for newer ones', async () => {
+      const t = await answered(() => new Promise(() => {}));
+      for (let i = 0; i < 65; i++) await t.adapter.deliver(OWNER, null, card(`appr-${i}`, 'Another?'));
+      expect(t.card()).toMatchObject({ questionId: 'appr-O', unsettled: true });
+    });
+
     it('a stop before core says: after the restart the card can be answered again', async () => {
       const t = await answered(() => new Promise(() => {}));
       expect(t.card()).toMatchObject({ unsettled: true, answeredAt: expect.any(String) });
@@ -1328,6 +1334,15 @@ describe('header and identity hardening, through the whole adapter', () => {
       ),
     );
     expect(calls.inbound[0].content.senderName).toBe(OWNER);
+  });
+
+  it('X-Auto-Response-Suppress stops the "Reply received" notice, not the answer', async () => {
+    const { adapter, calls, arrive } = await start();
+    const id = await adapter.deliver(OWNER, null, card('appr-arc', 'Install jq?'));
+    const subject = `Re: [${tokenOf(h.sent[0].subject)}] x`;
+    await arrive(mail({ subject, body: '/approve', inReplyTo: id, extra: ['X-Auto-Response-Suppress: All'] }));
+    expect(calls.action).toHaveLength(1);
+    expect(h.sent).toHaveLength(1);
   });
 
   it('X-Auto-Response-Suppress stops an automatic refusal notice, not the mail', async () => {

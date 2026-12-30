@@ -91,6 +91,12 @@ describe('renderCardText', () => {
     for (const longer of ['https://a.org/report;v=2', 'https://a.org/report:2', 'https://a.org/report(1)']) {
       expect(renderCardText({ children: [`see ${longer}`], actions })).toBe(`see ${longer}\n\nR: https://a.org/report`);
     }
+    // Nor does one that only carries it, which leads somewhere else.
+    const carried = 'https://other.example/?next=https://a.org/report';
+    expect(renderCardText({ children: [carried], actions })).toBe(`${carried}\n\nR: https://a.org/report`);
+    expect(renderCardText({ children: ['[https://x.org](https://a.org/report)'], actions })).toBe(
+      '[https://x.org](https://a.org/report)',
+    );
     // Punctuation that ends the sentence or closes a bracket is not part of it.
     for (const said of ['see https://a.org/report.', 'see https://a.org/report, then', '(https://a.org/report)']) {
       expect(renderCardText({ children: [said], actions })).toBe(said);

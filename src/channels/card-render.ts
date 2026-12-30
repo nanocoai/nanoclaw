@@ -97,10 +97,13 @@ function cardBody(card: Record<string, unknown>, children: unknown[], tables: Ca
 /**
  * Whether the text holds this URL itself, not a longer one that starts with it.
  * What follows the URL up to a space is part of a longer URL, unless it is only
- * the punctuation that ends a sentence or closes a bracket around it.
+ * the punctuation that ends a sentence or closes a bracket around it. Nor does
+ * it count inside another URL (`https://other.example/?next=https://…`).
  */
 function mentionsUrl(text: string, url: string): boolean {
   for (let i = text.indexOf(url); i !== -1; i = text.indexOf(url, i + 1)) {
+    const before = text.slice(Math.max(0, i - 2048), i).split(/[\s<>"()[\]]/);
+    if (before[before.length - 1].includes('://')) continue;
     const rest = /^[^\s<>"]*/.exec(text.slice(i + url.length))![0];
     if (!rest.replace(/[.,;:!?)\]}'’”]+$/, '')) return true;
   }
