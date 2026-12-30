@@ -88,6 +88,8 @@ async function fixture() {
     `NANOCLAW_IRON_CONTROL_PORT=${port}\nNANOCLAW_IRON_CONTROL_URL=http://127.0.0.1:${port}\n`,
   );
   for (const key of [
+    'NANOCLAW_CLAUDE_CODE_OAUTH_TOKEN',
+    'CLAUDE_CODE_OAUTH_TOKEN',
     'NANOCLAW_ANTHROPIC_API_KEY',
     'ANTHROPIC_API_KEY',
     'NANOCLAW_ANTHROPIC_BASE_URL',
