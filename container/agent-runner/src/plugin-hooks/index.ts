@@ -54,10 +54,10 @@ export class PluginHooks {
     const heartbeat = setInterval(touchHeartbeat, this.heartbeatMs);
     try {
       const outcome = await runHook(hook, {
+        ...fields, // first: they may come from another process
         hook_event_name: hook.event,
         session_id: this.sessionId,
         cwd,
-        ...fields,
       });
       if (!outcome.ok) {
         log(`WARNING: ${name} failed and was ignored: ${outcome.error}`);
