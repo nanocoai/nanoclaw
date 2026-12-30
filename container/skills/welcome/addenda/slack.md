@@ -12,9 +12,12 @@ Slack-specific items — one of which replaces the base Access Control point.
 
 If this DM is a Slack agent conversation (threads shown as a timeline above the
 composer), the welcome is a notification, NOT a question — do not end it with an
-offer that expects a reply ("want a tour?"). Suggested prompts pinned at the top of
-this DM already offer the tour and starting points; the user's click (or any new
-message) starts the first conversation.
+offer that expects a reply ("want a tour?"). The user's next message starts the
+first conversation.
+
+Don't point to suggested prompts or buttons in the welcome. Slack shows the
+suggested prompts only for apps with the `assistant:write` scope, and you can't
+tell whether this app has it.
 
 HARD LENGTH RULE: the whole welcome is AT MOST ~250 characters — 2-3 SHORT
 sentences total. No bullet lists, no headers, no capability catalog, no
@@ -23,8 +26,8 @@ message, not a broadcast post.
 
 Shape (adapt the words, keep the size):
 
-> Hey <name> — I'm <agent>, your personal agent. The buttons above are the
-> fastest way to start, or just tell me what you need.
+> Hey <name> — I'm <agent>, your personal agent. Just tell me what you need,
+> or say "give me a tour" to see what I can do.
 
 Everything else — capabilities, the threading model, memory — belongs in the
 tour conversation, not here. When the user takes the tour, weave the threading
