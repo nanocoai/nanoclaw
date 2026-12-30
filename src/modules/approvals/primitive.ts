@@ -27,6 +27,7 @@ import {
   normalizeOptions,
   type RawOption,
 } from '../../channels/ask-question.js';
+import { FAILURE_NOTICE_FIELD } from '../../failure-notice-field.js';
 import { getMessagingGroup } from '../../db/messaging-groups.js';
 import { createPendingApproval, deletePendingApproval, getSession } from '../../db/sessions.js';
 import { getDeliveryAdapter } from '../../delivery.js';
@@ -203,19 +204,33 @@ export function approvalCardThread(session: Session, target: MessagingGroup): st
 
 // ── Request API ──
 
-/** Send a system chat to the agent's session. Used by callers and by the response handler. */
-export async function notifyAgent(session: Session, text: string): Promise<void> {
+/**
+ * Send a system chat to the agent's session. Used by callers and by the response handler.
+ * `id` overrides the generated message id. `failureNotice` flags the note for the runner, which then
+ * never answers it with an error notice of its own, and leaves a closed session asleep.
+ */
+export async function notifyAgent(
+  session: Session,
+  text: string,
+  opts: { id?: string; failureNotice?: boolean } = {},
+): Promise<void> {
   await writeSessionMessage(session.agent_group_id, session.id, {
-    id: `sys-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+    id: opts.id ?? `sys-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
     kind: 'chat',
     timestamp: new Date().toISOString(),
     platformId: session.agent_group_id,
     channelType: 'agent',
     threadId: null,
-    content: JSON.stringify({ text, sender: 'system', senderId: 'system' }),
+    content: JSON.stringify({
+      text,
+      sender: 'system',
+      senderId: 'system',
+      ...(opts.failureNotice ? { [FAILURE_NOTICE_FIELD]: true } : {}),
+    }),
   });
   const fresh = await getSession(session.id);
-  if (fresh) await requestWake(fresh, 'inbound-message');
+  if (!fresh || (opts.failureNotice && fresh.status !== 'active')) return;
+  await requestWake(fresh, 'inbound-message');
 }
 
 export interface RequestApprovalOptions {

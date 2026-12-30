@@ -298,6 +298,15 @@ describe('delivery deadline', () => {
     );
     expect(await getDb().get('SELECT 1 FROM delivery_attempts WHERE message_id = ?', 'out-wedged')).toBeUndefined();
 
+    // The agent hears about it, without a claim that the message was lost.
+    await vi.waitFor(() => {
+      const db = new Database(inboundDbPath(session.agent_group_id, session.id), { readonly: true });
+      const note = db.prepare("SELECT content FROM messages_in WHERE id = 'delivery-failed-out-wedged'").get() as
+        { content: string } | undefined;
+      db.close();
+      expect(note?.content).toContain('NOT confirmed as delivered');
+    });
+
     await deliverSessionMessages(session);
     expect(calls).toEqual(['out-wedged', 'out-wedged']);
   });

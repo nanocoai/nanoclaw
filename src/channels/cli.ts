@@ -50,13 +50,12 @@ import type {
   InboundEvent,
   OutboundMessage,
 } from './adapter.js';
+import { FAILURE_NOTICE_FIELD } from '../failure-notice-field.js';
 import { INSTANCE_KEY_RE, registerChannelAdapter } from './channel-registry.js';
 
 const PLATFORM_ID = 'local';
 
-// Copy of the runner's FAILURE_NOTICE_FIELD (container/agent-runner/src/formatter.ts);
-// cli.test.ts pins it to that and to scripts/chat.ts so a rename fails a test.
-export const FAILURE_NOTICE_FIELD = 'failureNotice';
+export { FAILURE_NOTICE_FIELD };
 
 /**
  * Terminal transport: every line the operator types is for the agent
