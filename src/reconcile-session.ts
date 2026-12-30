@@ -278,7 +278,9 @@ async function maintainSessionMailbox(
     // restart would leave that container unsupervised.
     if (
       shouldCloseTaskSession(session.thread_id, isContainerRunning(session.id), liveTasks) &&
-      !(await mayHaveUnregisteredContainer(session.id))
+      !(await mayHaveUnregisteredContainer(session.id)) &&
+      // A wake may have started during the await.
+      !hasHostRuntime(session.id)
     ) {
       await updateSession(session.id, { status: 'closed' });
       log.info('Closed spent task session', { sessionId: session.id, threadId: session.thread_id });
