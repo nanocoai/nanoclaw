@@ -883,6 +883,22 @@ registerChannelAdapter('whatsapp', {
       if (shuttingDown) throw new Error('WhatsApp adapter is shutting down; message left for redelivery');
     }
 
+    /**
+     * Queue a text for the host, which will record it as delivered: refused when no
+     * reconnect will come to send it, during shutdown or once the adapter gave up.
+     */
+    function queueDelivery(item: OutgoingText): void {
+      assertNotShuttingDown();
+      if (gaveUp) throw new Error('WhatsApp is disconnected and will not reconnect until restarted or re-linked');
+      queueForReconnect(item);
+    }
+
+    /** The host counts queued texts as delivered, so losing them must at least show in the log. */
+    function reportLostQueue(reason: string): void {
+      if (outgoingQueue.length === 0) return;
+      log.error('Queued WhatsApp messages will not be sent', { reason, chats: outgoingQueue.map((item) => item.jid) });
+    }
+
     /** Hold a text until the next `connection: 'open'` flushes it. */
     function queueForReconnect(item: OutgoingText): void {
       outgoingQueue.push(item);
@@ -895,11 +911,8 @@ registerChannelAdapter('whatsapp', {
      * Only a dropped or closing socket (not a shutdown) queues for reconnect.
      */
     async function sendForDelivery(item: OutgoingText, waits = newRetryWaits()): Promise<string | undefined> {
-      assertNotShuttingDown();
       if (!connected) {
-        // Queued, it would be recorded as delivered and then lost at the restart.
-        if (gaveUp) throw new Error('WhatsApp is disconnected and will not reconnect until restarted or re-linked');
-        queueForReconnect(item);
+        queueDelivery(item);
         return;
       }
       const used = sock;
@@ -910,9 +923,8 @@ registerChannelAdapter('whatsapp', {
           // A send can hang on a dead socket until long after the reconnect. That 'open' has been
           // and gone, so nothing would flush the queue: send on the new socket instead.
           if (connected && sock !== used) return sendForDelivery(item, waits);
-          assertNotShuttingDown();
           // Straight to the queue: `connected` can still be true here, and another send would fail too.
-          queueForReconnect(item);
+          queueDelivery(item);
           return;
         }
         log.error('WhatsApp send failed', { jid: item.jid, err });
@@ -1022,6 +1034,7 @@ registerChannelAdapter('whatsapp', {
               setTimeout(() => {
                 connectSocket().catch((err2) => {
                   gaveUp = true;
+                  reportLostQueue('reconnect failed');
                   log.error('Reconnection retry failed', { err: err2 });
                 });
               }, RECONNECT_DELAY_MS);
@@ -1032,6 +1045,7 @@ registerChannelAdapter('whatsapp', {
             // 401 again and risk WhatsApp's "can't link new devices now"
             // cooldown.
             gaveUp = true;
+            reportLostQueue('logged out');
             log.info('WhatsApp logged out');
             try {
               fs.rmSync(authDir, { recursive: true, force: true });
@@ -1387,6 +1401,7 @@ registerChannelAdapter('whatsapp', {
       async teardown() {
         shuttingDown = true;
         connected = false;
+        reportLostQueue('shutdown');
         sock?.end(undefined);
         log.info('WhatsApp adapter shut down');
       },

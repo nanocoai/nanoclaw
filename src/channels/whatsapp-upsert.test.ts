@@ -519,6 +519,18 @@ describe('deliver() when WhatsApp refuses a send or the connection goes', () => 
     await expect(adapter.deliver(CHAT, null, withFile('see attached'))).rejects.toThrow('will not reconnect');
   });
 
+  it('tells the host when the logout comes while a text is being sent', async () => {
+    let fail!: (err: unknown) => void;
+    fixture.send.mockImplementationOnce(() => new Promise((_resolve, reject) => (fail = reject)));
+    const delivery = expect(adapter.deliver(CHAT, null, text('hello'))).rejects.toThrow('will not reconnect');
+    fixture.handlers.get('connection.update')!({
+      connection: 'close',
+      lastDisconnect: { error: { output: { statusCode: 401 } } },
+    });
+    fail(closed());
+    await delivery;
+  });
+
   it('queues through the first failed reconnect, and tells the host once the retry has failed too', async () => {
     fixture.failSockets = true;
     try {
