@@ -348,9 +348,8 @@ export function getInboundSourceSessionId(db: Database.Database, messageId: stri
 /**
  * Find the source_session_id of the most recent a2a inbound row from a
  * specific peer (by agent group id). Used as a peer-affinity fallback in
- * a2a routing when an outbound message has no usable `in_reply_to`: a new
- * request, a relay of another agent's answer (the container stamps null for
- * both), or a container running older code.
+ * a2a routing when an outbound message's `in_reply_to` leads to no usable
+ * session: it is missing, or it names someone else's message (a relay).
  *
  * Heuristic: "the last time this peer talked to me, which session was it?"
  * Returns null when no prior a2a inbound from that peer carries a

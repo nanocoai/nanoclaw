@@ -331,24 +331,14 @@ describe('routeAgentMessage return-path', () => {
     expect(s2Rows).toHaveLength(0);
   });
 
-  it('relay: a reply to A carrying no in_reply_to (as the agent-runner sends a relay) lands in the asking session', async () => {
-    // A.S1 asks B; B consults C; C answers B; B passes the answer to A. The
-    // agent-runner never stamps C's message on a send to A, so the relay
-    // arrives with in_reply_to = null and peer affinity places it in S1, not
-    // in A's newer S2.
+  it('relay: stamped with the third agent’s message, it still lands in the asking session', async () => {
+    // A.S1 asks B, B asks C, C answers, B passes the answer on to A. The send
+    // tools stamp what started B's turn, C's message, whose source session
+    // belongs to C. The host must refuse that one and use the session of A
+    // that last wrote to B, not A's newer S2.
     const C = 'ag-C';
     await createAgentGroup({ id: C, name: 'C', folder: 'c', agent_provider: null, created_at: now() });
-    const SC: Session = {
-      id: 'sess-C',
-      agent_group_id: C,
-      messaging_group_id: null,
-      thread_id: null,
-      agent_provider: null,
-      status: 'active',
-      container_status: 'stopped',
-      last_active: null,
-      created_at: '2026-03-01T00:00:00.000Z',
-    };
+    const SC: Session = { ...SB, id: 'sess-C', agent_group_id: C, created_at: '2026-03-01T00:00:00.000Z' };
     await createSession(SC);
     initSessionFolder(C, SC.id);
     await createDestination({
@@ -364,17 +354,40 @@ describe('routeAgentMessage return-path', () => {
       S1,
     );
     await routeAgentMessage(
-      { id: 'msg-answer-from-C', platform_id: B, content: JSON.stringify({ text: 'answer' }), in_reply_to: null },
+      { id: 'msg-answer', platform_id: B, content: JSON.stringify({ text: 'answer' }), in_reply_to: null },
       SC,
     );
+    const fromC = readInbound(B, SB.id).find((row) => row.platform_id === C)!;
     await routeAgentMessage(
-      { id: 'msg-relay', platform_id: A, content: JSON.stringify({ text: 'C says: answer' }), in_reply_to: null },
+      { id: 'msg-relay', platform_id: A, content: JSON.stringify({ text: 'C says: answer' }), in_reply_to: fromC.id },
       SB,
     );
 
-    const s1Rows = readInbound(A, S1.id);
-    expect(s1Rows).toHaveLength(1);
-    expect(JSON.parse(s1Rows[0].content).text).toBe('C says: answer');
+    expect(readInbound(A, S1.id).map((row) => JSON.parse(row.content).text)).toEqual(['C says: answer']);
+    expect(readInbound(A, S2.id)).toHaveLength(0);
+    expect(readInbound(C, SC.id)).toHaveLength(0);
+  });
+
+  it('closed origin: the session that last wrote here comes before the newest one', async () => {
+    const S0: Session = { ...S1, id: 'sess-A-0', created_at: '2025-12-01T00:00:00.000Z' };
+    await createSession(S0);
+    initSessionFolder(A, S0.id);
+    await routeAgentMessage(
+      { id: 'msg-old', platform_id: B, content: JSON.stringify({ text: 'first' }), in_reply_to: null },
+      S0,
+    );
+    const first = readInbound(B, SB.id)[0].id;
+    await routeAgentMessage(
+      { id: 'msg-later', platform_id: B, content: JSON.stringify({ text: 'second' }), in_reply_to: null },
+      S1,
+    );
+    await updateSession(S0.id, { status: 'closed' });
+
+    await routeAgentMessage(
+      { id: 'msg-reply', platform_id: A, content: JSON.stringify({ text: 're: first' }), in_reply_to: first },
+      SB,
+    );
+    expect(readInbound(A, S1.id)).toHaveLength(1);
     expect(readInbound(A, S2.id)).toHaveLength(0);
   });
 
