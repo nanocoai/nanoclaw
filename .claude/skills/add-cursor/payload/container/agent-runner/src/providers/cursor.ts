@@ -40,6 +40,8 @@ import type {
 } from '@cursor/sdk';
 
 import { memoryContextForSessionStart, type MemorySessionHookRegistration } from '../memory/session-hook.js';
+import type { PluginHooks } from '../plugin-hooks/index.js';
+import { serveToolHooks, TOOL_HOOKS_TIMEOUT_SECONDS, type ToolEvent } from '../plugin-hooks/tool-hooks.js';
 import { archiveProviderExchange } from '../provider-contracts/exchange-archive.js';
 import { CURSOR_MEMORY_BUDGET_CHARS } from './cursor-hook.js';
 import { registerProvider } from './provider-registry.js';
@@ -482,6 +484,7 @@ export const CURSOR_DISALLOWED_TOOLS: Array<'askQuestion' | 'await' | 'task'> = 
 
 export const CURSOR_DEFAULT_MODEL = 'composer-2.5';
 export const CURSOR_MEMORY_HOOK_COMMAND = 'bun /app/src/providers/cursor-hook.ts';
+export const CURSOR_PLUGIN_HOOK_COMMAND = 'bun /app/src/providers/cursor-plugin-hook.ts';
 
 const STALE_SESSION_RE = /agent not found|unknown agent|no conversation|session.*not found/i;
 const ACTIVE_RUN_RE = /already has (?:an )?active run/i;
@@ -656,7 +659,8 @@ interface CursorHooksDocument {
 function readHooksDocument(filePath: string): CursorHooksDocument | null {
   if (!fs.existsSync(filePath)) return {};
   try {
-    const parsed = JSON.parse(fs.readFileSync(filePath, 'utf-8')) as unknown;
+    // Cursor allows comments and trailing commas in this file.
+    const parsed = Bun.JSONC.parse(fs.readFileSync(filePath, 'utf-8'));
     if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) return parsed as CursorHooksDocument;
     log(`Leaving non-object Cursor hooks document unchanged at ${filePath}`);
   } catch (err) {
@@ -667,27 +671,27 @@ function readHooksDocument(filePath: string): CursorHooksDocument | null {
   return null;
 }
 
-function mergeMemoryHooks(filePath: string, memory: CursorMemoryHooks): void {
+const OWN_HOOK_COMMANDS: ReadonlySet<unknown> = new Set([
+  CURSOR_MEMORY_HOOK_COMMAND,
+  `${CURSOR_MEMORY_HOOK_COMMAND} --compact`,
+  CURSOR_PLUGIN_HOOK_COMMAND,
+]);
+
+/** Make `ours` our only entries under each of its events, next to anyone else's. */
+function mergeHooks(filePath: string, ours: Record<string, Array<{ command: string; timeout?: number }>>): void {
   const payload = readHooksDocument(filePath);
   if (!payload) return;
   const hooks =
     payload.hooks && typeof payload.hooks === 'object' && !Array.isArray(payload.hooks) ? payload.hooks : {};
-  for (const [name, entries] of Object.entries(memory.hooks)) {
-    const existing = Array.isArray(hooks[name]) ? hooks[name] : [];
-    const ours = new Set(entries.map((entry) => entry.command));
-    hooks[name] = [
-      ...existing.filter(
-        (entry) =>
-          !entry ||
-          typeof entry !== 'object' ||
-          !('command' in entry) ||
-          !ours.has((entry as { command?: unknown }).command as string),
-      ),
-      ...entries,
-    ];
+  for (const [name, entries] of Object.entries(ours)) {
+    const existing: Array<{ command?: unknown } | null> = Array.isArray(hooks[name]) ? hooks[name] : [];
+    const merged = [...existing.filter((entry) => !OWN_HOOK_COMMANDS.has(entry?.command)), ...entries];
+    if (merged.length > 0) hooks[name] = merged;
+    else delete hooks[name];
   }
-  payload.version = memory.version;
+  payload.version = 1;
   payload.hooks = hooks;
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
   // Write into a fresh, unpredictable sibling and rename over the target: the
   // hooks file is inside directories the agent can write, so the temp path
   // must not be one an earlier process could have planted a symlink at.
@@ -707,13 +711,37 @@ function mergeMemoryHooks(filePath: string, memory: CursorMemoryHooks): void {
  * core; the provider calls it itself on a pre-contract core.
  */
 export function writeCursorMemoryHooks(memory: CursorMemoryHooks = cursorMemorySection()): void {
-  const projectDir = path.join(agentRoot(), '.cursor');
-  fs.mkdirSync(projectDir, { recursive: true });
-  mergeMemoryHooks(path.join(projectDir, 'hooks.json'), memory);
+  mergeHooks(path.join(agentRoot(), '.cursor', 'hooks.json'), memory.hooks);
+  mergeHooks(path.join(cursorHome(), 'hooks.json'), memory.hooks);
+}
 
-  const userDir = cursorHome();
-  fs.mkdirSync(userDir, { recursive: true });
-  mergeMemoryHooks(path.join(userDir, 'hooks.json'), memory);
+/**
+ * Have Cursor run cursor-plugin-hook.ts for these tool events, and for no
+ * others. In one of the two files only: Cursor runs the hooks of both.
+ *
+ * The agent can write this file. A change does not reach a running agent, so
+ * writing it again before each query is enough to undo one.
+ */
+export function writeCursorPluginHooks(events: readonly ToolEvent[]): void {
+  const filePath = path.join(cursorHome(), 'hooks.json');
+  const entries = (event: ToolEvent) =>
+    events.includes(event) ? [{ command: CURSOR_PLUGIN_HOOK_COMMAND, timeout: TOOL_HOOKS_TIMEOUT_SECONDS }] : [];
+  try {
+    if (events.length === 0 && !fs.existsSync(filePath)) return;
+    // One we can't read we can't add to, and the hooks would stay off: set it aside.
+    if (events.length > 0 && !readHooksDocument(filePath)) {
+      fs.renameSync(filePath, `${filePath}.unreadable`);
+      log(`Moved it to ${filePath}.unreadable to run the plugin hooks`);
+    }
+    mergeHooks(filePath, {
+      preToolUse: entries('PreToolUse'),
+      postToolUse: entries('PostToolUse'),
+      postToolUseFailure: entries('PostToolUse'),
+    });
+  } catch (err) {
+    // The agent goes on without: hooks are helpers.
+    log(`Could not write the plugin hooks: ${err instanceof Error ? err.message : String(err)}`);
+  }
 }
 
 /**
@@ -776,6 +804,8 @@ export class CursorProvider implements AgentProvider {
   private readonly inference: CursorInference;
   private readonly mcpServers: Record<string, CursorMcpServerConfig>;
   private memorySessionHook?: MemorySessionHookRegistration;
+  private toolEvents: ToolEvent[] = [];
+  private hasStopHooks = false;
 
   /**
    * `configuration` is present on a contract core: core has already run the
@@ -805,6 +835,12 @@ export class CursorProvider implements AgentProvider {
     // already written both hooks.json files (see cursorRuntimeOwnership).
     if (!cursorRuntimeOwnership.contractOwnsHookFiles) writeCursorMemoryHooks();
     this.memorySessionHook = hook;
+  }
+
+  registerPluginHooks(hooks: PluginHooks): void {
+    this.toolEvents = (['PreToolUse', 'PostToolUse'] as const).filter((event) => hooks.forEvent(event).length > 0);
+    if (this.toolEvents.length > 0) serveToolHooks(hooks);
+    this.hasStopHooks = hooks.forEvent('Stop').length > 0;
   }
 
   isSessionInvalid(err: unknown): boolean {
@@ -845,6 +881,16 @@ export class CursorProvider implements AgentProvider {
     let acceptingInput = true;
     const pendingPrompts = [input.prompt];
     const options = this.agentOptions(input.cwd);
+    const { toolEvents, hasStopHooks } = this;
+    let wake = (): void => {};
+    // A Stop hook answers some time after the result, and the query has to be
+    // there for it to send the agent back to work. Without one it ends there.
+    const nextPrompt = async (): Promise<string | undefined> => {
+      while (hasStopHooks && acceptingInput && !aborted && pendingPrompts.length === 0) {
+        await new Promise<void>((resolve) => (wake = resolve));
+      }
+      return pendingPrompts.shift();
+    };
     const isInvalidSession = (err: unknown): boolean => this.isSessionInvalid(err);
     let injectedMemory = false;
     const withSystemInstructions = (prompt: string): string => {
@@ -882,6 +928,7 @@ export class CursorProvider implements AgentProvider {
     async function* translateEvents(): AsyncGenerator<ProviderEvent> {
       let agent: Awaited<ReturnType<(typeof cursorAgentApi)['create']>> | null = null;
       try {
+        writeCursorPluginHooks(toolEvents);
         agent = input.continuation
           ? await cursorAgentApi.resume(input.continuation, options)
           : await cursorAgentApi.create(options);
@@ -889,8 +936,9 @@ export class CursorProvider implements AgentProvider {
         if (aborted) return;
         yield { type: 'init', continuation: agent.agentId };
 
-        while (!aborted && pendingPrompts.length > 0) {
-          const prompt = pendingPrompts.shift()!;
+        while (!aborted) {
+          const prompt = await nextPrompt();
+          if (prompt === undefined) return;
           yield { type: 'activity' };
           if (aborted) return;
 
@@ -994,13 +1042,16 @@ export class CursorProvider implements AgentProvider {
     return {
       push(message) {
         if (acceptingInput && !aborted) pendingPrompts.push(message);
+        wake();
       },
       end() {
         acceptingInput = false;
+        wake();
       },
       events: translateEvents(),
       abort() {
         aborted = true;
+        wake();
         void cancelCurrentRun();
       },
     };

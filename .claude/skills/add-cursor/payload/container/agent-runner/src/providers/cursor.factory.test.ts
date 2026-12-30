@@ -1,15 +1,18 @@
-import { afterEach, beforeEach, describe, expect, it } from 'bun:test';
+import { afterEach, beforeEach, describe, expect, it, spyOn } from 'bun:test';
 import fs from 'fs';
 import path from 'path';
 
 import { AgentNotFoundError, CursorAgentError, type SDKMessage } from '@cursor/sdk';
 
 import { MEMORY_SESSION_HOOK } from '../memory/session-hook.js';
+import { PluginHooks } from '../plugin-hooks/index.js';
+import { HookFixture } from '../test-utils/plugin-hooks.js';
 import {
   CURSOR_API_KEY_PLACEHOLDER,
   CURSOR_DEFAULT_MODEL,
   CURSOR_DISALLOWED_TOOLS,
   CURSOR_MEMORY_HOOK_COMMAND,
+  CURSOR_PLUGIN_HOOK_COMMAND,
   CursorProvider,
   createContentLengthFetch,
   cursorAgentApi,
@@ -310,6 +313,91 @@ describe('memory hooks.json', () => {
     cursorRuntimeOwnership.contractOwnsHookFiles = true;
     new CursorProvider().registerMemorySessionHook(MEMORY_SESSION_HOOK);
     expect(fs.existsSync(projectHooks)).toBe(false);
+  });
+});
+
+describe('plugin hooks in hooks.json', () => {
+  const original = { ...cursorAgentApi };
+  let fixture: HookFixture;
+  let file: string;
+  let loaded: Array<ReturnType<typeof readHooks>['hooks']>;
+  let serve: ReturnType<typeof spyOn<typeof Bun, 'serve'>>;
+
+  beforeEach(() => {
+    fixture = new HookFixture();
+    file = path.join(homeDir, '.cursor', 'hooks.json');
+    loaded = [];
+    // A runner serves once in its life: on Linux a second one here would find the name taken.
+    serve = spyOn(Bun, 'serve').mockReturnValue({ stop: () => {} } as never);
+    // What Cursor finds when it opens the agent, which is when it reads the file.
+    cursorAgentApi.create = async () => {
+      loaded.push(readHooks(file).hooks);
+      return {
+        agentId: 'agent-1',
+        send: async () => ({ supports: () => false, wait: async () => ({ status: 'finished', result: 'ok' }) }),
+        close: () => {},
+      } as never;
+    };
+  });
+  afterEach(() => {
+    Object.assign(cursorAgentApi, original);
+    serve.mockRestore();
+    fixture.remove();
+  });
+
+  const start = (withPlugins = true) => {
+    const provider = new CursorProvider();
+    provider.registerMemorySessionHook(MEMORY_SESSION_HOOK);
+    if (withPlugins) provider.registerPluginHooks(new PluginHooks(fixture.hooks, 'cursor', agentDir));
+    return () => collect(provider, { prompt: 'hi', cwd: agentDir });
+  };
+  const ours = [{ command: CURSOR_PLUGIN_HOOK_COMMAND, timeout: 120 }];
+
+  it.each([
+    [['PreToolUse', 'UserPromptSubmit'], ['preToolUse']],
+    [['PostToolUse'], ['postToolUse', 'postToolUseFailure']],
+    [['SessionStart', 'UserPromptSubmit'], []],
+  ] as const)('asks Cursor for the tool events the plugins have hooks for (%j)', async (events, asked) => {
+    events.forEach((event) => fixture.add(event));
+    await start()();
+    const { sessionStart, preCompact, ...tools } = loaded[0]!;
+    expect(sessionStart).toHaveLength(1);
+    expect(preCompact).toHaveLength(1);
+    expect(tools).toEqual(Object.fromEntries(asked.map((name) => [name, ours])));
+    expect(serve).toHaveBeenCalledTimes(asked.length > 0 ? 1 : 0);
+  });
+
+  it.each(['{"version":1,"hooks":{}}', '{broken'])(
+    'is back for the next query after the agent wrote %j',
+    async (text) => {
+      fixture.add('PreToolUse');
+      const query = start();
+      await query();
+      fs.writeFileSync(file, text);
+      await query();
+      expect(loaded[1]!.preToolUse).toEqual(ours);
+    },
+  );
+
+  it('keeps the hooks of a file with comments, which Cursor allows', async () => {
+    fixture.add('PreToolUse');
+    const theirs = { command: 'my-check' };
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, `{ // mine\n "version": 1, "hooks": { "preToolUse": [${JSON.stringify(theirs)}], } }`);
+    await start()();
+    expect(loaded[0]!.preToolUse).toEqual([theirs, ...ours]);
+    expect(fs.existsSync(`${file}.unreadable`)).toBe(false);
+  });
+
+  it('is gone once no plugin has a tool hook, and leaves the hooks of others', async () => {
+    fixture.add('PreToolUse').add('PostToolUse');
+    await start()();
+    const doc = readHooks(file);
+    doc.hooks.preToolUse!.push({ command: 'bun custom.ts' });
+    fs.writeFileSync(file, JSON.stringify(doc));
+    await start(false)();
+    const { sessionStart: _start, preCompact: _compact, ...tools } = loaded[1]!;
+    expect(tools).toEqual({ preToolUse: [{ command: 'bun custom.ts' }] });
   });
 });
 
