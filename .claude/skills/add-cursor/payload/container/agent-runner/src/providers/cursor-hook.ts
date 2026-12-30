@@ -3,8 +3,10 @@
  *
  * Cursor hooks speak JSON on stdin/stdout. NanoClaw's shared memory hook
  * prints plain text. This wrapper maps Cursor's lifecycle events onto
- * `memoryContextForSessionStart`. sessionStart takes `additional_context`.
- * preCompact only forwards `user_message`, so compact returns that field.
+ * `memoryContextForSessionStart`. preCompact only forwards `user_message`, so
+ * compact returns that field. sessionStart answers with nothing: the provider
+ * prepends memory to the first prompt of a session, and the SDK would hand the
+ * model a sessionStart `additional_context` on top of that.
  *
  * Invoked as: `bun /app/src/providers/cursor-hook.ts` (sessionStart)
  *         or: `bun /app/src/providers/cursor-hook.ts --compact` (preCompact)
@@ -32,13 +34,11 @@ export function resolveSource(argv: string[], stdin: string): MemorySessionStart
 export function hookPayload(
   source: MemorySessionStartSource,
   baseDir?: string,
-): { additional_context?: string; user_message?: string } {
+): { user_message?: string } {
+  if (source !== 'compact') return {};
   const context = memoryContextForSessionStart(source, baseDir);
-  if (!context) return {};
-  // Cursor's preCompact response copies only user_message into the compaction
-  // request. additional_context is the sessionStart field and is dropped here.
-  if (source === 'compact') return { user_message: context };
-  return { additional_context: context };
+  // Cursor's preCompact response copies only user_message into the compaction request.
+  return context ? { user_message: context } : {};
 }
 
 function readStdin(): string {

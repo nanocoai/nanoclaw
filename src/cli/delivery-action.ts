@@ -5,10 +5,12 @@
  * the delivery poll picks it up and calls this handler. We dispatch
  * the command and write the response back to its inbound mailbox.
  */
+import { getMessagingGroup } from '../db/messaging-groups.js';
 import { registerDeliveryAction } from '../delivery.js';
 import { unguarded } from '../guard/index.js';
 import { log } from '../log.js';
-import { writeSessionMessage } from '../session-manager.js';
+import { withExistingMailboxSession, writeSessionMessage } from '../session-manager.js';
+import type { Session } from '../types.js';
 import { dispatch } from './dispatch.js';
 import type { RequestFrame } from './frame.js';
 
@@ -30,6 +32,7 @@ registerDeliveryAction(
       sessionId: session.id,
       agentGroupId: session.agent_group_id,
       messagingGroupId: session.messaging_group_id ?? '',
+      threadId: await callerThreadId(session, typeof content.inReplyTo === 'string' ? content.inReplyTo : null),
     };
 
     log.info('CLI request from agent', { requestId, command, sessionId: session.id });
@@ -56,3 +59,23 @@ registerDeliveryAction(
   },
   unguarded('transport envelope — every inner command is guarded at dispatch'),
 );
+
+/**
+ * The thread of the chat message the agent is answering. Never the container's
+ * word: the thread of the named inbound chat row, which the host wrote, and only
+ * when that row is from the session's chat. With no such row to read, the
+ * session's own thread (a per-thread session's).
+ */
+async function callerThreadId(session: Session, inReplyTo: string | null): Promise<string | null> {
+  if (!session.messaging_group_id) return null;
+  const route = inReplyTo
+    ? await withExistingMailboxSession(session.agent_group_id, session.id, (mailbox) =>
+        mailbox.getInboundRoute?.(inReplyTo),
+      )
+    : undefined;
+  if (!route) return session.thread_id;
+  const chat = await getMessagingGroup(session.messaging_group_id);
+  return chat && route.channelType === chat.channel_type && route.platformId === chat.platform_id
+    ? route.threadId
+    : null;
+}

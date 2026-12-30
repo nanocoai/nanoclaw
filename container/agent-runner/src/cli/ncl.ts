@@ -9,6 +9,7 @@
  * Writes a cli_request system message and polls the same mailbox for the response.
  */
 import '../modules/index.js';
+import { getCurrentInReplyTo } from '../db/session-state.js';
 import { getAgentMailbox, readMailboxContext } from '../mailbox/index.js';
 import type { AgentMailbox } from '../mailbox/types.js';
 
@@ -42,8 +43,15 @@ function generateId(): string {
  * Write a cli_request through the registered mailbox.
  */
 async function writeRequest(mailbox: AgentMailbox, req: RequestFrame): Promise<void> {
-  await mailbox.run(() =>
-    mailbox.operations.writeMessageOut({
+  await mailbox.run(() => {
+    let inReplyTo: string | null = null;
+    try {
+      inReplyTo = getCurrentInReplyTo();
+      // eslint-disable-next-line no-catch-all/no-catch-all -- optional: an unreadable route only costs the thread
+    } catch {
+      // The request goes without it.
+    }
+    return mailbox.operations.writeMessageOut({
       id: req.id,
       kind: 'system',
       content: JSON.stringify({
@@ -51,9 +59,11 @@ async function writeRequest(mailbox: AgentMailbox, req: RequestFrame): Promise<v
         requestId: req.id,
         command: req.command,
         args: req.args,
+        // The message being answered: the host checks it and takes the caller's thread from it.
+        inReplyTo,
       }),
-    }),
-  );
+    });
+  });
 }
 
 /**
