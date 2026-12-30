@@ -373,15 +373,16 @@ export async function mailText(
  * stripped: it is how prompt injections are
  * hidden in mail (EchoLeak, CVE-2025-32711), but it is also ordinary marketing
  * preheader text. HTML elements hidden by an attribute, an inline style
- * (`isHiddenStyle`), or by being `<template>`/`<noscript>` have their text
- * wrapped in marks; invisible Unicode is made visible (`flagInvisibleText`).
+ * (`isHiddenStyle`), or by being of a kind no client shows (`UNSEEN_TAGS`)
+ * have their text wrapped in marks; invisible Unicode is made visible (`flagInvisibleText`).
  *
  * Every mark carries a code made for that one mail (`newMarkToken`), opening
  * and closing: the sender cannot know it, so a mark typed into the mail —
  * or a hidden span that tries to close itself early — is visibly not the
  * channel's. White-on-white text and rules in `<style>` blocks are not
  * caught: they need the cascade, and white text on coloured buttons is
- * everywhere.
+ * everywhere. Nor is text after a hidden `<b>` or the like left open when its
+ * parent closes, which a browser hides by opening the element again.
  */
 export function newMarkToken(): string {
   return crypto.randomBytes(4).toString('hex');
@@ -398,22 +399,28 @@ const marksOf = (token: string) => [
   directionMark(token),
 ];
 /** A cheap test of the raw HTML, so the marking parse runs only when something may be hidden. */
-const HIDDEN_HINT = /style\s*=|\shidden\b|<template|<noscript/i;
+const HIDDEN_HINT = /style\s*=|hidden|<(?:template|noscript|iframe|noembed|noframes|datalist|dialog)/i;
+/** Elements whose content no mail client shows (`<dialog>` too, unless it is `open`). */
+const UNSEEN_TAGS = ['template', 'noscript', 'iframe', 'noembed', 'noframes', 'datalist'];
 
 /**
  * Whether an inline style hides its element. Read after the parser has
  * decoded entities (`display&#58;none`), with CSS comments taken out
- * (`display:/**\/none`). Runs in the HTML worker, as its own source.
+ * (`display:/**\/none`) and CSS escapes decoded (`displ\61y`). Of a property
+ * set twice, either value counts. Runs in the HTML worker, as its own source.
  */
 export function isHiddenStyle(raw: string): boolean {
   const s = raw
     .replace(/\/\*[\s\S]*?\*\//g, '')
+    .replace(/\\(?:([0-9a-f]{1,6})\s?|([^\n]))/gi, (_m, hex?: string, char?: string) => {
+      const code = hex ? parseInt(hex, 16) : 0;
+      return char ?? (code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : '');
+    })
     .toLowerCase()
     .replace(/\s+/g, '');
   if (/display:none|visibility:(hidden|collapse)|mso-hide:all|color:transparent|transform:scale\(0[,)]/.test(s))
     return true;
-  const size = /font-size:([\d.]+)(px|pt|em|rem|%)?/.exec(s);
-  if (size) {
+  for (const size of s.matchAll(/font-size:([\d.]+)(px|pt|em|rem|%)?/g)) {
     const v = parseFloat(size[1]);
     const unit = size[2] ?? 'px';
     if (
@@ -423,8 +430,7 @@ export function isHiddenStyle(raw: string): boolean {
     )
       return true;
   }
-  const opacity = /opacity:([\d.]+)/.exec(s);
-  if (opacity && parseFloat(opacity[1]) < 0.1) return true;
+  for (const opacity of s.matchAll(/opacity:([\d.]+)/g)) if (parseFloat(opacity[1]) < 0.1) return true;
   if (/overflow:hidden/.test(s) && /(?:^|;)(?:max-)?(?:height|width):0(?:px)?(?:;|!|$)/.test(s)) return true;
   if (/position:(absolute|fixed)/.test(s) && /(?:^|;)(?:left|top|right|bottom):-\d{3,}/.test(s)) return true;
   if (/text-indent:-\d{3,}/.test(s)) return true;
@@ -708,13 +714,21 @@ if (tooDeep(html, workerData.maxDepth)) {
     const isLink = (n) => n.type === 'tag' && n.name === 'a' && !!(n.attribs && n.attribs.href);
     const hasLink = (n) => isLink(n) || (n.children || []).some(hasLink);
     const hasContent = (n) => !!textOf(n).trim() || hasLink(n);
+    const UNSEEN = new Set(${JSON.stringify(UNSEEN_TAGS)});
+    // The serializer writes the text of these without escaping it, so an escaped
+    // tag in it (&lt;a href=…&gt;) would come back as a real one, past the marks.
+    const RAW_TEXT = new Set(['xmp', 'iframe', 'noembed', 'noframes', 'plaintext', 'noscript']);
     const mark = (node) => {
       const children = node.children || [];
       for (let i = 0; i < children.length; i++) {
         const child = children[i];
         if (child.type !== 'tag') continue;
         const a = child.attribs || {};
-        const unseen = child.name === 'template' || child.name === 'noscript' || 'hidden' in a || isHiddenStyle(a.style || '');
+        const unseen =
+          UNSEEN.has(child.name) ||
+          (child.name === 'dialog' && !('open' in a)) ||
+          'hidden' in a ||
+          isHiddenStyle(a.style || '');
         if (unseen && hasContent(child)) {
           hidden++;
           if (isLink(child)) {
@@ -733,7 +747,16 @@ if (tooDeep(html, workerData.maxDepth)) {
     };
     const dom = parseDocument(html);
     mark(dom);
-    if (hidden > 0) html = render(dom);
+    const escapable = (node) => {
+      for (const c of node.children || []) {
+        if (RAW_TEXT.has(c.name)) c.name = 'span';
+        escapable(c);
+      }
+    };
+    if (hidden > 0) {
+      escapable(dom);
+      html = render(dom);
+    }
   }
   parentPort.postMessage({ kind: 'text', text: htmlToText(html, workerData.options), truncated, hidden });
 }
@@ -825,6 +848,8 @@ const HTML_TO_TEXT_OPTIONS = {
   limits: { maxDepth: HTML_MAX_DEPTH },
   selectors: [
     { selector: 'img', format: 'skip' },
+    // Never shown in the mail itself.
+    { selector: 'title', format: 'skip' },
     ...['h1', 'h2', 'h3', 'h4', 'h5', 'h6'].map((selector) => ({ selector, options: { uppercase: false } })),
   ],
 };
