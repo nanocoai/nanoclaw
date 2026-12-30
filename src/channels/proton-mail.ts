@@ -2209,13 +2209,14 @@ function pruneCards(state: AdapterState, now = Date.now()): void {
     if (!cardLive(card, now)) delete state.cards[token];
   }
   // Over the cap, answered and closed cards go, oldest first. An unanswered
-  // card stays until its TTL, so mail from many new addresses cannot push out
+  // card (or one whose answer the host has not settled) stays until its TTL, so mail from many new addresses cannot push out
   // a card whose answer is still to come (CARDS_HARD_MAX refuses new ones).
   const byAge = Object.keys(state.cards).sort((a, b) => state.cards[a].sentAt.localeCompare(state.cards[b].sentAt));
   let excess = byAge.length - CARDS_MAX;
   for (const t of byAge) {
     if (excess <= 0) break;
-    if (state.cards[t].answeredAt || state.cards[t].closedAt) {
+    const { answeredAt, unsettled, closedAt } = state.cards[t];
+    if ((answeredAt && !unsettled) || closedAt) {
       delete state.cards[t];
       excess--;
     }
@@ -2775,7 +2776,7 @@ registerChannelAdapter('proton-mail', {
           delete state.cards[token].unsettled;
           saveState(state);
         }
-        if (!reply.confirm) return;
+        if (!reply.confirm || !reply.notify) return;
         text = `Reply received: ${reply.selected}\n\n${sent.title}`;
       } else {
         log.warn('Proton Mail: card answer not accepted by the host', {
