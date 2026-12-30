@@ -47,6 +47,18 @@ export interface MessageRetry {
   processAfter: string | null;
 }
 
+export interface InboundRoute {
+  channelType: string | null;
+  platformId: string | null;
+  threadId: string | null;
+}
+
+/** A due trigger message, with the later of when the host received it and process_after. */
+export interface DueMessage {
+  messageId: string;
+  dueSince: string;
+}
+
 export interface ProcessingClaim {
   messageId: string;
   statusChanged: string;
@@ -59,6 +71,7 @@ export type Task = TaskWrite;
 export interface TaskUpdate {
   prompt?: string;
   script?: string | null;
+  scheduleTimezone?: string;
   recurrence?: string | null;
   processAfter?: string;
 }
@@ -82,19 +95,17 @@ export interface MailboxHistoryMessage {
   timestamp: string;
   kind: string;
   content: string;
-}
-
-/** An inbound history row: also says where the row came from. */
-export interface MailboxInboundHistoryMessage extends MailboxHistoryMessage {
-  /** The row's channel ('session-echo' marks a cross-session copy). */
-  channelType: string | null;
-  /** The session that sent or originated the row (live echoes, a2a); null otherwise. */
-  sourceSessionId: string | null;
+  /** Outbound only: the platform's id for the delivered message, when known. */
+  platformMessageId?: string;
+  /** Inbound only: where the row came from ('session-echo' for a copy from another session), when known. */
+  channelType?: string | null;
 }
 
 export interface MailboxTimelineMessage {
   timestamp: string;
   content: string;
+  /** The platform's id for the message, when known. Lets a read of the platform's history skip it. */
+  platformMessageId?: string;
 }
 
 /** Host-visible inbound mailbox behavior. Storage layout and lifecycle are implementation-private. */
@@ -105,9 +116,16 @@ export interface InboundMailbox {
   replaceDestinations(entries: Destination[]): void;
   insertMessage(message: InboundMessage): Promise<void>;
   countDueMessages(): number;
+  /** The pending trigger messages a container would pick up now (system rows excluded). */
+  getDueInboundMessages(): DueMessage[];
   markMessageFailed(messageId: string): void;
   retryWithBackoff(messageId: string, backoffSec: number): void;
   getMessageForRetry(messageId: string, status: 'pending' | 'processing'): MessageRetry | undefined;
+  /**
+   * Where an inbound chat row came from; undefined for any other kind of row.
+   * Optional: a mailbox without it derives nothing from its rows.
+   */
+  getInboundRoute?(messageId: string): InboundRoute | undefined;
   applyProcessingAcks(acks: ProcessingAck[]): void;
   getDeliveredIds(): Set<string>;
   markDelivered(messageOutId: string, platformMessageId: string | null): void;
@@ -135,13 +153,15 @@ export interface InboundMailbox {
    * the completed original — one durable step. Split writes tear on a crash:
    * an inserted next occurrence with the original's recurrence intact
    * re-clones the series on the following tick (duplicate runs), while the
-   * reverse order silently kills the series. Durable when the promise
-   * resolves, like insertTask.
+   * reverse order silently kills the series. The same step drops the content
+   * of the series' older finished occurrences, so a series keeps one copy of
+   * its payload instead of one per run. Durable when the promise resolves,
+   * like insertTask.
    */
   armNextTask(originalId: string, task: Task): Promise<void>;
   countLiveTasks(): number;
   prunePendingMessages(channelType: string, before: string, keep: number): number;
-  getInboundHistory(limit: number): MailboxInboundHistoryMessage[];
+  getInboundHistory(limit: number): MailboxHistoryMessage[];
   getConversationRoot(): MailboxTimelineMessage | undefined;
   findTaskBySeriesSlug(slug: string): TaskRecord | undefined;
 }

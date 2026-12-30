@@ -67,25 +67,7 @@ const CHAT_KINDS = new Set(['chat', 'chat-sdk']);
 
 /** Head-truncate to the cap, appending '…' when cut (contract: ≤500 chars). */
 export function truncateEchoText(text: string): string {
-  return capEchoText(text).text;
-}
-
-/**
- * truncateEchoText plus whether it cut. Writers always record the flag in the
- * echo payload (`echo.truncated`, true or false) so readers such as `ncl
- * sessions history` never guess from length or a trailing '…'; only copies
- * written before the flag existed lack it.
- */
-export function capEchoText(
-  text: string,
-  max: number = ECHO_TEXT_MAX_CHARS,
-  ellipsis = true,
-): { text: string; truncated: boolean } {
-  if (text.length <= max) return { text, truncated: false };
-  // Never end on the first half of a surrogate pair (an emoji straddling the cap).
-  const last = text.charCodeAt(max - 1);
-  const head = text.slice(0, last >= 0xd800 && last <= 0xdbff ? max - 1 : max);
-  return { text: ellipsis ? `${head}…` : head, truncated: true };
+  return text.length <= ECHO_TEXT_MAX_CHARS ? text : `${text.slice(0, ECHO_TEXT_MAX_CHARS)}…`;
 }
 
 /** Echo-row id: namespaced by target session so the same source message can
@@ -205,13 +187,21 @@ export async function loadHotCandidates(
   return topLevel ? [...recent, topLevel] : recent;
 }
 
-function parseContent(raw: string): { text: string; sender: string | null; senderId: string | null } {
+interface ParsedEchoContent {
+  text: string;
+  sender: string | null;
+  senderId: string | null;
+  id?: string;
+}
+
+function parseContent(raw: string): ParsedEchoContent {
   try {
     const parsed = JSON.parse(raw) as Record<string, unknown>;
     return {
       text: typeof parsed.text === 'string' ? parsed.text : '',
       sender: typeof parsed.sender === 'string' ? parsed.sender : null,
       senderId: typeof parsed.senderId === 'string' ? parsed.senderId : null,
+      ...(typeof parsed.id === 'string' && parsed.id.length > 0 ? { id: parsed.id } : {}),
     };
   } catch {
     return { text: raw, sender: null, senderId: null };
@@ -225,6 +215,7 @@ interface EchoFanInput {
    *  conversation whose sessions are targets. */
   sourceMessagingGroupId: string | null;
   origMessageId: string;
+  platformMessageId?: string;
   timestamp: string;
   surface: EchoWireSurface;
   label: string;
@@ -271,14 +262,13 @@ async function fanEcho(input: EchoFanInput): Promise<number> {
   const targets = selectEchoTargets(candidates, input.sourceSessionId, input.sourceMessagingGroupId);
   if (targets.length === 0) return 0;
 
-  const capped = capEchoText(input.text);
   const content = JSON.stringify({
-    text: capped.text,
+    text: truncateEchoText(input.text),
     sender: input.sender,
     senderId: input.senderId,
     ...(input.self ? { self: true } : {}),
-    // `delivered`: only the delivery hook (fanOutbound, after markDelivered) sets `self`.
-    echo: { surface: input.surface, label: input.label, truncated: capped.truncated, delivered: input.self === true },
+    ...(input.platformMessageId ? { platformMessageId: input.platformMessageId } : {}),
+    echo: { surface: input.surface, label: input.label },
   });
 
   const results = await mapConcurrent(targets, ECHO_CONCURRENCY, (target) => writeEcho(input, target.id, content));
@@ -331,6 +321,8 @@ export function fanInboundMessage(args: {
   mg: MessagingGroup;
   /** The id the source row was written with (post agent-group namespacing). */
   messageId: string;
+  /** The platform's id for it, kept on the echo so a platform read can skip it. */
+  platformMessageId?: string;
   kind: string;
   /** channel_type as written on the source row. */
   channelType: string;
@@ -352,11 +344,13 @@ async function fanInbound(args: Parameters<typeof fanInboundMessage>[0]): Promis
     if (!parsed.text) return 0;
     // Targets are always sibling threads of the conversation the message
     // arrived on, so every echo is sibling-flavored.
+    const platformMessageId = args.platformMessageId ?? parsed.id;
     return await fanEcho({
       agentGroupId: session.agent_group_id,
       sourceSessionId: session.id,
       sourceMessagingGroupId: mg.id,
       origMessageId: args.messageId,
+      ...(platformMessageId ? { platformMessageId } : {}),
       timestamp: args.timestamp,
       surface: ECHO_SIBLING_SURFACE,
       label: buildSiblingEchoLabel(mg, parsed.sender),
@@ -389,6 +383,8 @@ export function fanOutboundMessage(
     platform_id: string | null;
     channel_type: string | null;
     content: string;
+    /** The platform's id for the delivered message, when the adapter reported one. */
+    platform_message_id?: string | null;
   },
   session: Session,
   agentGroup: AgentGroup,
@@ -427,6 +423,7 @@ async function fanOutbound(
       sourceSessionId: session.id,
       sourceMessagingGroupId: mg.id,
       origMessageId: msg.id,
+      ...(msg.platform_message_id ? { platformMessageId: msg.platform_message_id } : {}),
       timestamp: new Date().toISOString(),
       surface: isTaskSource ? ECHO_TASK_SURFACE : ECHO_SIBLING_SURFACE,
       label:

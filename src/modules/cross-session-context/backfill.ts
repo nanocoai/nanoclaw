@@ -26,14 +26,13 @@ import { log } from '../../log.js';
 import { withExistingMailboxSession, withMailboxSession } from '../../session-manager.js';
 import type { AgentGroup, MessagingGroup, Session } from '../../types.js';
 import {
-  BACKFILL_LAST_MAX_CHARS,
   ECHO_CHANNEL_TIMELINE_SURFACE,
   ECHO_CHANNEL_TYPE,
   ECHO_CONCURRENCY,
   ECHO_MAX_AGE_MS,
   ECHO_TIMELINE_SURFACE,
 } from './config.js';
-import { capEchoText, loadHotCandidates, selectEchoTargets, selectHotSessions } from './fan.js';
+import { loadHotCandidates, selectEchoTargets, selectHotSessions, truncateEchoText } from './fan.js';
 import { mapConcurrent } from './parallel.js';
 
 export const BACKFILL_LIMIT = 12;
@@ -45,13 +44,19 @@ interface BackfillRow {
   text: string;
   /** Row authored by the agent itself — rendered as "you" in the prelude. */
   self: boolean;
-  /** The sibling session the row was read from; recorded so readers can find the full text. */
-  sourceSessionId: string;
+  /** The platform's id for it, kept on the seeded row so a platform read can skip it. */
+  platformMessageId?: string;
 }
 
-function parseContent(raw: string): { text?: string; sender?: string; senderId?: string; echo?: unknown } {
+function parseContent(raw: string): {
+  id?: unknown;
+  text?: string;
+  sender?: string;
+  senderId?: string;
+  echo?: unknown;
+} {
   try {
-    return JSON.parse(raw) as { text?: string; sender?: string; senderId?: string; echo?: unknown };
+    return JSON.parse(raw) as { id?: unknown; text?: string; sender?: string; senderId?: string; echo?: unknown };
   } catch {
     return {};
   }
@@ -93,7 +98,8 @@ async function collectSiblingTopLevel(
         senderId: c.senderId ?? '',
         text: c.text,
         self: false,
-        sourceSessionId: sessionId,
+        // A held message carries the platform's id as `id` (the chat library's serialized message).
+        platformMessageId: typeof c.id === 'string' ? c.id : undefined,
       });
     }
   }
@@ -107,7 +113,7 @@ async function collectSiblingTopLevel(
       senderId: agentGroup.id,
       text: c.text,
       self: true,
-      sourceSessionId: sessionId,
+      platformMessageId: r.platformMessageId,
     });
   }
   return rows;
@@ -195,7 +201,6 @@ export async function backfillSession(
         // The most recent entry is what a short opener ("sure") is usually
         // answering — deliver it whole; earlier entries get the normal cap.
         const isLast = i === newest.length - 1;
-        const capped = isLast ? capEchoText(row.text, BACKFILL_LAST_MAX_CHARS, false) : capEchoText(row.text);
         await mailbox.insertMessage({
           id: `${session.id}:backfill:${batch}:${i}`,
           kind: 'chat',
@@ -204,17 +209,17 @@ export async function backfillSession(
           channelType: ECHO_CHANNEL_TYPE,
           threadId: null,
           content: JSON.stringify({
-            text: capped.text,
+            text: isLast ? row.text.slice(0, 4000) : truncateEchoText(row.text),
             sender: row.sender,
             senderId: row.senderId,
             ...(row.self ? { self: true } : {}),
-            // Read from sibling outboxes, which hold undelivered and failed sends too.
-            echo: { surface, label, truncated: capped.truncated, delivered: false },
+            platformMessageId: row.platformMessageId,
+            echo: { surface, label },
           }),
           processAfter: null,
           recurrence: null,
           trigger: false,
-          sourceSessionId: row.sourceSessionId,
+          sourceSessionId: null,
           onWake: false,
         });
       }

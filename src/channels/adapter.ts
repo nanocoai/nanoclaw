@@ -110,6 +110,20 @@ export interface InboundMessage {
 export interface OutboundFile {
   filename: string;
   data: Buffer;
+  /**
+   * MIME type, derived from the filename extension when we recognize it.
+   *
+   * Load-bearing, not decorative: an adapter that has to declare a content
+   * type has nothing else to go on. The Teams adapter defaults to
+   * `application/octet-stream` and inlines the bytes as a
+   * `data:<contentType>;base64,...` URI, and Teams rejects that activity with
+   * a 400 — so a PNG sent without this never reaches the channel at all.
+   * (Oversize is a *413*, so a 400 here is the content type, not the size.)
+   *
+   * Undefined for extensions we don't recognize; adapters keep their own
+   * fallback for that case.
+   */
+  mimeType?: string;
 }
 
 /** Outbound message from host to adapter. */
@@ -117,6 +131,8 @@ export interface OutboundMessage {
   kind: string;
   content: unknown; // parsed JSON from messages_out
   files?: OutboundFile[]; // file attachments from the session outbox
+  /** Unique host-wide (session and outbound row id), the same on every retry of this message. */
+  deliveryId?: string;
 }
 
 /** Discovered conversation info (from syncConversations). */
@@ -134,6 +150,23 @@ export interface ResolvedConversation {
   participantNames?: string[];
   /** Parallel to participantNames (same length and order) when both are present. */
   participantIds?: string[];
+}
+
+/** One earlier line of a conversation, read back from the platform. */
+export interface HistoryLine {
+  /** Platform message id, the same id an inbound message of that line carries. */
+  id: string;
+  timestamp: string;
+  senderId: string;
+  senderName: string;
+  text: string;
+  isBot: boolean;
+  /** Written by this adapter's own bot user. */
+  isSelf: boolean;
+  /** The thread the line belongs to, when the platform says; a thread's opener carries its own thread's id. */
+  threadId?: string;
+  /** The platform's own message, as the adapter received it, for readers that need a platform-specific field. */
+  raw?: unknown;
 }
 
 /** Wiring/mg defaults for one conversation context (DM vs group/channel). */
@@ -285,6 +318,14 @@ export interface ChannelAdapter {
   subscribe?(platformId: string, threadId: string): Promise<void>;
 
   /**
+   * Read the newest `limit` lines of a thread, or of the chat's top level when
+   * threadId is null, oldest first. Rejects a threadId that does not belong to
+   * platformId. Adapters whose platform has no way to read earlier messages
+   * omit this.
+   */
+  readHistory?(platformId: string, threadId: string | null, options: { limit: number }): Promise<HistoryLine[]>;
+
+  /**
    * Open (or fetch) a DM with this user, returning the platform_id of the
    * resulting DM channel. Called by the host on demand to initiate cold
    * DMs — approvals, pairing handshakes, host-initiated notifications — to
@@ -329,4 +370,28 @@ export interface ChannelRegistration {
     mounts?: Array<{ hostPath: string; containerPath: string; readonly: boolean }>;
     env?: Record<string, string>;
   };
+}
+
+const THREAD_NOT_FOUND = Symbol.for('nanoclaw.thread-not-found');
+
+/** A post into a thread the platform no longer has (deleted). Delivery may re-post it at the chat's top level. */
+export class ThreadNotFoundError extends Error {
+  readonly [THREAD_NOT_FOUND] = true;
+}
+
+/**
+ * Mark a caught send error as "the thread is gone". The error itself is kept and
+ * branded, so callers that read its own fields (a platform error code) still can.
+ */
+export function markThreadNotFound(err: unknown): unknown {
+  if (!err || typeof err !== 'object' || !Object.isExtensible(err)) {
+    return new ThreadNotFoundError('thread not found', { cause: err });
+  }
+  Object.defineProperty(err, THREAD_NOT_FOUND, { value: true });
+  return err;
+}
+
+/** Brand check, so it holds across copies of this module. */
+export function isThreadNotFoundError(err: unknown): boolean {
+  return typeof err === 'object' && err !== null && (err as Record<symbol, unknown>)[THREAD_NOT_FOUND] === true;
 }

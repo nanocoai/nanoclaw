@@ -68,8 +68,7 @@ vi.mock('../../db/sessions.js', () => ({
 }));
 
 const { backfillSession, BACKFILL_LIMIT } = await import('./backfill.js');
-const { BACKFILL_LAST_MAX_CHARS, ECHO_MAX_AGE_MS, ECHO_TEXT_MAX_CHARS, HOT_SESSION_LIMIT } =
-  await import('./config.js');
+const { ECHO_MAX_AGE_MS, HOT_SESSION_LIMIT } = await import('./config.js');
 
 const NOW = Date.parse('2026-08-01T20:00:00.000Z');
 const AG = { id: 'ag-1', name: 'Pete', folder: 'pete', agent_provider: null, created_at: '' } as never;
@@ -127,48 +126,6 @@ beforeEach(() => {
   topLevelSession = recentSessions[0];
 });
 
-describe('backfillSession — truncation is recorded, not left to guesswork', () => {
-  it('flags an earlier entry cut at the echo cap and the newest entry cut at its own longer cap', async () => {
-    siblings = {
-      'sess-old': {
-        root: { timestamp: iso(NOW - 50 * 60_000), content: chat('r'.repeat(ECHO_TEXT_MAX_CHARS + 10)) },
-        outbound: [{ timestamp: iso(NOW - 46 * 60_000), content: post('p'.repeat(BACKFILL_LAST_MAX_CHARS + 10)) }],
-      },
-    };
-    await backfillSession(AG, NEW_SESSION, DM_MG, { created: true, now: NOW });
-
-    const [earlier, newest] = written.map((w) => JSON.parse(w.content as string) as Record<string, any>);
-    expect(earlier.text).toBe(`${'r'.repeat(ECHO_TEXT_MAX_CHARS)}…`);
-    expect(earlier.echo.truncated).toBe(true);
-    // The newest entry keeps up to its own cap and is cut WITHOUT '…' — only the flag says so.
-    expect(newest.text).toBe('p'.repeat(BACKFILL_LAST_MAX_CHARS));
-    expect(newest.echo.truncated).toBe(true);
-  });
-
-  it('records delivered: false — sibling outboxes also hold undelivered sends', async () => {
-    await backfillSession(AG, NEW_SESSION, DM_MG, { created: true, now: NOW });
-    const echoes = written.map((w) => (JSON.parse(w.content as string) as { echo: Record<string, unknown> }).echo);
-    expect(echoes.map((e) => e.delivered)).toEqual([false, false]);
-  });
-
-  it('records the sibling session each entry was read from, so readers can find the full text', async () => {
-    await backfillSession(AG, NEW_SESSION, DM_MG, { created: true, now: NOW });
-    expect(written.map((w) => w.sourceSessionId)).toEqual(['sess-old', 'sess-old']);
-  });
-
-  it('records truncated: false on entries it did not cut, including a newest entry of exactly its cap', async () => {
-    siblings = {
-      'sess-old': {
-        root: { timestamp: iso(NOW - 50 * 60_000), content: chat('hello there') },
-        outbound: [{ timestamp: iso(NOW - 46 * 60_000), content: post('e'.repeat(BACKFILL_LAST_MAX_CHARS)) }],
-      },
-    };
-    await backfillSession(AG, NEW_SESSION, DM_MG, { created: true, now: NOW });
-    const echoes = written.map((w) => (JSON.parse(w.content as string) as { echo: Record<string, unknown> }).echo);
-    expect(echoes.map((e) => e.truncated)).toEqual([false, false]);
-  });
-});
-
 describe('backfillSession — new session', () => {
   it('seeds a new session whose mailbox does not exist yet: a store may create it on its first write', async () => {
     missingMailboxes = new Set(['sess-new']);
@@ -198,6 +155,18 @@ describe('backfillSession — new session', () => {
     expect(first.self).toBeUndefined();
     // One read session per source, one write session for the target — never one per row.
     expect(opened).toEqual(['sess-old', 'sess-new']);
+  });
+
+  it('keeps the platform id on the rows it seeds, so a later read of the platform can skip them', async () => {
+    siblings['sess-old'] = {
+      root: {
+        timestamp: iso(NOW - 50 * 60_000),
+        content: JSON.stringify({ id: 'P0', text: 'hello there', sender: 'Alex', senderId: 'U1' }),
+      },
+      outbound: [{ timestamp: iso(NOW - 46 * 60_000), content: post('a post'), platformMessageId: 'P1' } as Row],
+    };
+    await backfillSession(AG, NEW_SESSION, DM_MG, { created: true, now: NOW });
+    expect(written.map((w) => JSON.parse(w.content as string).platformMessageId)).toEqual(['P0', 'P1']);
   });
 
   it('reads the semantic conversation timeline operations', async () => {
