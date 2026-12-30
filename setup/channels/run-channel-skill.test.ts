@@ -1,6 +1,6 @@
 import { describe, it, expect, afterEach, vi } from 'vitest';
-import { execSync } from 'node:child_process';
-import { existsSync, mkdtempSync, mkdirSync, readFileSync, writeFileSync, rmSync } from 'node:fs';
+import { execSync, spawnSync } from 'node:child_process';
+import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -141,6 +141,7 @@ describe('runChannelSkill adapter (Option A)', () => {
     expect(log.some((c) => c.includes('pnpm add @chat-adapter/teams'))).toBe(true);
     expect(log.some((c) => c.includes('app create'))).toBe(false);
     expect(log.some((c) => c.includes('app update'))).toBe(false); // icon step is creation-side too
+    expect(log.some((c) => c.includes('app manifest update'))).toBe(false);
     expect(log.some((c) => c.includes('login'))).toBe(false);
     // …no logout either — the drop-through path never signed in, and must not
     // sign out a session the operator may be using for something else…
@@ -183,6 +184,46 @@ describe('runChannelSkill adapter (Option A)', () => {
     }
   });
 
+  const hasJq = spawnSync('sh', ['-c', 'command -v jq'], { stdio: 'ignore' }).status === 0;
+  it.skipIf(!hasJq)('Teams files_state step: only a change Teams kept answers on', () => {
+    const md = readFileSync(join(process.cwd(), '.claude/skills/add-teams/SKILL.md'), 'utf8');
+    const step = parseDirectives(md).find((d) => d.kind === 'run' && d.attrs.capture === 'files_state');
+    expect(step).toBeDefined();
+    const cmd = step!.body.join('\n').replace('{{teams_app_id}}', 'tapp-123');
+
+    const cases: Array<[string, RegExp]> = [
+      [`echo '{ "changes": [{}], "verified": true }'`, /^on$/],
+      [`echo '{"changes":[{}],"verified":true}'`, /^on$/],
+      [`echo '{ "changes": [] }'`, /^on$/], // already on
+      [`echo '{ "changes": [{}], "verified": false }'`, /^not confirmed as on \(see/],
+      [`echo '{ "changes": [], "verified": false }'`, /^not confirmed as on \(see/],
+      [`echo '{ "changes": [] }'; exit 1`, /^not confirmed as on \(see/],
+      // Saved, but the check failed; the next try finds it already on.
+      [
+        `[ -f tried ] && echo '{ "changes": [] }' || { touch tried; echo '{ "changes": [{}], "verified": false }'; }`,
+        /^on$/,
+      ],
+      ['exit 1', /^not confirmed as on \(see/],
+    ];
+    const message = parseDirectives(md).find(
+      (d) => d.kind === 'operator' && d.body.join().includes('{{install_link}}'),
+    );
+    expect(message!.body.join('\n')).toContain('{{files_state}}');
+    for (const [cli, expected] of cases) {
+      const dir = mkdtempSync(join(tmpdir(), 'rcs-files-'));
+      mkdirSync(join(dir, 'bin'));
+      writeFileSync(join(dir, 'bin', 'npm'), `#!/bin/sh\necho '${dir}'\n`, { mode: 0o755 });
+      writeFileSync(join(dir, 'bin', 'sleep'), '#!/bin/sh\n', { mode: 0o755 });
+      writeFileSync(join(dir, 'bin', 'teams'), `#!/bin/sh\necho x >> calls\n${cli}\n`, { mode: 0o755 });
+      const env = { ...process.env, PATH: `${join(dir, 'bin')}:${process.env.PATH}` };
+      const out = execSync(cmd, { cwd: dir, shell: '/bin/bash', encoding: 'utf8', env }).trim();
+      expect(out, cli).toMatch(expected);
+      const calls = readFileSync(join(dir, 'calls'), 'utf8').trim().split('\n').length;
+      expect(calls, cli).toBe(out !== 'on' ? 3 : cli.includes('tried') ? 2 : 1);
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   // The fresh-create leg of the same document, driven at the runSkill level so
   // the effect:step gets an injected streaming exec (runChannelSkill exposes no
   // execStream seam — CI must never spawn a real `teams login`). Proves the
@@ -209,6 +250,7 @@ describe('runChannelSkill adapter (Option A)', () => {
       exec: (c) => {
         log.push(`exec:${c}`);
         if (c.includes('TEAMS_APP_ID=.')) return 'no'; // the have_creds probe: nothing configured yet
+        if (c.includes(' app manifest update ')) return 'on';
         if (c.includes(' app create ')) {
           // the --json shape teams.cli@3.0.2 prints (credentials keys are UPPERCASE)
           return JSON.stringify({
@@ -273,6 +315,13 @@ describe('runChannelSkill adapter (Option A)', () => {
           c.includes('--outline-icon setup/assets/teams/outline.png'),
       ),
     ).toBe(true);
+    // …file support was turned on for the created app before the install
+    // message, which shows the result…
+    const at = (part: string) => log.findIndex((c) => c.includes(part));
+    const filesOn = at(" app manifest update tapp-123 --set-json 'bots[0].supportsFiles=true' --yes --json");
+    expect(filesOn).toBeGreaterThan(at(' app create '));
+    expect(filesOn).toBeLessThan(at(`confirm:Open ${INSTALL_LINK}`));
+    expect(res.vars.files_state).toBe('on');
     // …the DM-open chain resolved the wire inputs: the owner's 29: id from the
     // conversation members (first non-bot member) and the adapter-encoded
     // platform id from the created conversation…
@@ -527,9 +576,9 @@ describe('runChannelSkill adapter (Option A)', () => {
     );
     process.chdir(root);
 
-    const failCalls: Array<{ step: string; msg: string; hint?: string }> = [];
-    const fakeFail = (step: string, msg: string, hint?: string): Promise<never> => {
-      failCalls.push({ step, msg, hint });
+    const failCalls: Array<{ step: string; msg: string; hint?: string; detail?: string }> = [];
+    const fakeFail = (step: string, msg: string, hint?: string, _raw?: string, detail?: string): Promise<never> => {
+      failCalls.push({ step, msg, hint, detail });
       // The real fail() process.exits and never returns; emulate that by aborting
       // the flow so control doesn't fall through to the resolve/wire steps.
       return Promise.reject(new Error('__failed__'));
@@ -554,6 +603,9 @@ describe('runChannelSkill adapter (Option A)', () => {
     expect(failCalls[0].msg).toBe('Register the webhook by hand'); // heading → headline
     expect(failCalls[0].hint).toContain('Open the Faily dashboard'); // prose → hint
     expect(failCalls[0].hint).not.toBe('See logs/setup-steps/ for details, then retry setup.'); // not the generic
+    // The first line of the bounce reason rides along for callers with no terminal.
+    expect(failCalls[0].detail).toMatch(/\S/);
+    expect(failCalls[0].detail).not.toContain('\n');
   });
 });
 
@@ -643,7 +695,7 @@ it('background Slack setup refuses to report ready when a required companion is 
       inputs: { connection: 'provisioned', bot_token: 'xoxb-test', app_token: 'xapp-test', owner_handle: 'U123456789' },
       exec: async command => (cmds.push(command), command.includes('auth.test') ? '@bot in Test' : command.includes('conversations.open') ? 'slack:D123456789' : ''),
       resolveRemote: () => 'origin', wire,
-    })).rejects.toThrow('companion installation needs attention');
+    })).rejects.toThrow(/companion installation needs attention \(slack-[\w-]+ is missing/);
     // The companion check throws even when no skill ran, so pin that the real
     // add-slack (read relative to cwd, the checkout) actually ran first.
     expect(cmds.some((c) => c.includes('auth.test'))).toBe(true);

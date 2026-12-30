@@ -13,6 +13,8 @@ export const opencodeRuntimeContract: ProviderRuntimeContract = {
     mcpServers: (servers) => mcpServersToOpenCodeConfig(servers),
   },
   textDelivery: 'result',
+  // Memory goes into the instructions file, which OpenCode does not cap.
+  memoryBudgetChars: 32_000,
   commands: { formatting: 'xml' },
 };
 registerProviderContract('opencode', opencodeRuntimeContract);

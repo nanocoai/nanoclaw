@@ -104,6 +104,11 @@ function validateContract(provider: string, contract: ProviderRuntimeContract): 
     }
   }
 
+  const memoryBudget = contract.memoryBudgetChars;
+  if (memoryBudget !== undefined && !(Number.isInteger(memoryBudget) && memoryBudget > 0)) {
+    throw new Error(`${provider}.memoryBudgetChars must be a positive integer`);
+  }
+
   assertAllowed(contract.textDelivery, ['mid-turn-complete', 'result'], `${provider}.textDelivery`);
   assertAllowed(contract.commands?.formatting, ['native', 'xml'], `${provider}.commands.formatting`);
   assertCommandArray(contract.commands?.nativeAdmin, `${provider}.commands.nativeAdmin`);

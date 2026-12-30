@@ -110,6 +110,12 @@ export interface ProviderRuntimeContract {
   /** Provider-owned history hooks; core only decides when to invoke them. */
   history?: RuntimeHistoryCallbacks;
   textDelivery: 'mid-turn-complete' | 'result';
+  /**
+   * How much startup memory this CLI takes, when it does not share the default
+   * hook cap (`MEMORY_HOOK_BUDGET_CHARS`). Core cuts the memory section to it and
+   * asks the agent to tidy when the files outgrow it.
+   */
+  memoryBudgetChars?: number;
   commands: {
     formatting: 'native' | 'xml';
     nativeAdmin?: readonly string[];

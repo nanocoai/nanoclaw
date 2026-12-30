@@ -11,7 +11,7 @@ metadata:
 
 # Cursor agent provider
 
-> Shortcut: `pnpm exec tsx setup/index.ts --step provider-auth cursor` performs this whole install (payload files, barrels, SDK pin, image rebuild) plus auth in one command. The steps below are the same operations, for agent-driven or manual application.
+> Shortcut: `pnpm exec tsx setup/index.ts --step provider-auth cursor` performs this whole install (payload files, barrels, SDK pin, image rebuild, host rebuild and restart) plus auth in one command. The steps below are the same operations, for agent-driven or manual application.
 
 NanoClaw selects each group's agent backend from `container_configs.provider` (default `claude`). This skill installs the Cursor provider: copy the payload from this skill's `payload/`, append one import to each of the five provider and contract barrels, pin `@cursor/sdk` in the agent-runner tree, rebuild, then run the auth walk-through.
 
@@ -25,10 +25,10 @@ The mechanical steps under **Install** carry `nc:` directive fences: an agent re
 
 ### Pre-flight
 
-Install and refresh require host contract version 1, credential-connection seam version 2 or later (path-scoped credentials), and core's shared exchange archive (`container/agent-runner/src/provider-contracts/exchange-archive.ts`). The compatibility predicate below guards every later step, so an unsupported core receives no partial payload or dependency changes. If it prints `no`, stop and tell the operator to run `/update-nanoclaw` first.
+Install and refresh require host contract version 1, credential-connection seam version 2 or later (path-scoped credentials), core's shared exchange archive (`container/agent-runner/src/provider-contracts/exchange-archive.ts`), and a runtime contract with `memoryBudgetChars`. The compatibility predicate below guards every later step, so an unsupported core receives no partial payload or dependency changes. If it prints `no`, stop and tell the operator to run `/update-nanoclaw` first.
 
 ```nc:run effect:refresh capture:cursor_core_ready validate:^yes$
-node -e "const fs=require('fs'); const r=(f)=>fs.existsSync(f)?fs.readFileSync(f,'utf8'):''; if(/PROVIDER_HOST_CONTRACT_SEAM_VERSION = 1/.test(r('src/provider-contracts/registry.ts')) && /PROVIDER_CREDENTIAL_CONNECTION_SEAM_VERSION = ([2-9]|[1-9][0-9])/.test(r('setup/gateways/credential-store.ts')) && /export function archiveProviderExchange/.test(r('container/agent-runner/src/provider-contracts/exchange-archive.ts'))) console.log('yes'); else console.log('no')"
+node -e "const fs=require('fs'); const r=(f)=>fs.existsSync(f)?fs.readFileSync(f,'utf8'):''; if(/PROVIDER_HOST_CONTRACT_SEAM_VERSION = 1/.test(r('src/provider-contracts/registry.ts')) && /PROVIDER_CREDENTIAL_CONNECTION_SEAM_VERSION = ([2-9]|[1-9][0-9])/.test(r('setup/gateways/credential-store.ts')) && /export function archiveProviderExchange/.test(r('container/agent-runner/src/provider-contracts/exchange-archive.ts')) && /memoryBudgetChars/.test(r('container/agent-runner/src/provider-contracts/registry.ts'))) console.log('yes'); else console.log('no')"
 ```
 
 ### 1. Copy the payload
@@ -86,7 +86,7 @@ import './cursor.js';
 The container talks to Cursor through `@cursor/sdk`, not a CLI binary. Pin the exact version in the agent-runner tree (Bun, not the host pnpm workspace — `@cursor/sdk` must not enter the host lockfile). Do not add a Cursor CLI to `container/cli-tools.json`.
 
 ```nc:dep manager:bun cwd:container/agent-runner when:cursor_core_ready=yes
-@cursor/sdk@1.0.28
+@cursor/sdk@1.6.1
 ```
 
 ### 4. Build and test
@@ -131,7 +131,7 @@ OAuth-minted keys default to 90 days; dashboard and service-account keys last un
 
 ## Use it
 
-After installing on a running NanoClaw host, restart the host service first so it loads the Cursor registration (Linux: `systemctl --user restart nanoclaw-v2-<install-slug>.service`; macOS: its launchd restart). A host that still runs the old build spawns Cursor groups without the Cursor state volume, so continuations would not survive a container restart.
+After installing on a running NanoClaw host, restart the host service first so it loads the Cursor registration: `bash setup/lib/restart.sh` (the provider-auth shortcut already did this). A host that still runs the old build spawns Cursor groups without the Cursor state volume, so continuations would not survive a container restart.
 
 Then, per group:
 
