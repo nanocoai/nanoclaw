@@ -21,13 +21,21 @@ import {
   _resetAdoptionRetryStateForTesting,
   _setFinishFenceScheduleForTesting,
   adoptRunningSessions,
+  hasHostRuntime,
+  hasRunningContainer,
   honorPendingStopIntents,
   isContainerRunning,
   killContainer,
   retryPendingAdoptions,
   wakeContainer,
 } from './container-runner.js';
-import { getSessionClaim, setStopIntent, tryClaimSession } from './db/coordination.js';
+import {
+  getSessionClaim,
+  registerHostInstance,
+  renewHostInstanceLease,
+  setStopIntent,
+  tryClaimSession,
+} from './db/coordination.js';
 import {
   initTestDb,
   closeDb,
@@ -159,6 +167,86 @@ describe('claim-fenced adoption', () => {
     const claim = await getSessionClaim('sess-1');
     expect(claim?.incarnation).toBe(2);
     expect(claim?.claimed_by).toMatch(/:\d+$/);
+  });
+});
+
+describe('a survivor whose claim is still leased to another host', () => {
+  const OLD_HOST = 'previous-run';
+  const ahead = () => new Date(Date.now() + 60_000).toISOString();
+  const expireOldLease = () => renewHostInstanceLease(OLD_HOST, new Date(Date.now() - 1_000).toISOString());
+
+  /** The host crashed and came back inside its own lease: the container runs, its claim still reads as live. */
+  async function restartInsideLease(): Promise<FakeHandleControls> {
+    await registerHostInstance({
+      instanceId: OLD_HOST,
+      installId: 'test-install',
+      hostname: 'here',
+      pid: 1,
+      now: now(),
+      leaseExpiresAt: ahead(),
+    });
+    await tryClaimSession({ sessionId: 'sess-1', instanceId: OLD_HOST, expectedIncarnation: 0, now: now() });
+    const controls = fakeHandle('sess-1', 'container-survivor');
+    snapshots.push({ handle: controls.handle, phase: 'running' } as SupervisedSnapshot);
+    expect(await adoptRunningSessions()).toEqual({ adopted: 0, stopped: 0 });
+    return controls;
+  }
+
+  it('stays guarded until a later sweep adopts it, however long the lease lasts', async () => {
+    const controls = await restartInsideLease();
+    // hasHostRuntime is what keeps journal recovery off the live container's database.
+    expect(hasHostRuntime('sess-1')).toBe(true);
+
+    await retryPendingAdoptions();
+    await retryPendingAdoptions();
+    expect(hasHostRuntime('sess-1')).toBe(true);
+    expect(isContainerRunning('sess-1')).toBe(false);
+
+    await expireOldLease();
+    // The gap the guard has to cover: no live claim any more, not adopted yet.
+    expect(hasHostRuntime('sess-1')).toBe(true);
+
+    await retryPendingAdoptions();
+    expect(isContainerRunning('sess-1')).toBe(true);
+    expect(controls.stopped).toHaveLength(0);
+  });
+
+  it('a wake neither spawns beside it nor stops it while the lease lasts', async () => {
+    const controls = await restartInsideLease();
+    expect(await wakeContainer((await getSession('sess-1'))!)).toBe(false);
+    expect(hasHostRuntime('sess-1')).toBe(true);
+    expect(controls.stopped).toHaveLength(0);
+  });
+
+  it('is not stopped for a closed session until the lease ends', async () => {
+    const controls = await restartInsideLease();
+    await updateSession('sess-1', { status: 'closed' });
+
+    await retryPendingAdoptions();
+    expect(controls.stopped).toHaveLength(0);
+
+    await expireOldLease();
+    await retryPendingAdoptions();
+    expect(controls.stopped).toEqual(['orphan-at-startup']);
+  });
+
+  it('is forgotten once its container is gone', async () => {
+    await restartInsideLease();
+    snapshots.length = 0;
+    await retryPendingAdoptions();
+    expect(hasHostRuntime('sess-1')).toBe(false);
+  });
+});
+
+describe('hasRunningContainer', () => {
+  it('reads the runtime, not this host’s registry', async () => {
+    expect(await hasRunningContainer('sess-1')).toBe(false);
+    snapshots.push({ handle: fakeHandle('sess-1', 'corpse').handle, phase: 'terminal' } as SupervisedSnapshot);
+    snapshots.push({ handle: fakeHandle('sess-2', 'other').handle, phase: 'running' } as SupervisedSnapshot);
+    expect(await hasRunningContainer('sess-1')).toBe(false);
+    snapshots.push({ handle: fakeHandle('sess-1', 'untracked').handle, phase: 'running' } as SupervisedSnapshot);
+    expect(await hasRunningContainer('sess-1')).toBe(true);
+    expect(hasHostRuntime('sess-1')).toBe(false);
   });
 });
 

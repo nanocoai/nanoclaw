@@ -33,6 +33,7 @@ vi.mock('./config.js', async () => {
 vi.mock('./container-runner.js', () => ({
   getContainerStartedAtMs: vi.fn(() => Date.now()),
   hasHostRuntime: vi.fn().mockReturnValue(false),
+  hasRunningContainer: vi.fn().mockResolvedValue(false),
   isClaimedByLivePeer: vi.fn().mockResolvedValue(false),
   isContainerRunning: vi.fn().mockReturnValue(false),
   wakeContainer: vi.fn().mockResolvedValue(true),

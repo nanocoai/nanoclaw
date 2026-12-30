@@ -44,6 +44,7 @@ import { heartbeatPath, withExistingMailboxSession } from './session-manager.js'
 import {
   getContainerStartedAtMs,
   hasHostRuntime,
+  hasRunningContainer,
   isClaimedByLivePeer,
   isContainerRunning,
   killContainer,
@@ -222,13 +223,23 @@ async function reconcileActiveSession(session: Session, afterRecovery = false): 
  * message (upstream #4056). Clears it through the mailbox's writable path
  * (the one deleteOrphanProcessingClaims already uses) only while no runtime
  * can be writing it: nothing in this host holds the session (not registered,
- * spawning, adopting, awaiting adoption or a pending stop) and no other live
- * host process holds its claim. Spawns nothing. Never throws; true when residue
- * was cleared.
+ * spawning, adopting, awaiting adoption or a pending stop), the runtime lists
+ * no running container for it, and no other live host process holds its claim.
+ * The error itself proves nothing: where file locks do not cross the VM
+ * (Docker Desktop), a live container mid-write reads the same as a dead one,
+ * and clearing its journal corrupts the database. Spawns nothing. Never throws;
+ * true when residue was cleared.
  */
 async function recoverResidue(err: unknown, agentGroupId: string, session: Session): Promise<boolean> {
   try {
     if (hasHostRuntime(session.id) || !getAgentMailbox().isRecoverableResidue?.(err)) return false;
+    if (await hasRunningContainer(session.id)) {
+      log.warn('Session storage recovery skipped: its container is still running', {
+        agentGroupId,
+        sessionId: session.id,
+      });
+      return false;
+    }
     if (await isClaimedByLivePeer(session.id)) return false;
     const recovered = await withExistingMailboxSession(agentGroupId, session.id, (mailbox) => {
       // Checked again with no await before the writable open: a wake may have

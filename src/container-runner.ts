@@ -242,7 +242,8 @@ export function isContainerRunning(sessionId: string): boolean {
  * True while any path in this host holds, or is about to hold, the session's
  * runtime: registered, spawning (its container may be starting before it
  * registers), being re-adopted, or a live survivor awaiting adoption or a stop.
- * The guard for host writes to container-owned storage.
+ * Part of the guard for host writes to container-owned storage; see
+ * `hasRunningContainer` for what it cannot see.
  */
 export function hasHostRuntime(sessionId: string): boolean {
   return (
@@ -252,6 +253,17 @@ export function hasHostRuntime(sessionId: string): boolean {
     pendingAdoptions.has(sessionId) ||
     pendingStops.has(sessionId)
   );
+}
+
+/**
+ * True when the runtime itself lists a running container for this session,
+ * whether or not any host tracks it: a startup listing or a stop that failed
+ * leaves one alive that `hasHostRuntime` knows nothing about. Throws when the
+ * runtime cannot be asked; a caller must read that as "maybe".
+ */
+export async function hasRunningContainer(sessionId: string): Promise<boolean> {
+  const snapshots = await getSessionDriver().listSessions(INSTALL_SLUG);
+  return snapshots.some(({ handle, phase }) => handle.key.sessionId === sessionId && phase === 'running');
 }
 
 export function getContainerStartedAtMs(sessionId: string): number | undefined {
@@ -291,11 +303,16 @@ export function resumeGatewaySessionAdmission(): void {
 }
 
 /**
- * Sessions whose running container could not be claim-fenced at adoption (the
- * store was unreachable). They are deliberately NOT in the registry — nothing
+ * Sessions whose running container could not be claim-fenced at adoption: the
+ * store was unreachable, or another host's lease on the claim had not expired
+ * (a live peer, or this host's own last run when it crashed and came back
+ * within the lease). They are deliberately NOT in the registry — nothing
  * supervises them yet — but they are alive, so the wake path must reclaim them
- * instead of spawning a duplicate. Cleared on a successful retry, on
- * discovering the container gone, or on losing the claim to another live host.
+ * instead of spawning a duplicate, and nothing may write the storage their
+ * container owns (`hasHostRuntime`). Cleared on a successful retry or on
+ * discovering the container gone. Losing the claim again keeps the entry: the
+ * holder's lease may run out while its container lives on, and only a later
+ * retry can then adopt it.
  */
 const pendingAdoptions = new Set<string>();
 /**
@@ -357,12 +374,15 @@ async function retryPendingAdoption(sessionId: string): Promise<boolean> {
   }
   const session = await getSession(sessionId);
   if (!session || session.status !== 'active') {
+    // A live peer's container is its own to stop, whatever became of the session.
+    if (await isClaimedByLivePeer(sessionId)) {
+      throw new Error(`session ${sessionId} is claimed by another live host process — leaving its container alone`);
+    }
     await stopUnadopted('orphan-at-startup');
     return false;
   }
   const claimIncarnation = await claimSessionRun(session.id, snapshot.handle.name);
   if (claimIncarnation === null) {
-    pendingAdoptions.delete(session.id);
     throw new Error(
       `session ${session.id} is claimed by another live host process — not adopting or spawning a duplicate`,
     );
@@ -998,6 +1018,8 @@ export async function adoptRunningSessions(): Promise<{ adopted: number; stopped
     /* eslint-enable no-catch-all/no-catch-all */
     if (claimIncarnation === null) {
       log.warn('Session adoption skipped — another live host process holds the claim', { sessionId: session.id });
+      // Still running and not ours: tracked, so a later sweep adopts it once that lease ends.
+      pendingAdoptions.add(session.id);
       continue;
     }
     pendingAdoptions.delete(session.id);

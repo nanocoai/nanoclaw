@@ -22,13 +22,20 @@ vi.mock('./config.js', async () => ({
 vi.mock('./container-runner.js', () => ({
   getContainerStartedAtMs: vi.fn(() => Date.now()),
   hasHostRuntime: vi.fn().mockReturnValue(false),
+  hasRunningContainer: vi.fn().mockResolvedValue(false),
   isClaimedByLivePeer: vi.fn().mockResolvedValue(false),
   isContainerRunning: vi.fn().mockReturnValue(false),
   wakeContainer: vi.fn().mockResolvedValue(true),
   killContainer: vi.fn(),
 }));
 
-import { hasHostRuntime, isClaimedByLivePeer, isContainerRunning, wakeContainer } from './container-runner.js';
+import {
+  hasHostRuntime,
+  hasRunningContainer,
+  isClaimedByLivePeer,
+  isContainerRunning,
+  wakeContainer,
+} from './container-runner.js';
 import { closeDb, createAgentGroup, initTestDb, runMigrations } from './db/index.js';
 import { createSession } from './db/sessions.js';
 import { outboundDbPath } from './mailbox/sqlite/paths.js';
@@ -45,6 +52,7 @@ describe('sweep with a stranded outbound journal', () => {
   beforeEach(async () => {
     vi.mocked(isContainerRunning).mockReset().mockReturnValue(false);
     vi.mocked(hasHostRuntime).mockReset().mockReturnValue(false);
+    vi.mocked(hasRunningContainer).mockReset().mockResolvedValue(false);
     vi.mocked(isClaimedByLivePeer).mockReset().mockResolvedValue(false);
     vi.mocked(wakeContainer).mockReset().mockResolvedValue(true);
     fs.rmSync(TEST_DIR, { recursive: true, force: true });
@@ -95,6 +103,20 @@ describe('sweep with a stranded outbound journal', () => {
 
   it('leaves storage alone while another live host process holds the claim', async () => {
     vi.mocked(isClaimedByLivePeer).mockResolvedValue(true);
+    await reconcileSession(SESS);
+    expect(fs.existsSync(journal())).toBe(true);
+    expect(wakeContainer).not.toHaveBeenCalled();
+  });
+
+  it('leaves storage alone while the runtime lists a running container no host tracks', async () => {
+    vi.mocked(hasRunningContainer).mockResolvedValue(true);
+    await reconcileSession(SESS);
+    expect(fs.existsSync(journal())).toBe(true);
+    expect(wakeContainer).not.toHaveBeenCalled();
+  });
+
+  it('leaves storage alone when the runtime cannot say whether a container is running', async () => {
+    vi.mocked(hasRunningContainer).mockRejectedValue(new Error('daemon unreachable'));
     await reconcileSession(SESS);
     expect(fs.existsSync(journal())).toBe(true);
     expect(wakeContainer).not.toHaveBeenCalled();
