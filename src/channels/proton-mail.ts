@@ -373,15 +373,16 @@ export async function mailText(
  * stripped: it is how prompt injections are
  * hidden in mail (EchoLeak, CVE-2025-32711), but it is also ordinary marketing
  * preheader text. HTML elements hidden by an attribute, an inline style
- * (`isHiddenStyle`), or by being `<template>`/`<noscript>` have their text
- * wrapped in marks; invisible Unicode is made visible (`flagInvisibleText`).
+ * (`isHiddenStyle`), or by being of a kind no client shows (`UNSEEN_TAGS`)
+ * have their text wrapped in marks; invisible Unicode is made visible (`flagInvisibleText`).
  *
  * Every mark carries a code made for that one mail (`newMarkToken`), opening
  * and closing: the sender cannot know it, so a mark typed into the mail —
  * or a hidden span that tries to close itself early — is visibly not the
  * channel's. White-on-white text and rules in `<style>` blocks are not
  * caught: they need the cascade, and white text on coloured buttons is
- * everywhere.
+ * everywhere. Nor is text after a hidden `<b>` or the like left open when its
+ * parent closes, which a browser hides by opening the element again.
  */
 export function newMarkToken(): string {
   return crypto.randomBytes(4).toString('hex');
@@ -398,22 +399,28 @@ const marksOf = (token: string) => [
   directionMark(token),
 ];
 /** A cheap test of the raw HTML, so the marking parse runs only when something may be hidden. */
-const HIDDEN_HINT = /style\s*=|\shidden\b|<template|<noscript/i;
+const HIDDEN_HINT = /style\s*=|hidden|<(?:template|noscript|iframe|noembed|noframes|datalist|dialog)/i;
+/** Elements whose content no mail client shows (`<dialog>` too, unless it is `open`). */
+const UNSEEN_TAGS = ['template', 'noscript', 'iframe', 'noembed', 'noframes', 'datalist'];
 
 /**
  * Whether an inline style hides its element. Read after the parser has
  * decoded entities (`display&#58;none`), with CSS comments taken out
- * (`display:/**\/none`). Runs in the HTML worker, as its own source.
+ * (`display:/**\/none`) and CSS escapes decoded (`displ\61y`). Of a property
+ * set twice, either value counts. Runs in the HTML worker, as its own source.
  */
 export function isHiddenStyle(raw: string): boolean {
   const s = raw
     .replace(/\/\*[\s\S]*?\*\//g, '')
+    .replace(/\\(?:([0-9a-f]{1,6})\s?|([^\n]))/gi, (_m, hex?: string, char?: string) => {
+      const code = hex ? parseInt(hex, 16) : 0;
+      return char ?? (code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : '');
+    })
     .toLowerCase()
     .replace(/\s+/g, '');
   if (/display:none|visibility:(hidden|collapse)|mso-hide:all|color:transparent|transform:scale\(0[,)]/.test(s))
     return true;
-  const size = /font-size:([\d.]+)(px|pt|em|rem|%)?/.exec(s);
-  if (size) {
+  for (const size of s.matchAll(/font-size:([\d.]+)(px|pt|em|rem|%)?/g)) {
     const v = parseFloat(size[1]);
     const unit = size[2] ?? 'px';
     if (
@@ -423,8 +430,7 @@ export function isHiddenStyle(raw: string): boolean {
     )
       return true;
   }
-  const opacity = /opacity:([\d.]+)/.exec(s);
-  if (opacity && parseFloat(opacity[1]) < 0.1) return true;
+  for (const opacity of s.matchAll(/opacity:([\d.]+)/g)) if (parseFloat(opacity[1]) < 0.1) return true;
   if (/overflow:hidden/.test(s) && /(?:^|;)(?:max-)?(?:height|width):0(?:px)?(?:;|!|$)/.test(s)) return true;
   if (/position:(absolute|fixed)/.test(s) && /(?:^|;)(?:left|top|right|bottom):-\d{3,}/.test(s)) return true;
   if (/text-indent:-\d{3,}/.test(s)) return true;
@@ -683,7 +689,8 @@ export function flagInvisibleText(text: string, token: string): { text: string; 
  * - Anything else inside the table that a mail client shows (a caption,
  *   loose text, a stray block) is kept in place as a single-cell row; rows
  *   inside a wrapper (`<center>`, `<form>`, …) are found through it. A nested
- *   table is its cell's content.
+ *   table is its cell's content. Anything but a cell directly inside a row is
+ *   a cell of its own, and cells inside a wrapper there are found through it.
  */
 const TABLE_FORMATTER_SOURCE = String.raw`
 function tableRowsToText(rows) {
@@ -723,16 +730,15 @@ function tableRowsToText(rows) {
     }
     // cells: what the row itself holds plus what rowspans carry into it, so a
     // row beside a rowspan is never taken for a lone heading row.
-    grid.push({ raw: line, lined, cells: cells.length + carried });
+    grid.push({ raw: line, lined, own: cells.map((c) => c.text.trim()), cells: cells.length + carried });
   }
   const full = (row) => row.lined.filter((t) => t.length > 0).length;
   const long = grid.some((row) => row.lined.some((t) => t.length > 10 || t.join(' ').length > 500));
   const data = !long && grid.some((row) => full(row) >= 2);
   const blocks = [];
   if (!data) {
-    for (const row of grid) {
-      for (let i = 0; i < row.raw.length; i++) if (row.lined[i].length) blocks.push((row.raw[i] || '').trim());
-    }
+    // Each cell once: only a data table repeats a rowspan's text.
+    for (const row of grid) blocks.push(...row.own.filter(Boolean));
     return blocks.join('\n\n');
   }
   const used = [];
@@ -764,15 +770,39 @@ function formatTableRows(elem, walk, builder) {
   const isTag = (n, names) => n.type === 'tag' && names.indexOf(n.name) >= 0;
   const hasRow = (n) =>
     (n.children || []).some((c) => isTag(c, ['tr']) || (c.type === 'tag' && c.name !== 'table' && hasRow(c)));
+  const hasCell = (n) =>
+    (n.children || []).some((c) => isTag(c, ['td', 'th']) || (c.type === 'tag' && c.name !== 'table' && hasCell(c)));
+  const shows = (n) => (n.type === 'text' ? !!n.data.trim() : n.type === 'tag');
+  const cells = (nodes) => {
+    let stray = [];
+    const flushStray = () => {
+      if (stray.some(shows)) {
+        builder.openTableCell();
+        walk(stray, builder);
+        builder.closeTableCell();
+      }
+      stray = [];
+    };
+    for (const c of nodes || []) {
+      if (isTag(c, ['td', 'th'])) {
+        flushStray();
+        const a = c.attribs || {};
+        builder.openTableCell();
+        walk(c.children, builder);
+        builder.closeTableCell({ colspan: parseInt(a.colspan, 10) || 1, rowspan: parseInt(a.rowspan, 10) || 1 });
+      } else if (c.type === 'tag' && c.name !== 'table' && c.name !== 'a' && hasCell(c)) {
+        // Not through a link: its address prints only when it is walked whole.
+        flushStray();
+        cells(c.children);
+      } else {
+        stray.push(c);
+      }
+    }
+    flushStray();
+  };
   const row = (tr) => {
     builder.openTableRow();
-    for (const c of tr.children || []) {
-      if (!isTag(c, ['td', 'th'])) continue;
-      const a = c.attribs || {};
-      builder.openTableCell();
-      walk(c.children, builder);
-      builder.closeTableCell({ colspan: parseInt(a.colspan, 10) || 1, rowspan: parseInt(a.rowspan, 10) || 1 });
-    }
+    cells(tr.children);
     builder.closeTableRow();
   };
   const visit = (nodes) => {
@@ -860,7 +890,17 @@ if (tooDeep(html, workerData.maxDepth)) {
     // Marks an element; returns how many nodes it put before and after it
     // among its siblings. A link is marked around, not inside: its address
     // prints after its text, so marks inside the link would leave it outside.
+    // The text of a rowspan is repeated in later rows, which may be past the
+    // closing mark, so the cells inside lose theirs (a nested table's stay in it).
+    const dropRowspans = (n) => {
+      for (const c of n.children || []) {
+        if (c.type !== 'tag' || c.name === 'table') continue;
+        if (c.attribs) delete c.attribs.rowspan;
+        dropRowspans(c);
+      }
+    };
     const wrap = (el) => {
+      dropRowspans(el);
       if (isLink(el) && el.parent) {
         const kids = el.parent.children;
         kids.splice(kids.indexOf(el), 1, new Text(open), el, new Text(close));
@@ -875,8 +915,6 @@ if (tooDeep(html, workerData.maxDepth)) {
     // stray block); a mark beside the cells would be lost while their text
     // still came through.
     const STRUCTURE = new Set(['table', 'thead', 'tbody', 'tfoot', 'tr']);
-    const hasRowInside = (n) =>
-      (n.children || []).some((c) => c.type === 'tag' && (c.name === 'tr' || (c.name !== 'table' && hasRowInside(c))));
     const wrapCells = (node) => {
       const kids = node.children || [];
       for (let i = 0; i < kids.length; i++) {
@@ -890,7 +928,7 @@ if (tooDeep(html, workerData.maxDepth)) {
         } else if (c.type === 'tag') {
           if (c.name === 'td' || c.name === 'th') {
             if (hasContent(c)) wrap(c);
-          } else if (STRUCTURE.has(c.name) || hasRowInside(c)) {
+          } else if (STRUCTURE.has(c.name)) {
             wrapCells(c);
           } else if (hasContent(c)) {
             i += wrap(c);
@@ -898,13 +936,21 @@ if (tooDeep(html, workerData.maxDepth)) {
         }
       }
     };
+    const UNSEEN = new Set(${JSON.stringify(UNSEEN_TAGS)});
+    // The serializer writes the text of these without escaping it, so an escaped
+    // tag in it (&lt;a href=…&gt;) would come back as a real one, past the marks.
+    const RAW_TEXT = new Set(['xmp', 'iframe', 'noembed', 'noframes', 'plaintext', 'noscript']);
     const mark = (node) => {
       const children = node.children || [];
       for (let i = 0; i < children.length; i++) {
         const child = children[i];
         if (child.type !== 'tag') continue;
         const a = child.attribs || {};
-        const unseen = child.name === 'template' || child.name === 'noscript' || 'hidden' in a || isHiddenStyle(a.style || '');
+        const unseen =
+          UNSEEN.has(child.name) ||
+          (child.name === 'dialog' && !('open' in a)) ||
+          'hidden' in a ||
+          isHiddenStyle(a.style || '');
         if (unseen && hasContent(child)) {
           hidden++;
           if (STRUCTURE.has(child.name)) wrapCells(child);
@@ -916,10 +962,27 @@ if (tooDeep(html, workerData.maxDepth)) {
     };
     const dom = parseDocument(html);
     mark(dom);
-    if (hidden > 0) html = render(dom);
+    const escapable = (node) => {
+      for (const c of node.children || []) {
+        if (RAW_TEXT.has(c.name)) c.name = 'span';
+        escapable(c);
+      }
+    };
+    if (hidden > 0) {
+      escapable(dom);
+      html = render(dom);
+    }
   }
   const options = { ...workerData.options, formatters: { tableRows: formatTableRows } };
-  parentPort.postMessage({ kind: 'text', text: htmlToText(html, options), truncated, hidden });
+  // Capped too: a rowspan repeats its text, so a small mail could make a huge one.
+  const text = htmlToText(html, options);
+  const cut = text.length > workerData.maxChars;
+  parentPort.postMessage({
+    kind: 'text',
+    text: cut ? text.slice(0, workerData.maxChars) : text,
+    truncated: truncated || cut,
+    hidden,
+  });
 }
 `;
 
@@ -1009,6 +1072,8 @@ const HTML_TO_TEXT_OPTIONS = {
   limits: { maxDepth: HTML_MAX_DEPTH },
   selectors: [
     { selector: 'img', format: 'skip' },
+    // Never shown in the mail itself.
+    { selector: 'title', format: 'skip' },
     ...['h1', 'h2', 'h3', 'h4', 'h5', 'h6'].map((selector) => ({ selector, options: { uppercase: false } })),
     // One row per line (formatTableRows, added in the worker: functions
     // cannot be passed to it as data).
