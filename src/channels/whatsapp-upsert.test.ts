@@ -407,6 +407,18 @@ describe('deliver() when WhatsApp refuses a send or the connection goes', () => 
     });
   });
 
+  it('keeps the text when a file is refused, the socket is replaced, and the new one is closing', async () => {
+    fixture.send.mockRejectedValueOnce(refusal()).mockRejectedValue(closed());
+    const delivery = adapter.deliver(CHAT, null, withFile('see attached'));
+    await vi.advanceTimersByTimeAsync(0);
+    await reconnect();
+    await vi.advanceTimersByTimeAsync(2_000);
+    await expect(delivery).resolves.toBeUndefined();
+    fixture.send.mockReset().mockResolvedValue(OK);
+    await reconnect();
+    expect(sentTexts()).toEqual(['see attached']);
+  });
+
   it('retries a refused file, dropping the cached device lists first', async () => {
     const cache = fixture.socketConfig!.userDevicesCache;
     cache.set('user', ['stale']);

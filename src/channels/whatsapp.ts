@@ -1345,7 +1345,7 @@ registerChannelAdapter('whatsapp', {
           let closedSocket: WASocket | undefined;
           assertNotShuttingDown();
           for (const file of message.files!) {
-            const used = sock;
+            let used = sock;
             try {
               const ext = path.extname(file.filename).toLowerCase();
               let caption: string | undefined;
@@ -1357,7 +1357,11 @@ registerChannelAdapter('whatsapp', {
               }
               const mediaMsg = buildMediaMessage(file.data, file.filename, ext, caption);
               if (captionMentions) mediaMsg.mentions = captionMentions;
-              const sent = await sendRetryingRefusals(platformId, () => sock.sendMessage(platformId, mediaMsg), waits);
+              const send = () => {
+                used = sock;
+                return sock.sendMessage(platformId, mediaMsg);
+              };
+              const sent = await sendRetryingRefusals(platformId, send, waits);
               if (sent?.key?.id && sent.message) {
                 sentMessageCache.set(sent.key.id, sent.message);
               }
