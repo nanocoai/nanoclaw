@@ -36,7 +36,7 @@ import {
   retryPendingAdoptions,
 } from './container-runner.js';
 import { registerHostInstance, renewHostInstanceLease, tryClaimSession } from './db/coordination.js';
-import { closeDb, createAgentGroup, createSession, initTestDb, runMigrations } from './db/index.js';
+import { closeDb, createAgentGroup, createSession, getDb, getSession, initTestDb, runMigrations } from './db/index.js';
 import { resetGatewayProvider } from './gateway-providers/index.js';
 import { inboundDbPath, outboundDbPath } from './mailbox/sqlite/paths.js';
 import { reconcileSession } from './reconcile-session.js';
@@ -178,6 +178,19 @@ describe('storage of a container that survived a host crash', () => {
     await reconcileSession(SESS);
     expect(claimedCount()).toBe(1);
     expect(tries()).toBe(0);
+  });
+
+  it('keeps its spent task session open until it is gone', async () => {
+    await getDb().run('UPDATE sessions SET thread_id = ? WHERE id = ?', 'system:tasks:t-1', SESS);
+    await adoptRunningSessions();
+    await expireLease();
+    await reconcileSession(SESS);
+    expect((await getSession(SESS))!.status).toBe('active');
+
+    snapshots.length = 0;
+    await retryPendingAdoptions();
+    await reconcileSession(SESS);
+    expect((await getSession(SESS))!.status).toBe('closed');
   });
 
   it('has its claim cleared once it is really gone', async () => {

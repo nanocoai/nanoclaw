@@ -221,10 +221,11 @@ async function reconcileActiveSession(session: Session, afterRecovery = false): 
  * woken, and its messages and tasks would wait for an unrelated inbound
  * message (upstream #4056). Clears it through the mailbox's writable path
  * (the one deleteOrphanProcessingClaims already uses) only while no runtime
- * can be writing it (`mayHaveUnregisteredContainer`). The error itself proves nothing: where file locks do not cross the VM
- * (Docker Desktop), a live container mid-write reads the same as a dead one,
- * and clearing its journal corrupts the database. Spawns nothing. Never throws;
- * true when residue was cleared.
+ * can be writing it (`mayHaveUnregisteredContainer`). The error itself proves
+ * nothing: where file locks do not cross the VM (Docker Desktop), a live
+ * container mid-write reads the same as a dead one, and clearing its journal
+ * corrupts the database. Spawns nothing. Never throws; true when residue was
+ * cleared.
  */
 async function recoverResidue(err: unknown, agentGroupId: string, session: Session): Promise<boolean> {
   try {
@@ -273,7 +274,9 @@ async function maintainSessionMailbox(
 
   if (isTaskThread(session.thread_id)) {
     const liveTasks = mailbox.countLiveTasks();
-    if (shouldCloseTaskSession(session.thread_id, isContainerRunning(session.id), liveTasks)) {
+    // A survivor awaiting adoption counts as running: nothing sweeps a closed
+    // session, so closing under it would leave it unsupervised.
+    if (shouldCloseTaskSession(session.thread_id, hasHostRuntime(session.id), liveTasks)) {
       await updateSession(session.id, { status: 'closed' });
       log.info('Closed spent task session', { sessionId: session.id, threadId: session.thread_id });
     }
