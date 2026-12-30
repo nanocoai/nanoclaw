@@ -210,16 +210,18 @@ describe('deliver() when WhatsApp refuses a send or the connection goes', () => 
   const update = (connection: string) => fixture.handlers.get('connection.update')!({ connection });
   const sentTexts = () =>
     (fixture.send.mock.calls as unknown as Array<[string, { text?: string }]>).map(([, payload]) => payload.text);
+  const onAction = vi.fn(async () => 'accepted');
   let adapter: ChannelAdapter;
 
   beforeEach(async () => {
+    onAction.mockClear();
     vi.stubGlobal(
       'fetch',
       vi.fn(async () => new Response('2.3000.123456')),
     );
     vi.spyOn(globalThis, 'setInterval').mockImplementation(() => 0 as never);
     adapter = (await fixture.registrations.get('whatsapp')!.factory())!;
-    const setup = adapter.setup({ onAction: vi.fn(), onInbound: vi.fn(), onMetadata: vi.fn() } as never);
+    const setup = adapter.setup({ onAction, onInbound: vi.fn(), onMetadata: vi.fn() } as never);
     await vi.waitFor(() => expect(fixture.handlers.has('messages.upsert')).toBe(true));
     update('open');
     await setup;
@@ -359,6 +361,136 @@ describe('deliver() when WhatsApp refuses a send or the connection goes', () => 
     cache.set('user', ['stale']);
     await reconnect();
     expect(cache.get('user')).toBeUndefined();
+  });
+
+  // Baileys can leave a send hanging on a dead socket until long after the adapter has reconnected.
+  describe('a failure that arrives from the old socket after the reconnect', () => {
+    function hangOnce(): (err: unknown) => void {
+      let fail!: (err: unknown) => void;
+      fixture.send.mockImplementationOnce(() => new Promise((_resolve, reject) => (fail = reject)));
+      return (err) => fail(err);
+    }
+
+    it('sends a delivered text on the new socket instead of leaving it in the queue', async () => {
+      const fail = hangOnce();
+      const delivery = adapter.deliver(CHAT, null, text('hello'));
+      await reconnect();
+      fail(closed());
+      await expect(delivery).resolves.toBe('sent');
+      expect(sentTexts()).toEqual(['hello', 'hello']);
+    });
+
+    it.each([
+      ['closed', closed()],
+      ['timed out', new Error('Timed Out')],
+    ])('carries on with the queue on the new socket (%s)', async (_what, err) => {
+      await queueOffline('one', 'two');
+      const fail = hangOnce();
+      update('open');
+      await vi.advanceTimersByTimeAsync(0);
+      await reconnect();
+      fail(err);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(sentTexts()).toEqual(['one', 'one', 'two']);
+    });
+
+    it('leaves a message with a file to the host, whose retry can send both', async () => {
+      const fail = hangOnce();
+      const delivery = expect(adapter.deliver(CHAT, null, withFile('see attached'))).rejects.toThrow('none of 1');
+      await vi.advanceTimersByTimeAsync(0);
+      await reconnect();
+      fail(closed());
+      await delivery;
+      expect(fixture.send).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  it('retries a refused file, dropping the cached device lists first', async () => {
+    const cache = fixture.socketConfig!.userDevicesCache;
+    cache.set('user', ['stale']);
+    fixture.send.mockRejectedValueOnce(refusal());
+    const delivery = adapter.deliver(CHAT, null, withFile('see attached'));
+    await vi.advanceTimersByTimeAsync(2_000);
+    await delivery;
+    expect(fixture.send).toHaveBeenCalledTimes(2);
+    expect(cache.get('user')).toBeUndefined();
+  });
+
+  it('shares one set of retry waits between the files of a message, inside the host deadline', async () => {
+    fixture.send.mockRejectedValue(refusal());
+    const files = ['a.pdf', 'b.pdf', 'c.pdf'].map((filename) => ({ filename, data: Buffer.from('pdf') }));
+    const delivery = expect(adapter.deliver(CHAT, null, { kind: 'chat', content: {}, files })).rejects.toThrow(
+      'none of 3',
+    );
+    await vi.advanceTimersByTimeAsync(30_000);
+    await delivery;
+    expect(fixture.send).toHaveBeenCalledTimes(6);
+  });
+
+  it('queues the text when the files fail offline for some other reason, such as the upload', async () => {
+    await drop();
+    fixture.send.mockRejectedValue(new Error('Media upload failed on all hosts'));
+    await expect(adapter.deliver(CHAT, null, withFile('see attached'))).resolves.toBeUndefined();
+    fixture.send.mockClear().mockResolvedValue(OK);
+    update('open');
+    await vi.advanceTimersByTimeAsync(0);
+    expect(sentTexts()).toEqual(['see attached']);
+  });
+
+  it('holds the queue up once for a chat that refuses everything, not once per message', async () => {
+    await drop();
+    await adapter.deliver('bad@g.us', null, text('one'));
+    await adapter.deliver('bad@g.us', null, text('two'));
+    await adapter.deliver(CHAT, null, text('good'));
+    fixture.send.mockImplementation((async (jid: string) => {
+      if (jid === 'bad@g.us') throw refusal();
+      return OK;
+    }) as never);
+    update('open');
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(sentTexts()).toEqual(['one', 'one', 'one', 'one', 'two', 'good']);
+  });
+
+  it('answers the question on screen while another is still queued, and that one once it is sent', async () => {
+    const ask = (questionId: string) =>
+      adapter.deliver(CHAT, null, {
+        kind: 'chat-sdk',
+        content: {
+          type: 'ask_question',
+          questionId,
+          title: 'Approve',
+          question: 'Allow?',
+          options: [{ label: 'Approve', value: 'approve', selectedLabel: 'Approved' }],
+        },
+      });
+    const approve = () =>
+      fixture.handlers.get('messages.upsert')!({
+        messages: [
+          {
+            key: { remoteJid: CHAT, participant: 'owner@s.whatsapp.net', id: 'reply' },
+            messageTimestamp: 1,
+            message: { conversation: '/approve' },
+          },
+        ],
+      });
+    const answered = () => (onAction.mock.calls as unknown as Array<[string]>).map(([id]) => id);
+
+    await ask('on-screen');
+    await drop();
+    await ask('queued');
+    await approve();
+    expect(answered()).toEqual(['on-screen']);
+
+    await vi.advanceTimersByTimeAsync(0);
+    update('open');
+    await vi.advanceTimersByTimeAsync(0);
+    await approve();
+    expect(answered()).toEqual(['on-screen', 'queued']);
+  });
+
+  it('refuses new messages once shut down', async () => {
+    await adapter.teardown();
+    await expect(adapter.deliver(CHAT, null, text('hello'))).rejects.toThrow('shutting down');
   });
 
   it('leaves the message to the host, not the queue, once shutting down', async () => {
