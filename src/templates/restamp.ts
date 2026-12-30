@@ -4,9 +4,9 @@
  * The plugin (including its NanoClaw extension) is the source of truth for
  * every surface it stamps: plugin files, the skills overlay, plugin-owned MCP
  * servers, persona, context extras, and tasks. Restamping resets those to the
- * new template version. Everything else — memory, workspace files the plugin
- * never shipped, plugin-data/, user-added MCP servers, wiring, sessions — is
- * never touched.
+ * new template version. Everything else — existing memory files (template-shipped
+ * ones included), workspace files the plugin never shipped, plugin-data/,
+ * user-added MCP servers, wiring, sessions — is never touched.
  *
  * Drift detection needs no bookkeeping: the previous plugin copy still sitting
  * at groups/<folder>/plugins/<name> is the pristine baseline (read-only in the
@@ -37,6 +37,9 @@ import { pluginDataCwdSubpaths } from './mcp.js';
 import { parseTemplate, type Template } from './parse.js';
 import { copyPluginDir, walkPluginDir } from './plugin-dir.js';
 import { prepareTemplateTasks } from './tasks.js';
+
+/** Context files in the agent's memory tree. Any case: on a macOS volume `Memory/` is the same folder. */
+const MEMORY_FILE = /^memory\//i;
 
 export interface RestampChange {
   surface: 'plugin' | 'persona' | 'context' | 'skill' | 'mcp-server' | 'task';
@@ -190,6 +193,26 @@ export async function restampAgentFromTemplate(
     const target = contextTarget(groupDir, name);
     const segments = name.split('/');
     const leaf = segments.pop()!;
+    if (MEMORY_FILE.test(name)) {
+      // The agent writes to its memory from the first chat on, so a template
+      // only supplies starting files: one that exists is never reset or removed.
+      if (fs.existsSync(target)) {
+        changes.push({ surface: 'context', name, action: 'skip', note: "the agent's own memory is kept" });
+      } else if (newContext.has(name)) {
+        changes.push({ surface: 'context', name, action: 'create' });
+        ops.push(() => {
+          withWritableDir(groupDir, segments, (dir) => {
+            try {
+              dir.writeNewFile(leaf, Buffer.from(newContext.get(name)!));
+            } catch (err) {
+              // Something already holds the name, such as a file the agent just created: keep it.
+              if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err;
+            }
+          });
+        });
+      }
+      continue;
+    }
     const live = fs.existsSync(target) && fs.statSync(target).isFile() ? fs.readFileSync(target, 'utf-8') : undefined;
     const wanted = newContext.get(name);
     if (wanted !== undefined) {
