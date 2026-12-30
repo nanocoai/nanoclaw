@@ -4,6 +4,7 @@
  * Slack client is stubbed. The factory reads `.env` from process.cwd(), so the
  * test chdirs into a temp dir first (as slack-long-replies.test.ts does).
  */
+import { createHmac } from 'node:crypto';
 import { mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -15,6 +16,7 @@ import { log } from '../log.js';
 
 const slackCalls: Array<{ method: string; args: Record<string, unknown> }> = [];
 let slackFailure: Error | null = null;
+const adapters = new Map<string, SlackAdapter>();
 
 vi.mock('@chat-adapter/slack', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@chat-adapter/slack')>();
@@ -30,6 +32,7 @@ vi.mock('@chat-adapter/slack', async (importOriginal) => {
       };
       threads.setSuggestedPrompts = record('assistant.threads.setSuggestedPrompts') as never;
       threads.setTitle = record('assistant.threads.setTitle') as never;
+      adapters.set(String(args[0]?.botToken), adapter);
       return adapter;
     },
   };
@@ -217,5 +220,48 @@ describe('DM-level thread ids (the welcome session)', () => {
   it.each(['slack:D0DEFAULT', 'slack:D0DEFAULT:'])('%s has no thread to title: no Slack call, no error', async (id) => {
     await expect(registry.setThreadTitle('slack', 'slack:D0DEFAULT', id, 'Title')).resolves.toBeUndefined();
     expect(slackCalls).toEqual([]);
+  });
+});
+
+describe('opening the bot DM', () => {
+  /** Post one signed Slack event to the default app and return what its adapter told the Chat SDK. */
+  async function receive(event: Record<string, unknown>) {
+    const adapter = adapters.get('xoxb-default')!;
+    const chat = {
+      getState: () => ({ get: async () => null, set: async () => {} }),
+      processAppHomeOpened: vi.fn(),
+      processAssistantThreadStarted: vi.fn(),
+    };
+    (adapter as unknown as { chat: unknown }).chat = chat;
+    const body = JSON.stringify({ type: 'event_callback', team_id: 'T1', event_id: 'Ev1', event });
+    const timestamp = String(Math.floor(Date.now() / 1000));
+    const signature = createHmac('sha256', 'default-secret').update(`v0:${timestamp}:${body}`).digest('hex');
+    const response = await adapter.handleWebhook(
+      new Request('https://example.test/slack', {
+        method: 'POST',
+        body,
+        headers: {
+          'content-type': 'application/json',
+          'x-slack-request-timestamp': timestamp,
+          'x-slack-signature': `v0=${signature}`,
+        },
+      }),
+    );
+    expect(response.status).toBe(200);
+    return chat;
+  }
+
+  it('the Messages tab reaches the Chat SDK as the event the bridge treats as a DM open', async () => {
+    const chat = await receive({ type: 'app_home_opened', tab: 'messages', channel: 'D0DEFAULT', user: 'U1' });
+
+    expect(chat.processAssistantThreadStarted).toHaveBeenCalledTimes(1);
+    expect(chat.processAssistantThreadStarted.mock.calls[0][0]).toMatchObject({ channelId: 'D0DEFAULT', userId: 'U1' });
+  });
+
+  it('the Home tab keeps its own SDK event and is not a DM open', async () => {
+    const chat = await receive({ type: 'app_home_opened', tab: 'home', channel: 'D0DEFAULT', user: 'U1' });
+
+    expect(chat.processAppHomeOpened).toHaveBeenCalledTimes(1);
+    expect(chat.processAssistantThreadStarted).not.toHaveBeenCalled();
   });
 });

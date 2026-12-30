@@ -15,6 +15,7 @@
  * config, and the wiring-defaults declaration are shared across instances.
  */
 import { createSlackAdapter, type SlackAdapter } from '@chat-adapter/slack';
+import type { ChatInstance, WebhookOptions } from 'chat';
 
 import { readEnvFile } from '../env.js';
 import { log } from '../log.js';
@@ -234,6 +235,44 @@ export function slackAgentDmDecorations(
   };
 }
 
+/**
+ * Report a user opening the bot's Messages tab as the bridge's DM-opened event.
+ * Under agent_view Slack sends `app_home_opened` for this instead of
+ * `assistant_thread_started`, and the SDK adapter drops it for the Messages tab
+ * unless `agentView` is on. That option also changes DM thread ids, typing
+ * status and session titles, and nothing records which apps have agent_view, so
+ * it stays off and the event is translated here.
+ */
+export function forwardAgentDmOpened(slackAdapter: SlackAdapter): void {
+  // Both members are protected in the SDK class.
+  const inner = slackAdapter as unknown as {
+    chat: Pick<ChatInstance, 'processAssistantThreadStarted'> | null;
+    processEventPayload(payload: SlackEventPayload, options?: WebhookOptions): void;
+  };
+  const processEventPayload = inner.processEventPayload.bind(slackAdapter);
+  inner.processEventPayload = (payload, options) => {
+    processEventPayload(payload, options);
+    const event = payload.event;
+    if (event?.type !== 'app_home_opened' || event.tab !== 'messages' || !event.channel || !event.user) return;
+    inner.chat?.processAssistantThreadStarted(
+      {
+        adapter: slackAdapter,
+        channelId: event.channel,
+        context: {},
+        threadId: slackAdapter.encodeThreadId({ channel: event.channel, threadTs: '' }),
+        threadTs: '',
+        userId: event.user,
+      },
+      options,
+    );
+  };
+}
+
+/** The fields of a Slack Events API payload that forwardAgentDmOpened reads. */
+interface SlackEventPayload {
+  event?: { type: string; tab?: string; channel?: string; user?: string };
+}
+
 /** Construction knobs for one Slack bot identity. */
 export interface SlackBridgeOptions {
   /**
@@ -310,6 +349,7 @@ export function createSlackBridge(options: SlackBridgeOptions = {}): ChannelAdap
   });
   setSlackAuthorIsBotResolver(options.instanceKey ?? 'slack', (userId) => slackAuthorIsBot(slackAdapter, userId));
   escapeCardTitles(slackAdapter);
+  forwardAgentDmOpened(slackAdapter);
   const bridge = createChatSdkBridge({
     adapter: slackAdapter,
     extractRawText: slackRawTextExtractor(slackAdapter),

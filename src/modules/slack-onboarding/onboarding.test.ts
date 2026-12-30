@@ -47,7 +47,10 @@ vi.mock('../../channels/channel-registry.js', () => ({
   setSuggestedPrompts: vi.fn(async () => {}),
 }));
 
-vi.mock('../../db/messaging-groups.js', () => ({ getMessagingGroupByPlatform: vi.fn(() => undefined) }));
+vi.mock('../../db/messaging-groups.js', () => ({
+  getMessagingGroupByPlatform: vi.fn(() => undefined),
+  getMessagingGroupAgents: vi.fn(async () => [{ session_mode: 'per-thread' }]),
+}));
 vi.mock('../../db/sessions.js', () => ({ getActiveSessions: vi.fn(() => []) }));
 vi.mock('../../log.js', () => ({
   log: { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() },
@@ -117,9 +120,11 @@ async function doLoad() {
     setThreadTitle: ReturnType<typeof vi.fn>;
     setSuggestedPrompts: ReturnType<typeof vi.fn>;
   };
-  const { getMessagingGroupByPlatform } = (await import('../../db/messaging-groups.js')) as unknown as {
-    getMessagingGroupByPlatform: ReturnType<typeof vi.fn>;
-  };
+  const { getMessagingGroupByPlatform, getMessagingGroupAgents } =
+    (await import('../../db/messaging-groups.js')) as unknown as {
+      getMessagingGroupByPlatform: ReturnType<typeof vi.fn>;
+      getMessagingGroupAgents: ReturnType<typeof vi.fn>;
+    };
   const { getActiveSessions } = (await import('../../db/sessions.js')) as unknown as {
     getActiveSessions: ReturnType<typeof vi.fn>;
   };
@@ -136,6 +141,7 @@ async function doLoad() {
     dmOpened: bridge.__dmOpened.handler!,
     registry,
     getMessagingGroupByPlatform,
+    getMessagingGroupAgents,
     getActiveSessions,
     log,
   };
@@ -329,13 +335,26 @@ describe('agent-DM opened (bridge handler)', () => {
     await dmOpened({ instance: 'slack', channelId: 'D1' });
 
     await flush();
-    expect(getMessagingGroupByPlatform).toHaveBeenCalledWith('slack', 'slack:D1');
+    expect(getMessagingGroupByPlatform).toHaveBeenCalledWith('slack', 'slack:D1', 'slack');
     expect(registry.setSuggestedPrompts.mock.calls).toEqual([['slack', 'slack:D1', EXPECTED_PROMPTS, 'Get started']]);
   });
 
   it('retires the prompts when a real conversation already exists', async () => {
     const { dmOpened, registry, getMessagingGroupByPlatform, getActiveSessions } = await loadModule();
     getMessagingGroupByPlatform.mockReturnValue(dmMg());
+    getActiveSessions.mockReturnValue([{ messaging_group_id: 'mg-dm', thread_id: 'slack:D1:171' }]);
+
+    await dmOpened({ instance: 'slack', channelId: 'D1' });
+
+    await flush();
+    expect(registry.setSuggestedPrompts.mock.calls).toEqual([['slack', 'slack:D1', []]]);
+  });
+
+  it('still retires the prompts after the DM was switched to a shared session', async () => {
+    const { dmOpened, registry, getMessagingGroupByPlatform, getMessagingGroupAgents, getActiveSessions } =
+      await loadModule();
+    getMessagingGroupByPlatform.mockReturnValue(dmMg());
+    getMessagingGroupAgents.mockResolvedValue([{ session_mode: 'shared' }]);
     getActiveSessions.mockReturnValue([{ messaging_group_id: 'mg-dm', thread_id: 'slack:D1:171' }]);
 
     await dmOpened({ instance: 'slack', channelId: 'D1' });
@@ -359,6 +378,22 @@ describe('agent-DM opened (bridge handler)', () => {
     expect(registry.setSuggestedPrompts.mock.calls).toEqual([['slack', 'slack:D1', EXPECTED_PROMPTS, 'Get started']]);
   });
 
+  it.each([
+    ['shared', [{ session_mode: 'shared' }]],
+    ['agent-shared', [{ session_mode: 'agent-shared' }]],
+    ['mixed per-thread and shared', [{ session_mode: 'per-thread' }, { session_mode: 'shared' }]],
+    ['unwired', []],
+  ])('does not re-assert in a DM that is %s', async (_mode, wirings) => {
+    const { dmOpened, registry, getMessagingGroupByPlatform, getMessagingGroupAgents } = await loadModule();
+    getMessagingGroupByPlatform.mockReturnValue(dmMg());
+    getMessagingGroupAgents.mockResolvedValue(wirings);
+
+    await dmOpened({ instance: 'slack', channelId: 'D1' });
+
+    await flush();
+    expect(registry.setSuggestedPrompts).not.toHaveBeenCalled();
+  });
+
   it('no-op for unknown or group messaging groups', async () => {
     const { dmOpened, registry, getMessagingGroupByPlatform } = await loadModule();
 
@@ -380,6 +415,7 @@ describe('agent-DM opened (bridge handler)', () => {
     await dmOpened({ instance: 'slack-teamster', channelId: 'D1' });
 
     await flush();
+    expect(getMessagingGroupByPlatform).toHaveBeenCalledWith('slack', 'slack:D1', 'slack-teamster');
     expect(registry.setSuggestedPrompts).toHaveBeenCalledWith(
       'slack-teamster',
       'slack:D1',
