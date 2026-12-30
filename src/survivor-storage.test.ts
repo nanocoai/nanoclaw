@@ -180,9 +180,12 @@ describe('storage of a container that survived a host crash', () => {
     expect(tries()).toBe(0);
   });
 
-  it('keeps its spent task session open until it is gone', async () => {
+  it.each([
+    ['tracked', true],
+    ['tracked by nothing', false],
+  ])('keeps its spent task session open until it is gone (%s)', async (_what, tracked) => {
     await getDb().run('UPDATE sessions SET thread_id = ? WHERE id = ?', 'system:tasks:t-1', SESS);
-    await adoptRunningSessions();
+    if (tracked) await adoptRunningSessions();
     await expireLease();
     await reconcileSession(SESS);
     expect((await getSession(SESS))!.status).toBe('active');

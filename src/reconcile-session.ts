@@ -274,9 +274,12 @@ async function maintainSessionMailbox(
 
   if (isTaskThread(session.thread_id)) {
     const liveTasks = mailbox.countLiveTasks();
-    // A survivor awaiting adoption counts as running: nothing sweeps a closed
-    // session, so closing under it would leave it unsupervised.
-    if (shouldCloseTaskSession(session.thread_id, hasHostRuntime(session.id), liveTasks)) {
+    // Nothing sweeps a closed session, so closing it under a survivor of a host
+    // restart would leave that container unsupervised.
+    if (
+      shouldCloseTaskSession(session.thread_id, isContainerRunning(session.id), liveTasks) &&
+      !(await mayHaveUnregisteredContainer(session.id))
+    ) {
       await updateSession(session.id, { status: 'closed' });
       log.info('Closed spent task session', { sessionId: session.id, threadId: session.thread_id });
     }
