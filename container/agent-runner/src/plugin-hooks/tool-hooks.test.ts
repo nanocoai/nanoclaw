@@ -55,6 +55,18 @@ it('returns what PostToolUse hooks add', async () => {
   expect(await askToolHooks({ event: 'PostToolUse', fields }, socket)).toEqual({ context: 'note it' });
 });
 
+it('lets the provider complete the fields, and runs the hooks also when it fails to', async () => {
+  fixture.add('PreToolUse');
+  let ask = 0;
+  stop = serveToolHooks(new PluginHooks(fixture.hooks, 'other', '/workspace/agent'), socket, async ({ fields }) => {
+    if (++ask > 1) throw new Error('unknown');
+    return { ...fields, tool_name: 'completed' };
+  });
+  await askToolHooks({ event: 'PreToolUse', fields: call('ls'), cwd: '/work' }, socket);
+  await askToolHooks({ event: 'PreToolUse', fields: call('ls'), cwd: '/work' }, socket);
+  expect(fixture.inputs('PreToolUse').map(({ tool_name }) => tool_name)).toEqual(['completed', 'shell']);
+});
+
 it('waits for a hook that takes longer than the server default', async () => {
   fixture.add('PreToolUse', `sleep 11; printf '{"decision":"deny","reason":"late"}'`);
   stop = serveToolHooks(new PluginHooks(fixture.hooks, 'other', '/workspace/agent'), socket);

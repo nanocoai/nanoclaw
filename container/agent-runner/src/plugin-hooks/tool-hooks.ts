@@ -35,15 +35,26 @@ export const TOOL_HOOKS_TIMEOUT_SECONDS = 120;
 export const TOOL_HOOKS_SOCKET =
   process.platform === 'linux' ? '\0nanoclaw-plugin-hooks' : path.join(os.tmpdir(), 'nanoclaw-plugin-hooks.sock');
 
-/** Answer tool events with `hooks`. Returns a function that stops it. */
-export function serveToolHooks(hooks: PluginHooks, socket = TOOL_HOOKS_SOCKET): () => void {
+/**
+ * Answer tool events with `hooks`. Returns a function that stops it. `complete`
+ * may return better `fields` for a request: the provider in the runner can know
+ * more about a call than the process that reports it.
+ */
+export function serveToolHooks(
+  hooks: PluginHooks,
+  socket = TOOL_HOOKS_SOCKET,
+  complete?: (request: ToolHooksRequest) => Promise<Record<string, unknown>>,
+): () => void {
   if (!socket.startsWith('\0')) fs.rmSync(socket, { force: true }); // left by a run that was killed
   const server = Bun.serve({
     unix: socket,
     async fetch(request, self) {
       self.timeout(request, 0); // a hook may take longer than the default 10 seconds
-      const { event, fields } = (await request.json()) as ToolHooksRequest;
+      const asked = (await request.json()) as ToolHooksRequest;
+      const { event } = asked;
       if (event !== 'PreToolUse' && event !== 'PostToolUse') return new Response(null, { status: 400 });
+      // The hooks run also when this fails, with the fields as they came.
+      const fields = (await complete?.(asked).catch(() => undefined)) ?? asked.fields;
       const answers = await Promise.all(hooks.forEvent(event).map((hook) => hooks.run(hook, fields)));
       const join = (texts: (string | undefined)[]): string | undefined => texts.filter(Boolean).join('\n') || undefined;
       const answer: ToolHooksAnswer = {

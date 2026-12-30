@@ -1,6 +1,8 @@
 // This module never imports the runtime contract (provider-contracts/codex.ts):
-// registration is two-step, so it compiles and runs on a core that predates the
-// contract seam. The contract attaches itself through registerProviderContract.
+// registration is two-step, and the contract attaches itself through
+// registerProviderContract.
+import type { PluginHooks } from '../plugin-hooks/index.js';
+import { serveToolHooks, TOOL_HOOKS_SOCKET } from '../plugin-hooks/tool-hooks.js';
 import { registerProvider } from './provider-registry.js';
 import type {
   AgentProvider,
@@ -19,6 +21,8 @@ import {
   STALE_THREAD_RE,
   attachCodexAutoApproval,
   codexInferenceSection,
+  codexMcpToolNames,
+  codexPluginHookArgs,
   codexRuntimeOwnership,
   codexTone,
   initializeCodexAppServer,
@@ -30,6 +34,7 @@ import {
   steerCodexTurn,
   writeCodexConfigToml,
 } from './codex-app-server.js';
+import { withMcpProfile } from './codex-plugin-hook.js';
 
 const TURN_TIMEOUT_MS = 10 * 60 * 1000;
 /** How long a turn's result waits for its steer replies before reporting. */
@@ -108,6 +113,8 @@ export class CodexProvider implements AgentProvider {
   private readonly tone: ReturnType<typeof codexTone.toSettings>;
   private readonly runtime: CodexRuntimeDeps;
   private memorySessionHook?: CodexMemorySessionHook;
+  private pluginHookArgs: string[] = [];
+  private mcpToolName?: ReturnType<typeof codexMcpToolNames>;
 
   /**
    * `configuration` is present on a contract core: core has already run the
@@ -136,6 +143,17 @@ export class CodexProvider implements AgentProvider {
 
   registerMemorySessionHook(hook: CodexMemorySessionHook): void {
     this.memorySessionHook = hook;
+  }
+
+  registerPluginHooks(hooks: PluginHooks): void {
+    const events = (['PreToolUse', 'PostToolUse'] as const).filter((event) => hooks.forEvent(event).length > 0);
+    if (events.length > 0) {
+      serveToolHooks(hooks, TOOL_HOOKS_SOCKET, async ({ fields }) => {
+        const name = await this.mcpToolName?.(String(fields.tool_name));
+        return name === undefined ? fields : withMcpProfile(fields, name);
+      });
+    }
+    this.pluginHookArgs = codexPluginHookArgs(events);
   }
 
   isSessionInvalid(err: unknown): boolean {
@@ -237,7 +255,7 @@ export class CodexProvider implements AgentProvider {
       if (!codexRuntimeOwnership.contractOwnsRuntimeFiles) {
         self.runtime.writeCodexConfigToml(self.mcpServers, memorySessionHook, self.inference);
       }
-      const server = self.runtime.spawnCodexAppServer();
+      const server = self.runtime.spawnCodexAppServer(self.pluginHookArgs);
       activeServer = server;
       self.runtime.attachCodexAutoApproval(server);
 
@@ -253,6 +271,7 @@ export class CodexProvider implements AgentProvider {
           baseInstructions: input.systemContext?.instructions,
         });
         activeThreadId = threadId;
+        self.mcpToolName = codexMcpToolNames(server, threadId, Object.keys(self.mcpServers));
 
         while (!aborted) {
           while (pending.length === 0 && !ended && !aborted) {

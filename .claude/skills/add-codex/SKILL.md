@@ -23,21 +23,22 @@ The mechanical steps under **Install** carry `nc:` directive fences: an agent re
 
 ### Pre-flight
 
-Requires `src/project-doc-compose.ts` and core's shared exchange archive
-(`container/agent-runner/src/provider-contracts/exchange-archive.ts`) on trunk.
-If either is missing, stop and tell the operator to run `/update-nanoclaw` first.
+Requires `src/project-doc-compose.ts`, core's shared exchange archive
+(`container/agent-runner/src/provider-contracts/exchange-archive.ts`) and its
+plugin tool hooks (`container/agent-runner/src/plugin-hooks/tool-hooks.ts`) on trunk.
+If any is missing, stop and tell the operator to run `/update-nanoclaw` first.
 
 Check whether the payload is already wired (a prior apply, or a trunk that still carries it). All of these present means installed — skip to **Authenticate**:
 
 - `src/providers/codex.ts` and `src/providers/codex-agents-md.ts`
-- `container/agent-runner/src/providers/codex.ts` and `codex-app-server.ts`
+- `container/agent-runner/src/providers/codex.ts`, `codex-app-server.ts` and `codex-plugin-hook.ts`
 - `setup/providers/codex.ts` and both `provider-contracts/codex.ts` declarations (host and container)
 - `import './codex.js';` in the three provider barrels and both contract barrels
 - an `@openai/codex` entry in `container/cli-tools.json`
 
 ### 1. Copy the payload
 
-Copy the Codex payload from this skill's `payload/` into all three trees (additive — overwrite each file). The host files are the provider contribution + the AGENTS.md spec (composition itself lives in trunk's `src/project-doc-compose.ts`) + their guards; the container files are the provider runtime (turn loop, JSON-RPC wrapper, native memory SessionStart hook) + their guards, and the runtime contract archives each exchange through core's shared archive; the setup files are the picker entry + vault auth walk-through + their guards; `container/AGENTS.md` is the runtime-contract base the composed AGENTS.md embeds.
+Copy the Codex payload from this skill's `payload/` into all three trees (additive — overwrite each file). The host files are the provider contribution + the AGENTS.md spec (composition itself lives in trunk's `src/project-doc-compose.ts`) + their guards; the container files are the provider runtime (turn loop, JSON-RPC wrapper, native memory SessionStart hook, the command that runs plugin tool hooks) + their guards, and the runtime contract archives each exchange through core's shared archive; the setup files are the picker entry + vault auth walk-through + their guards; `container/AGENTS.md` is the runtime-contract base the composed AGENTS.md embeds.
 
 The host contract (`src/provider-contracts/codex.ts`) and the setup entry carry the authentication hook for the selected gateway: the same login choices, with custody delegated to the gateway. The setup screens and step sequence do not change.
 
@@ -49,6 +50,8 @@ payload/src/providers/codex-host-contribution.test.ts -> src/providers/codex-hos
 payload/src/providers/codex-agents-md.test.ts -> src/providers/codex-agents-md.test.ts
 payload/container/agent-runner/src/providers/codex.ts -> container/agent-runner/src/providers/codex.ts
 payload/container/agent-runner/src/providers/codex-app-server.ts -> container/agent-runner/src/providers/codex-app-server.ts
+payload/container/agent-runner/src/providers/codex-plugin-hook.ts -> container/agent-runner/src/providers/codex-plugin-hook.ts
+payload/container/agent-runner/src/providers/codex-plugin-hook.test.ts -> container/agent-runner/src/providers/codex-plugin-hook.test.ts
 payload/container/agent-runner/src/providers/codex-registration.test.ts -> container/agent-runner/src/providers/codex-registration.test.ts
 payload/container/agent-runner/src/providers/codex.factory.test.ts -> container/agent-runner/src/providers/codex.factory.test.ts
 payload/container/agent-runner/src/providers/codex.turns.test.ts -> container/agent-runner/src/providers/codex.turns.test.ts

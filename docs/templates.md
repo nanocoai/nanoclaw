@@ -263,10 +263,12 @@ stdout; the
 | `PostToolUse` | after each tool call, also a failed one | add context |
 | `Stop` | when the agent has answered and nothing is waiting | send it back to work, at most 3 times in a row |
 
-- **Claude and OpenCode, for now.** With any other provider none of the plugin's
-  hooks run, and the log says so. Some moments are not reported:
+- **Claude, OpenCode and Codex, for now.** With any other provider none of the
+  plugin's hooks run, and the log says so. Some moments are not reported:
   - OpenCode: no `PostToolUse` after a cancelled call, or after a failed one when
     the agent takes no further step.
+  - Codex: no `PostToolUse` after a patch or MCP call that failed, and no tool
+    hooks around its hosted web search or text typed into a running command.
 - **Where they run:** in the agent's container, with the agent's own rights and
   the plugin folder as working directory. The standard image has `bash`, `node`,
   `bun` and `perl`; it has no Python, Ruby or `jq`. Ship what you need in the

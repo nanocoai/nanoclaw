@@ -34,6 +34,8 @@ rm -f src/providers/codex.ts \
       src/provider-contracts/codex.ts \
       container/agent-runner/src/providers/codex.ts \
       container/agent-runner/src/providers/codex-app-server.ts \
+      container/agent-runner/src/providers/codex-plugin-hook.ts \
+      container/agent-runner/src/providers/codex-plugin-hook.test.ts \
       container/agent-runner/src/providers/exchange-archive.ts \
       container/agent-runner/src/providers/exchange-archive.test.ts \
       container/agent-runner/src/providers/codex-registration.test.ts \
