@@ -106,6 +106,7 @@ export function insertMessage(db: Database.Database, message: InboundWrite, sequ
   });
 }
 
+/** Due messages worth starting a container for: no system rows, see `countPendingMessages`. */
 export function countDueMessages(db: Database.Database): number {
   return (
     db
@@ -113,6 +114,7 @@ export function countDueMessages(db: Database.Database): number {
         `SELECT COUNT(*) as count FROM messages_in
        WHERE status = 'pending'
          AND trigger = 1
+         AND kind != 'system'
          AND (process_after IS NULL OR datetime(process_after) <= datetime('now'))`,
       )
       .get() as { count: number }

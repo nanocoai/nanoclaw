@@ -444,6 +444,7 @@ describe('getDueInboundMessages', () => {
     ]);
     // The three due ones and the future task; never the system row, which no new container reads.
     expect(inDb.countPendingMessages()).toBe(4);
+    expect(inDb.countDueMessages()).toBe(3);
   });
 });
 
