@@ -7,6 +7,7 @@ export { inboundDbPath, outboundDbPath, sessionMailboxDir, sessionMailboxPath } 
 import {
   countDueMessages,
   countPendingMessages,
+  getDueInboundMessages,
   deleteOrphanProcessingClaims,
   ensureSchema,
   getContainerState,
@@ -202,6 +203,12 @@ export function wrapSqliteInbound(db: Database.Database, nextSequence = () => ne
     insertMessage: async (message) => insertMessage(db, message, nextSequence()),
     countDueMessages: () => countDueMessages(db),
     countPendingMessages: () => countPendingMessages(db),
+    getDueInboundMessages: () =>
+      getDueInboundMessages(db).map((row) => {
+        const received = sqliteTimestamp(row.receivedAt);
+        const due = row.processAfter === null ? null : sqliteTimestamp(row.processAfter);
+        return { messageId: row.id, dueSince: due !== null && Date.parse(due) > Date.parse(received) ? due : received };
+      }),
     markMessageFailed: (messageId) => markMessageFailed(db, messageId),
     retryWithBackoff: (messageId, backoffSec) => retryWithBackoff(db, messageId, backoffSec),
     getMessageForRetry: (messageId, status) => {
@@ -212,6 +219,15 @@ export function wrapSqliteInbound(db: Database.Database, nextSequence = () => ne
           processAfter: row.processAfter === null ? null : sqliteTimestamp(row.processAfter),
         }
       );
+    },
+    getInboundRoute: (messageId) => {
+      const row = db
+        .prepare(
+          "SELECT channel_type, platform_id, thread_id FROM messages_in WHERE id = ? AND kind IN ('chat', 'chat-sdk')",
+        )
+        .get(messageId) as
+        { channel_type: string | null; platform_id: string | null; thread_id: string | null } | undefined;
+      return row && { channelType: row.channel_type, platformId: row.platform_id, threadId: row.thread_id };
     },
     applyProcessingAcks: (acks) => applyProcessingAcks(db, acks),
     getDeliveredIds: () => getDeliveredIds(db),

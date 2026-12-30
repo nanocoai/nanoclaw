@@ -85,6 +85,7 @@ describe('migrateMessagesInTable', () => {
 
     const cols = (db.prepare("PRAGMA table_info('messages_in')").all() as Array<{ name: string }>).map((c) => c.name);
     expect(cols).toContain('source_session_id');
+    expect(cols).toContain('received_at');
 
     expect(getInboundSourceSessionId(db, 'legacy-2')).toBeNull();
     expect(getInboundSourceSessionId(db, 'does-not-exist')).toBeNull();

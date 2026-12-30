@@ -7,11 +7,12 @@ or the setup wizard at one and you get a configured agent in seconds; you
 choose the runtime/provider separately.
 
 Templates use the vendor-neutral
-[Agent Plugins 1.0.0](https://agent-plugins.org) directory format. The
-portable surface (skills, `mcp.json`) follows the spec exactly; everything
-NanoClaw-specific (persona, extra context, tasks, display name) rides in the
-spec's extension mechanism under the `ai.nanoco.nanoclaw` namespace. Two
-consequences:
+[Agent Plugins](https://agent-plugins.org) directory format, version 1.0.0 or
+1.1.0. The portable surface (skills, `mcp.json`) follows the spec exactly;
+everything NanoClaw-specific (persona, extra context, tasks, display name)
+rides in the spec's extension mechanism under the `ai.nanoco.nanoclaw`
+namespace. Plugin hooks (`hooks.json`, new in 1.1.0) do not run yet: a plugin
+that ships them stamps without them, with a notice. Two consequences:
 
 - **A NanoClaw template is a conformant plugin.** Dropped into another
   spec-compatible client (Codex, Cursor, VS Code, ...), its skills and MCP
@@ -136,7 +137,7 @@ and defaults sensibly:
 
 | Path                                                  | Loaded as                                                                                                    | Required |
 | ----------------------------------------------------- | ------------------------------------------------------------------------------------------------------------ | -------- |
-| `plugin.json`                                          | Plugin identity: exact 1.0.0 `$schema`, spec-valid `name`, optional metadata and `extensions`               | **Yes**  |
+| `plugin.json`                                          | Plugin identity: exact 1.0.0 or 1.1.0 `$schema`, spec-valid `name`, optional metadata and `extensions`      | **Yes**  |
 | `skills/<name>/`                                       | A skill, auto-triggered by its `description` (SKILL.md frontmatter needs `name` + `description`)            | No       |
 | `mcp.json` → `mcpServers`                              | MCP tool servers (validated, then written to container config)                                               | No       |
 | `ai.nanoco.nanoclaw/context/instructions.md`           | The agent's persona, prepended to its `CLAUDE.md`/`AGENTS.md` every spawn (system-prompt tier, any provider) | No       |
@@ -334,7 +335,8 @@ won't reach an already-created agent automatically. Deliver them by restamping
 ## MCP servers and credentials
 
 **Templates declare MCP servers, not secrets.** `mcp.json` has exactly two
-top-level fields — the spec `$schema` and `mcpServers` — and every server
+top-level fields — the spec `$schema`, in the same version as `plugin.json`, and
+`mcpServers` — and every server
 declares its transport: `"stdio"` (`command` + `args` + optional `env` ) or
 `"streamable-http"` (an HTTPS `url` + optional `headers`). The legacy `sse`
 transport is not supported (such servers are skipped with a notice, as the

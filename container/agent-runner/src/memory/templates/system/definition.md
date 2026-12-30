@@ -12,9 +12,10 @@ shape would remember or retrieve better.
 
 `memory/index.md` and this definition are loaded whenever a context window is
 created: at startup, after clear, and after compaction. Keep both lean: headlines and
-pointers here, detail in linked files. Core Memory in the index should only hold
-durable facts relevant in nearly every conversation; behavior, role,
-and persona belong in `/workspace/agent/instructions.prepend.md`.
+pointers here, detail in linked files. Core Memory in the index must stay super
+concise, holding only durable facts relevant in nearly every conversation;
+everything else belongs in linked memory files, never accumulated there. Keep
+behavior, role, and persona concise in `/workspace/agent/instructions.prepend.md`.
 
 ## Open Knowledge Format
 

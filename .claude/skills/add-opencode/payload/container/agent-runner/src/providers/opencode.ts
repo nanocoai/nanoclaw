@@ -140,7 +140,7 @@ type OpenCodeEvent = { type: string; properties: Record<string, unknown> };
 /**
  * The subset of the SDK's SSE options this module drives. `subscribe` spreads
  * them through `get.sse` → `beforeRequest` → `createSseClient` (verified in
- * @opencode-ai/sdk 1.18.25 dist/gen). Without a `signal`, that client swallows
+ * @opencode-ai/sdk 1.19.6 dist/gen). Without a `signal`, that client swallows
  * a closed socket and reconnects forever with backoff, so a killed server
  * never ends the stream and an in-flight turn never learns it died.
  */
@@ -245,7 +245,7 @@ async function ensureSharedRuntime(
     // server socket and prevents reconnection, waking a parked next() so an
     // active turn can report stream termination.
     const streamAbort = new AbortController();
-    // SDK 1.18.25's abort handler does not handle reader.cancel() rejection.
+    // SDK 1.19.6's abort handler does not handle reader.cancel() rejection.
     // Cancel the fetch only after its reader listener is gone. A separate
     // signal wakes retry backoff immediately when teardown was requested.
     const releaseAbort = new AbortController();

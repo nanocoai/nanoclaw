@@ -33,7 +33,15 @@ import { SqliteStateAdapter } from '../state-sqlite.js';
 import { registerWebhookAdapter } from '../webhook-server.js';
 import { cardProblems, isCardPart, isRecord, type CardPart } from './card-parts.js';
 import { CardTooLongError, cardQuestionTooLong, normalizeOptions, type NormalizedOption } from './ask-question.js';
-import type { ChannelAdapter, ChannelDefaults, ChannelSetup, HistoryLine, InboundMessage } from './adapter.js';
+import type {
+  ChannelAdapter,
+  ChannelDefaults,
+  ChannelSetup,
+  HistoryLine,
+  InboundMessage,
+  OutboundFile,
+} from './adapter.js';
+import { markThreadNotFound } from './adapter.js';
 import { INSTANCE_KEY_RE } from './channel-registry.js';
 import { resolveQuestionRender, dispatchQuestionAction } from './question-render-registry.js';
 
@@ -475,6 +483,14 @@ export interface ChatSdkBridgeConfig {
    * and reactions still target the head of the reply.
    */
   maxTextLength?: number;
+  /**
+   * Whether a send error means the thread no longer exists on the platform.
+   * Such a post into a thread, with nothing of it posted yet, is branded (see
+   * isThreadNotFoundError), so delivery can re-post at the chat's top level.
+   * Never true for other errors. Leave it unset where a thread can have fewer
+   * readers than its chat (a private thread): the re-post would reach more people.
+   */
+  isThreadNotFoundError?: (err: unknown) => boolean;
 }
 
 /**
@@ -621,6 +637,9 @@ interface SplitProgress {
   posted: number;
   firstId?: string;
 }
+
+/** Errors from a reply that failed after part of it was posted. */
+const partlyPosted = new WeakSet<object>();
 
 /**
  * How many parts of one split reply are posted, kept in the bridge's state
@@ -1338,10 +1357,14 @@ export function createChatSdkBridge(config: ChatSdkBridgeConfig): ChannelAdapter
       const rawText = (content.markdown as string) || (content.text as string);
       const text = rawText ? transformText(rawText) : rawText;
       if (text) {
-        // Attach files if present (FileUpload format: { data, filename })
-        const fileUploads = message.files?.map((f: { data: Buffer; filename: string }) => ({
+        // Attach files if present (FileUpload format: { data, filename, mimeType }).
+        // mimeType must be forwarded: adapters that inline the bytes as a
+        // data URI put it in the content type, and Teams 400s on
+        // application/octet-stream — the adapter's fallback when it's absent.
+        const fileUploads = message.files?.map((f: OutboundFile) => ({
           data: f.data,
           filename: f.filename,
+          mimeType: f.mimeType,
         }));
         // Split if over the adapter's max length. Files ride on the first
         // chunk so the head of the reply still carries them.
@@ -1360,19 +1383,27 @@ export function createChatSdkBridge(config: ChatSdkBridgeConfig): ChannelAdapter
         for (let i = resumed?.posted ?? 0; i < chunks.length; i++) {
           const chunk = chunks[i];
           const attachFiles = i === 0 && fileUploads && fileUploads.length > 0;
-          const result = await adapter.postMessage(
-            tid,
-            attachFiles ? { markdown: chunk, files: fileUploads } : { markdown: chunk },
-          );
-          if (i === 0) firstId = result?.id;
+          try {
+            const result = await adapter.postMessage(
+              tid,
+              attachFiles ? { markdown: chunk, files: fileUploads } : { markdown: chunk },
+            );
+            if (i === 0) firstId = result?.id;
+          } catch (err) {
+            // Teams sends files and caption in one activity. Other adapters may upload files before the caption fails.
+            const filesMayBePosted = attachFiles && adapter.name !== 'teams';
+            if ((i > 0 || filesMayBePosted) && err && typeof err === 'object') partlyPosted.add(err);
+            throw err;
+          }
           await progress?.save(i + 1, firstId);
         }
         return firstId;
       } else if (message.files && message.files.length > 0) {
         // Files only, no text
-        const fileUploads = message.files.map((f: { data: Buffer; filename: string }) => ({
+        const fileUploads = message.files.map((f: OutboundFile) => ({
           data: f.data,
           filename: f.filename,
+          mimeType: f.mimeType,
         }));
         const result = await adapter.postMessage(tid, { markdown: '', files: fileUploads });
         return result?.id;
@@ -1447,6 +1478,23 @@ export function createChatSdkBridge(config: ChatSdkBridgeConfig): ChannelAdapter
   // which matches what onInbound stores in messaging_groups — avoiding a
   // duplicate-row / decode-error cascade at delivery time. See user-dm.ts for
   // the direct-addressable fallback when the adapter has no openDM at all.
+  const threadGone = config.isThreadNotFoundError;
+  if (threadGone) {
+    const deliver = bridge.deliver.bind(bridge);
+    bridge.deliver = async (platformId, threadId, message) => {
+      try {
+        return await deliver(platformId, threadId, message);
+      } catch (err) {
+        // Only a new post with nothing of it posted yet: an edit or reaction failing names a
+        // gone message, and a partly posted reply would repeat its posted part elsewhere.
+        const operation = (message.content as Record<string, unknown> | null)?.operation;
+        const isPost = operation !== 'edit' && operation !== 'reaction';
+        const nothingPosted = !(err && typeof err === 'object' && partlyPosted.has(err));
+        throw threadId !== null && isPost && nothingPosted && threadGone(err) ? markThreadNotFound(err) : err;
+      }
+    };
+  }
+
   if (adapter.openDM) {
     bridge.openDM = async (userHandle: string): Promise<string> => {
       const threadId = await adapter.openDM!(userHandle);
