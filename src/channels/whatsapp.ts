@@ -117,6 +117,32 @@ const PENDING_QUESTIONS_MAX = 64;
 const MAX_INBOUND_MEDIA_BYTES = 20 * 1024 * 1024;
 /** Longest filename (bytes) the host can write; a longer one would drop the whole message. */
 const MAX_ATTACHMENT_NAME_BYTES = 255;
+/** How long one copy of an HD photo waits for the other; they usually arrive within 3 seconds. */
+const HD_PHOTO_WAIT_MS = 5000;
+const HANDLED_PHOTOS_MAX = 256;
+
+/** WhatsApp sends an HD photo as two messages. The HD one names the normal one; returns that id. */
+function hdPhotoParentId(message: WAMessage['message']): string | undefined {
+  type Layer = { message?: proto.IMessage | null } | null | undefined;
+  let content = message;
+  while (content) {
+    const link = content.messageContextInfo?.messageAssociation;
+    if (link?.associationType === proto.MessageAssociation.AssociationType.HD_IMAGE_DUAL_UPLOAD) {
+      return link.parentMessageKey?.id ?? undefined;
+    }
+    content = (Object.values(content) as Layer[]).find((part) => part?.message)?.message;
+  }
+  return undefined;
+}
+
+type HeldPhoto = {
+  chat: string | null | undefined;
+  normal?: WAMessage;
+  hd?: WAMessage;
+  /** Stop waiting for the other copy. Resolves once the photo is passed on. */
+  release: () => Promise<void>;
+  done: Promise<void>;
+};
 
 /** Normalize an option label to a slash command: "Approve" → "/approve" */
 function optionToCommand(option: string): string {
@@ -508,6 +534,10 @@ registerChannelAdapter('whatsapp', {
 
     // Chats already noted in the shared-mode once-per-chat debug log
     const sharedModeLoggedChats = new Set<string>();
+
+    // HD photos: copies waiting for their other half, and photos already passed on
+    const heldPhotos = new Map<string, HeldPhoto>();
+    const handledPhotos = new Set<string>();
 
     // First-connect promise
     let resolveFirstOpen: (() => void) | undefined;
@@ -934,8 +964,8 @@ registerChannelAdapter('whatsapp', {
       });
 
       // Inbound messages
-      sock.ev.on('messages.upsert', async ({ messages }) => {
-        for (const msg of messages) {
+      const processInbound = async (inbound: Array<{ msg: WAMessage; hdCopy?: WAMessage }>): Promise<void> => {
+        for (const { msg, hdCopy } of inbound) {
           try {
             if (!msg.message) continue;
             const normalized = normalizeMessageContent(msg.message);
@@ -964,7 +994,10 @@ registerChannelAdapter('whatsapp', {
             content = rewriteBotLidMention(content, WHATSAPP_SHARED, botLidUser, ASSISTANT_NAME);
 
             // Download media attachments (images, video, audio, documents)
-            const { attachments, failures } = await downloadInboundMedia(msg, normalized);
+            const hdMedia = hdCopy && (await downloadInboundMedia(hdCopy, normalizeMessageContent(hdCopy.message)));
+            const { attachments, failures } = hdMedia?.attachments.length
+              ? hdMedia
+              : await downloadInboundMedia(msg, normalized);
 
             // Skip empty protocol messages: no text, no downloaded
             // attachments, and no failed downloads to report.
@@ -1070,6 +1103,71 @@ registerChannelAdapter('whatsapp', {
               remoteJid: msg.key?.remoteJid,
             });
           }
+        }
+      };
+
+      const markPhotoHandled = (key: string): void => {
+        handledPhotos.add(key);
+        if (handledPhotos.size > HANDLED_PHOTOS_MAX) {
+          handledPhotos.delete(handledPhotos.values().next().value!);
+        }
+      };
+
+      const heldInChat = (chat: HeldPhoto['chat']): HeldPhoto[] =>
+        [...heldPhotos.values()].filter((held) => held.chat === chat);
+
+      const holdPhoto = (key: string, chat: HeldPhoto['chat']): HeldPhoto => {
+        const earlier = heldInChat(chat).map((held) => held.done);
+        let stopWaiting = (): void => {};
+        const waited = new Promise<void>((resolve) => (stopWaiting = resolve));
+        const timer = setTimeout(stopWaiting, HD_PHOTO_WAIT_MS);
+        const done = waited.then(async () => {
+          clearTimeout(timer);
+          markPhotoHandled(key);
+          await Promise.all(earlier);
+          const msg = held.normal ?? held.hd;
+          if (msg) await processInbound([{ msg, hdCopy: held.normal && held.hd }]);
+          heldPhotos.delete(key);
+        });
+        const release = (): Promise<void> => {
+          stopWaiting();
+          return done;
+        };
+        const held: HeldPhoto = { chat, release, done };
+        heldPhotos.set(key, held);
+        return held;
+      };
+
+      /** Pairs the two copies of an HD photo. False when the message should be processed as usual. */
+      const takeHdPhoto = (msg: WAMessage): boolean => {
+        const image = normalizeMessageContent(msg.message)?.imageMessage;
+        if (!image) return false;
+        const { remoteJid, participant, id, fromMe } = msg.key;
+        const parentId = hdPhotoParentId(msg.message);
+        // The sender is part of the key, so nobody can swap the photo in someone else's message.
+        const key = [remoteJid, participant, parentId ?? id].join();
+        if (handledPhotos.has(key)) return true;
+
+        // On photos from the account's own phone, some Baileys versions lose the HD copy's link.
+        const expectsHd =
+          !fromMe && image.contextInfo?.pairedMediaType === proto.ContextInfo.PairedMediaType.SD_IMAGE_PARENT;
+        if (!parentId && !expectsHd && !heldPhotos.has(key)) {
+          markPhotoHandled(key);
+          return false;
+        }
+        const held = heldPhotos.get(key) ?? holdPhoto(key, remoteJid);
+        held[parentId ? 'hd' : 'normal'] = msg;
+        // Not awaited: an earlier photo it queues behind may have its HD copy later in this batch.
+        if (held.normal && held.hd) void held.release();
+        return true;
+      };
+
+      sock.ev.on('messages.upsert', async ({ messages }) => {
+        for (const msg of messages) {
+          if (!msg.message || takeHdPhoto(msg)) continue;
+          // Keep the chat in order: a photo still waiting goes ahead of what follows it.
+          await Promise.all(heldInChat(msg.key.remoteJid).map((held) => held.release()));
+          await processInbound([{ msg }]);
         }
       });
     }
@@ -1198,6 +1296,7 @@ registerChannelAdapter('whatsapp', {
 
       async teardown() {
         shuttingDown = true;
+        await Promise.all([...heldPhotos.values()].map((held) => held.release()));
         connected = false;
         sock?.end(undefined);
         log.info('WhatsApp adapter shut down');

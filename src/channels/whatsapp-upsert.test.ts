@@ -1,3 +1,4 @@
+import { proto } from '@whiskeysockets/baileys';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ChannelAdapter, ChannelRegistration, ChannelSetup } from './adapter.js';
 
@@ -15,7 +16,8 @@ vi.mock('./channel-registry.js', () => ({
 }));
 vi.mock('../env.js', () => ({ readEnvFile: () => ({ WHATSAPP_ENABLED: 'true', ASSISTANT_HAS_OWN_NUMBER: 'true' }) }));
 vi.mock('fs', () => ({ default: { existsSync: () => false, mkdirSync: vi.fn(), writeFileSync: fixture.writeFile } }));
-vi.mock('@whiskeysockets/baileys', () => ({
+vi.mock('@whiskeysockets/baileys', async (importOriginal) => ({
+  proto: (await importOriginal<typeof import('@whiskeysockets/baileys')>()).proto,
   downloadMediaMessage: fixture.download,
   makeWASocket: () => ({
     ev: {
@@ -29,13 +31,15 @@ vi.mock('@whiskeysockets/baileys', () => ({
   }),
   useMultiFileAuthState: async () => ({ state: { creds: { me: { id: 'bot' } }, keys: {} }, saveCreds: vi.fn() }),
   makeCacheableSignalKeyStore: () => ({}),
-  normalizeMessageContent: (message: unknown) => message,
+  normalizeMessageContent: (message?: { associatedChildMessage?: { message: unknown } }) =>
+    message?.associatedChildMessage?.message ?? message,
   Browsers: { macOS: () => [] },
   DisconnectReason: { loggedOut: 401 },
 }));
 import './whatsapp.js';
 
 afterEach(() => {
+  vi.useRealTimers();
   fixture.handlers.clear();
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
@@ -309,5 +313,167 @@ describe('a send that fails', () => {
     });
     connection('open');
     await vi.waitFor(() => expect(sentTexts()).toEqual(['hello', 'hello', 'next']));
+  });
+});
+
+describe('a photo sent in HD', () => {
+  const { SD_IMAGE_PARENT } = proto.ContextInfo.PairedMediaType;
+  const { HD_IMAGE_DUAL_UPLOAD } = proto.MessageAssociation.AssociationType;
+  const message = (id: string, content: object, key: object = {}) => ({
+    key: { remoteJid: 'c@g.us', participant: 'owner@s.whatsapp.net', id, ...key },
+    messageTimestamp: 1,
+    message: content,
+  });
+  const normal = (id: string, caption?: string, key?: object) =>
+    message(id, { imageMessage: { caption, contextInfo: { pairedMediaType: SD_IMAGE_PARENT } } }, key);
+  const hd = (id: string, parentId: string, caption?: string, key?: object) =>
+    message(
+      id,
+      {
+        messageContextInfo: {
+          messageAssociation: { associationType: HD_IMAGE_DUAL_UPLOAD, parentMessageKey: { id: parentId } },
+        },
+        associatedChildMessage: { message: { imageMessage: { caption } } },
+      },
+      key,
+    );
+  const text = (id: string, conversation: string, key?: object) => message(id, { conversation }, key);
+
+  let adapter: ChannelAdapter;
+  const onAction = vi.fn(async () => 'accepted');
+  const onInbound = vi.fn<ChannelSetup['onInbound']>();
+  const receive = (...messages: object[]) => fixture.handlers.get('messages.upsert')!({ messages });
+  const received = () =>
+    onInbound.mock.calls.map(([, , { id, content }]) => {
+      const { text, attachments } = content as { text: string; attachments?: Array<{ data: string }> };
+      return [id, text, ...(attachments ?? []).map(({ data }) => Buffer.from(data, 'base64').toString())];
+    });
+
+  beforeEach(async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => new Response('2.3000.123456')),
+    );
+    vi.spyOn(globalThis, 'setInterval').mockImplementation(() => 0 as never);
+    onAction.mockClear();
+    onInbound.mockClear();
+    fixture.download.mockImplementation((async (msg: { key: { id: string } }) =>
+      Buffer.from(`bytes of ${msg.key.id}`)) as never);
+    adapter = (await fixture.registrations.get('whatsapp')!.factory())!;
+    const setup = adapter.setup({ onAction, onInbound, onMetadata: vi.fn() } as unknown as ChannelSetup);
+    await vi.waitFor(() => expect(fixture.handlers.has('messages.upsert')).toBe(true));
+    fixture.handlers.get('connection.update')!({ connection: 'open' });
+    await setup;
+    vi.useFakeTimers();
+  });
+  afterEach(async () => {
+    await adapter.teardown();
+    fixture.download.mockImplementation(async () => Buffer.from('ogg'));
+  });
+
+  it.each([
+    ['normal copy first', [normal('sd', 'look'), hd('hd', 'sd', 'look')]],
+    ['HD copy first', [hd('hd', 'sd', 'look'), normal('sd', 'look')]],
+  ])('reaches the agent once, in HD (%s)', async (_order, copies) => {
+    for (const copy of copies) await receive(copy);
+    await vi.runAllTimersAsync();
+    expect(received()).toEqual([['sd', 'look', 'bytes of hd']]);
+  });
+
+  it('answers a question once when the caption is the answer', async () => {
+    await adapter.deliver('c@g.us', null, {
+      kind: 'chat-sdk',
+      content: {
+        type: 'ask_question',
+        questionId: 'q',
+        title: 'Approve',
+        question: 'Allow?',
+        options: [{ label: 'Approve', value: 'approve' }],
+      },
+    });
+    await receive(normal('sd', '/approve'), hd('hd', 'sd', '/approve'));
+    await vi.runAllTimersAsync();
+    expect(onAction).toHaveBeenCalledTimes(1);
+    expect(onInbound).not.toHaveBeenCalled();
+  });
+
+  it('falls back to the normal copy when the HD copy is late, and then ignores the HD copy', async () => {
+    await receive(normal('sd', 'look'));
+    expect(received()).toEqual([]);
+    await vi.runAllTimersAsync();
+    await receive(hd('hd', 'sd', 'look'));
+    await vi.runAllTimersAsync();
+    expect(received()).toEqual([['sd', 'look', 'bytes of sd']]);
+  });
+
+  it('falls back to the normal copy when the HD copy cannot be downloaded', async () => {
+    fixture.download.mockRejectedValueOnce(new Error('gone'));
+    await receive(normal('sd', 'look'), hd('hd', 'sd', 'look'));
+    await vi.runAllTimersAsync();
+    expect(received()).toEqual([['sd', 'look', 'bytes of sd']]);
+  });
+
+  it('is not lost when only the HD copy arrives', async () => {
+    await receive(hd('hd', 'sd', 'look'));
+    await vi.runAllTimersAsync();
+    expect(received()).toEqual([['hd', 'look', 'bytes of hd']]);
+  });
+
+  it('stays ahead of the next message in its chat, without holding up other chats', async () => {
+    await receive(
+      normal('sd', 'look'),
+      text('other', 'hi', { remoteJid: 'd@g.us' }),
+      text('next', 'what is it?'),
+      hd('hd', 'sd', 'look'),
+    );
+    await vi.runAllTimersAsync();
+    expect(received()).toEqual([
+      ['other', 'hi'],
+      ['sd', 'look', 'bytes of sd'],
+      ['next', 'what is it?'],
+    ]);
+  });
+
+  it('stays ahead of the next message while its HD copy is still downloading', async () => {
+    fixture.download.mockImplementationOnce(
+      () => new Promise((resolve) => setTimeout(() => resolve(Buffer.from('slow')), 2000)),
+    );
+    await receive(normal('sd', 'look'), hd('hd', 'sd', 'look'));
+    await vi.advanceTimersByTimeAsync(500);
+    void receive(text('next', 'what is it?'));
+    await vi.runAllTimersAsync();
+    expect(received()).toEqual([
+      ['sd', 'look', 'slow'],
+      ['next', 'what is it?'],
+    ]);
+  });
+
+  it('is matched by its link, and several sent together keep their order', async () => {
+    await receive(normal('sd1', 'one'), normal('sd2', 'two'), hd('hd2', 'sd2'), hd('hd1', 'sd1'));
+    await vi.runAllTimersAsync();
+    expect(received()).toEqual([
+      ['sd1', 'one', 'bytes of hd1'],
+      ['sd2', 'two', 'bytes of hd2'],
+    ]);
+  });
+
+  it("is never replaced by another sender's photo", async () => {
+    await receive(normal('sd', 'look'), hd('hd', 'sd', 'mine', { participant: 'other@s.whatsapp.net' }));
+    await vi.runAllTimersAsync();
+    expect(received()).toEqual([
+      ['sd', 'look', 'bytes of sd'],
+      ['hd', 'mine', 'bytes of hd'],
+    ]);
+  });
+
+  it('is handed over on shutdown instead of being dropped', async () => {
+    await receive(normal('sd', 'look'));
+    await adapter.teardown();
+    expect(received()).toEqual([['sd', 'look', 'bytes of sd']]);
+  });
+
+  it('does not delay an ordinary photo', async () => {
+    await receive(message('plain', { imageMessage: { caption: 'look' } }));
+    expect(received()).toEqual([['plain', 'look', 'bytes of plain']]);
   });
 });
