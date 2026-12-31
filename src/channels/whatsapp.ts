@@ -16,6 +16,7 @@
  * - Otherwise → QR code (printed to log)
  * Subsequent restarts reuse the saved session automatically.
  */
+import { randomInt } from 'crypto';
 import fs from 'fs';
 import path from 'path';
 // Named import (not default) — pino's .d.ts under NodeNext resolution
@@ -123,7 +124,10 @@ function optionToCommand(option: string): string {
   return '/' + option.toLowerCase().replace(/\s+/g, '-');
 }
 
-type PendingQuestion = { questionId: string; options: NormalizedOption[] };
+/** `overtaken`: a question that waited in the queue has been sent since. */
+type PendingQuestion = { questionId: string; options: NormalizedOption[]; overtaken?: boolean };
+/** What to send, and to keep, when a question has to wait in the queue: its commands end in `code`. */
+type QueuedQuestion = PendingQuestion & { code: string; text: string };
 /**
  * What the host did with an answer, read loosely: this file is copied onto cores
  * of any age, and one from before click outcomes returns nothing (undefined).
@@ -489,7 +493,7 @@ registerChannelAdapter('whatsapp', {
     let botPhoneJid: string | undefined;
 
     // Outgoing queue for messages sent while disconnected
-    const outgoingQueue: Array<{ jid: string; text: string; mentions?: string[] }> = [];
+    const outgoingQueue: Array<{ jid: string; text: string; mentions?: string[]; question?: QueuedQuestion }> = [];
     let flushing = false;
 
     // Sent message cache for retry/re-encrypt requests
@@ -501,6 +505,12 @@ registerChannelAdapter('whatsapp', {
     // Pending questions: chatJid → { questionId, options }
     // User replies with /approve, /reject, etc. to answer
     const pendingQuestions = new Map<string, PendingQuestion>();
+    // Those that waited in the queue, by chat and code. A plain "/approve" may have been typed
+    // before such a question arrived, so it never answers one.
+    const queuedQuestions = new Map<string, PendingQuestion>();
+    // Counts up, so no two share a code; by 11, so that no two differ in only one digit; from
+    // anywhere, so that one from before a restart hardly fits.
+    let lastCode = randomInt(1000, 9000);
 
     // Group sync tracking
     let lastGroupSync = 0;
@@ -602,16 +612,29 @@ registerChannelAdapter('whatsapp', {
       }
     }
 
+    function rememberQuestion(questions: Map<string, PendingQuestion>, key: string, question: PendingQuestion): void {
+      questions.set(key, question);
+      if (questions.size > PENDING_QUESTIONS_MAX) {
+        const oldest = questions.keys().next().value!;
+        questions.delete(oldest);
+      }
+    }
+
     async function flushOutgoingQueue(): Promise<void> {
       if (flushing || outgoingQueue.length === 0) return;
       flushing = true;
       try {
         log.info('Flushing outgoing message queue', { count: outgoingQueue.length });
         while (connected && outgoingQueue.length > 0) {
-          const { jid, text, mentions } = outgoingQueue[0];
+          const { jid, text, mentions, question } = outgoingQueue[0];
           const used = sock;
+          const before = pendingQuestions.get(jid);
           try {
             await sendNow(jid, textPayload(text, mentions));
+            if (question) {
+              rememberQuestion(queuedQuestions, `${jid} ${question.code}`, question);
+              if (before) before.overtaken = true;
+            }
           } catch (err) {
             if (isConnectionDown(err, used)) return; // Keeps its place for the next flush.
             if (sock !== used) continue; // Reconnected meanwhile: try again on the new socket.
@@ -744,14 +767,19 @@ registerChannelAdapter('whatsapp', {
      * Send a text, or queue it when the connection is down. Any other failure is
      * thrown: the host records a normal return as delivered, and retries a throw.
      */
-    async function sendRawMessage(jid: string, text: string, mentions?: string[]): Promise<string | undefined> {
+    async function sendRawMessage(
+      jid: string,
+      text: string,
+      mentions?: string[],
+      question?: QueuedQuestion,
+    ): Promise<string | undefined> {
       const used = sock;
       try {
         if (connected) return await sendNow(jid, textPayload(text, mentions));
       } catch (err) {
         if (!isConnectionDown(err, used)) throw err;
       }
-      outgoingQueue.push({ jid, text, mentions });
+      outgoingQueue.push({ jid, text: question?.text ?? text, mentions, question });
       log.info('WA disconnected, message queued', { jid, queueSize: outgoingQueue.length });
       return undefined;
     }
@@ -934,7 +962,7 @@ registerChannelAdapter('whatsapp', {
       });
 
       // Inbound messages
-      sock.ev.on('messages.upsert', async ({ messages }) => {
+      sock.ev.on('messages.upsert', async ({ messages, type }) => {
         for (const msg of messages) {
           try {
             if (!msg.message) continue;
@@ -993,14 +1021,26 @@ registerChannelAdapter('whatsapp', {
 
             // Check if this reply answers a pending question via slash command
             const voterName = msg.pushName || sender.split('@')[0];
-            const answering = answerPendingQuestion(
-              pendingQuestions,
-              chatJid,
-              content,
-              sender,
-              (...args) => setupConfig.onAction(...args),
-              (option) => sendRawMessage(chatJid, `${option.selectedLabel} by ${voterName}`),
-            );
+            const answer = (questions: Map<string, PendingQuestion>, key: string) =>
+              answerPendingQuestion(
+                questions,
+                key,
+                content,
+                sender,
+                (...args) => setupConfig.onAction(...args),
+                (option) => sendRawMessage(chatJid, `${option.selectedLabel} by ${voterName}`),
+              );
+            // Once overtaken, and while a question with a code is open in the chat, a question takes only a
+            // reply WhatsApp held while we were offline ('append'): a live one may lack the code by mistake.
+            const mistakable =
+              type !== 'append' &&
+              pendingQuestions.get(chatJid)?.overtaken &&
+              [...queuedQuestions.keys()].some((key) => key.startsWith(`${chatJid} `));
+            // Only the end of the text: on a long run of digits the search would block the host.
+            const code = /\d+$/.exec(content.trim().slice(-9))?.[0];
+            const answering =
+              answer(queuedQuestions, `${chatJid} ${code}`) ??
+              (mistakable ? undefined : answer(pendingQuestions, chatJid));
             if (answering) {
               // Not awaited: the host may take its time, and the rest of this batch
               // (after a reconnect, every chat's buffered messages) must not wait.
@@ -1113,16 +1153,16 @@ registerChannelAdapter('whatsapp', {
           }
           const options: NormalizedOption[] = normalizeOptions(content.options as never);
 
-          const optionLines = options.map((o) => `  ${optionToCommand(o.label)}`).join('\n');
-          const text = `*${title}*\n\n${question}\n\nReply with:\n${optionLines}`;
-          const msgId = await sendRawMessage(platformId, text);
-          if (msgId) {
-            pendingQuestions.set(platformId, { questionId, options });
-            if (pendingQuestions.size > PENDING_QUESTIONS_MAX) {
-              const oldest = pendingQuestions.keys().next().value!;
-              pendingQuestions.delete(oldest);
-            }
-          }
+          const card = (choices: NormalizedOption[]): string => {
+            const optionLines = choices.map((o) => `  ${optionToCommand(o.label)}`).join('\n');
+            return `*${title}*\n\n${question}\n\nReply with:\n${optionLines}`;
+          };
+          lastCode += 11;
+          const code = String(lastCode);
+          const coded = options.map((o) => ({ ...o, label: `${o.label} ${code}` }));
+          const ifQueued = { questionId, options: coded, code, text: card(coded) };
+          const msgId = await sendRawMessage(platformId, card(options), undefined, ifQueued);
+          if (msgId) rememberQuestion(pendingQuestions, platformId, { questionId, options });
           return msgId;
         }
 
