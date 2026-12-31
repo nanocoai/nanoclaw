@@ -220,7 +220,10 @@ describe('a send that fails', () => {
   });
   afterEach(() => adapter.teardown());
 
+  /** Closes a socket that had been up for a minute, so the reconnect is immediate. */
   function drop() {
+    const later = Date.now() + 60_000;
+    vi.spyOn(Date, 'now').mockImplementation(() => later);
     const close = fixture.handlers.get('connection.update')!;
     fixture.handlers.clear();
     close({ connection: 'close' });

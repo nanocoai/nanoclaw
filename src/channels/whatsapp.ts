@@ -105,6 +105,9 @@ const GROUP_SYNC_INTERVAL_MS = 24 * 60 * 60 * 1000; // 24h
 const GROUP_METADATA_CACHE_TTL_MS = 60_000; // 1 min for outbound sends
 const SENT_MESSAGE_CACHE_MAX = 256;
 const RECONNECT_DELAY_MS = 5000;
+const RECONNECT_MAX_DELAY_MS = 60_000;
+/** A socket that lasted this long was healthy, so the next reconnect starts without a delay. */
+const RECONNECT_STABLE_MS = 60_000;
 /** Baileys' status for a send on a closed socket, thrown before the message is written. */
 const CONNECTION_CLOSED = 428;
 /** WhatsApp's answer when it refuses the key fetch that comes before a send. */
@@ -481,6 +484,8 @@ registerChannelAdapter('whatsapp', {
     let sock: WASocket;
     let connected = false;
     let shuttingDown = false;
+    let reconnectTimer: ReturnType<typeof setTimeout> | undefined;
+    let reconnectAttempts = 0;
     let setupConfig: ChannelSetup;
 
     // LID → phone JID mapping (WhatsApp's new ID system)
@@ -758,11 +763,36 @@ registerChannelAdapter('whatsapp', {
 
     // --- Socket creation ---
 
+    /**
+     * Reconnect at once, then after 5s, 10s, 20s, 40s and every 60s, until it works.
+     * One timer at a time. `reconnectAttempts` is reset by how long a socket lasted,
+     * not by it opening: in a session conflict (440) each socket opens, then is closed.
+     */
+    function scheduleReconnect(): void {
+      if (shuttingDown || reconnectTimer) return;
+      const connect = () => {
+        reconnectTimer = undefined;
+        connectSocket().catch((err) => {
+          log.error('Failed to reconnect', { err });
+          scheduleReconnect();
+        });
+      };
+      const attempt = reconnectAttempts++;
+      const delayMs = attempt === 0 ? 0 : Math.min(RECONNECT_DELAY_MS * 2 ** (attempt - 1), RECONNECT_MAX_DELAY_MS);
+      log.info('Reconnecting...', { delayMs, attempt: attempt + 1 });
+      if (delayMs === 0) connect();
+      else reconnectTimer = setTimeout(connect, delayMs);
+    }
+
     async function connectSocket(): Promise<void> {
       const { state, saveCreds } = await useMultiFileAuthState(authDir);
 
       const version = await resolveWaWebVersion();
 
+      // Teardown ran while we were waiting: a socket opened now would never be closed.
+      if (shuttingDown) return;
+
+      const socketStartedAt = Date.now();
       sock = makeWASocket({
         version,
         auth: {
@@ -834,15 +864,8 @@ registerChannelAdapter('whatsapp', {
           log.info('WhatsApp connection closed', { reason, shouldReconnect, shuttingDown });
 
           if (shouldReconnect) {
-            log.info('Reconnecting...');
-            connectSocket().catch((err) => {
-              log.error('Failed to reconnect, retrying in 5s', { err });
-              setTimeout(() => {
-                connectSocket().catch((err2) => {
-                  log.error('Reconnection retry failed', { err: err2 });
-                });
-              }, RECONNECT_DELAY_MS);
-            });
+            if (Date.now() - socketStartedAt >= RECONNECT_STABLE_MS) reconnectAttempts = 0;
+            scheduleReconnect();
           } else if (reason === DisconnectReason.loggedOut) {
             // Server-side logout (account unlinked, 401, etc.). Clear auth so
             // the next start prompts for a fresh pair — stale creds would
@@ -1199,6 +1222,8 @@ registerChannelAdapter('whatsapp', {
       async teardown() {
         shuttingDown = true;
         connected = false;
+        clearTimeout(reconnectTimer);
+        reconnectTimer = undefined;
         sock?.end(undefined);
         log.info('WhatsApp adapter shut down');
       },
