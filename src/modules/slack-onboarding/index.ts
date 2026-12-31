@@ -23,7 +23,7 @@
  */
 import { setSuggestedPrompts, setThreadTitle } from '../../channels/channel-registry.js';
 import { setAgentDmOpenedHandler } from '../../channels/chat-sdk-bridge.js';
-import { getMessagingGroupByPlatform } from '../../db/messaging-groups.js';
+import { getMessagingGroupAgents, getMessagingGroupByPlatform } from '../../db/messaging-groups.js';
 import { getActiveSessions } from '../../db/sessions.js';
 import { registerPostDeliveryHook } from '../../delivery.js';
 import { log } from '../../log.js';
@@ -91,15 +91,19 @@ async function pinWelcomePrompts(instanceKey: string, platformId: string, mgId: 
 // (Re)assert or retire the onboarding prompts when the user OPENS the agent
 // DM — prompt sets made before the DM was ever opened may not render
 // (live-hit), and stale get-started buttons should retire once a real
-// conversation exists.
-setAgentDmOpenedHandler(async ({ channelId }) => {
+// conversation exists. Slack sends this on every open, and a shared session
+// never counts as a conversation, so a DM with one gets no re-assert: the
+// prompts would come back forever.
+setAgentDmOpenedHandler(async ({ instance, channelId }) => {
   const platformId = `slack:${channelId}`;
-  const mg = await getMessagingGroupByPlatform('slack', platformId);
+  const mg = await getMessagingGroupByPlatform('slack', platformId, instance);
   if (!mg || mg.is_group !== 0) return;
   if (await dmHasConversation(mg.id)) {
     clearWelcomePrompts(mg.instance ?? mg.channel_type, platformId);
     return;
   }
+  const wirings = await getMessagingGroupAgents(mg.id);
+  if (wirings.length === 0 || wirings.some((w) => w.session_mode !== 'per-thread')) return;
   void pinWelcomePrompts(mg.instance ?? mg.channel_type, platformId, mg.id)
     .then(() => log.info('Welcome prompts re-asserted on DM open', { platformId }))
     .catch(() => {});
