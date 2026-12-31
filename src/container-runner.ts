@@ -1227,7 +1227,12 @@ export async function honorPendingStopIntents(
       // The kill never completed — the container outlived the host that
       // ordered it. Re-issue the kill with the respawn re-armed.
       log.info('Re-issuing interrupted restart', { sessionId: session.id });
-      killContainer(session.id, 'restart-intent-recovery', () => void respawn());
+      killContainer(session.id, 'restart-intent-recovery', () => {
+        respawn().catch((err: unknown) => {
+          // The intent stays: the next sweep retries a deferred one, the next host start any other.
+          log.warn('Interrupted restart: respawn failed', { sessionId: session.id, err });
+        });
+      });
     } else {
       await respawn();
     }

@@ -558,6 +558,29 @@ describe('fail-closed adoption', () => {
       await expectRestarted(controls, wake);
     });
 
+    it('is tried again when the session cannot be read after the stop', async () => {
+      const controls = await deferAdoption();
+      const sessions = await import('./db/sessions.js');
+      const unhandled = vi.fn();
+      process.on('unhandledRejection', unhandled);
+      vi.spyOn(controls.handle, 'stop').mockImplementationOnce(async () => {
+        vi.spyOn(sessions, 'getSession').mockRejectedValueOnce(new Error('store down'));
+        controls.fireTerminal();
+      });
+      const wake = wakeSpy();
+      await retryPendingAdoptions(wake);
+      await vi.waitFor(() => expect(isContainerRunning('sess-1')).toBe(false));
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      process.off('unhandledRejection', unhandled);
+      expect(unhandled).not.toHaveBeenCalled();
+      expect(wake).not.toHaveBeenCalled();
+      expect(await intent()).toBe('respawn_after_stop');
+      await retryPendingAdoptions(wake);
+      expect(wake).toHaveBeenCalledTimes(1);
+      expect(await intent()).toBeNull();
+      expect(controls.stopped).toEqual(['restart-intent-recovery']);
+    });
+
     it('wakes nothing when the session was closed while its container stopped', async () => {
       const controls = await deferAdoption();
       vi.spyOn(controls.handle, 'stop').mockImplementation(async () => {
