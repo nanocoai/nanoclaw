@@ -374,9 +374,9 @@ async function retryPendingAdoption(
   const findRunning = async (listing: Promise<SupervisedSnapshot[]>) =>
     (await listing).find(({ handle, phase }) => handle.key.sessionId === sessionId && phase === 'running');
   let listed = await findRunning(passListing?.() ?? driver.listSessions(INSTALL_SLUG));
-  // It may have ended since that listing. status() proves nothing: it also reads "stopped" on
-  // a runtime error, and "failed" when only an auxiliary has died. A fresh listing decides.
-  if (passListing && listed && (await listed.handle.status()).phase !== 'running') {
+  // It may have started or ended since that listing. status() proves nothing: it also reads "stopped"
+  // on a runtime error, and "failed" when only an auxiliary has died. A fresh listing decides.
+  if (passListing && (!listed || (await listed.handle.status()).phase !== 'running')) {
     listed = await findRunning(driver.listSessions(INSTALL_SLUG));
   }
   const snapshot = listed;

@@ -658,6 +658,27 @@ describe('fail-closed adoption', () => {
       expect(hasHostRuntime('sess-2')).toBe(false);
     });
 
+    it('does not forget a container that a live peer started since the listing', async () => {
+      await deferTwo();
+      await registerHostInstance({
+        instanceId: 'peer',
+        installId: 'test-install',
+        now: now(),
+        leaseExpiresAt: new Date(Date.now() + 60_000).toISOString(),
+      });
+      await tryClaimSession({ sessionId: 'sess-2', instanceId: 'peer', expectedIncarnation: 0, now: now() });
+      const started = snapshots[1];
+      snapshots[1] = { ...started, phase: 'ready' } as unknown as SupervisedSnapshot;
+      vi.spyOn(snapshots[0].handle, 'status').mockImplementation(async () => {
+        snapshots[1] = started;
+        return { phase: 'running' };
+      });
+      await retryPendingAdoptions();
+      expect(isContainerRunning('sess-1')).toBe(true);
+      expect(isContainerRunning('sess-2')).toBe(false);
+      expect(hasHostRuntime('sess-2')).toBe(true);
+    });
+
     it('keeps a container whose fresh listing fails for the next sweep', async () => {
       const [, second] = await deferTwo();
       vi.spyOn(second.handle, 'status').mockImplementationOnce(async () => {
