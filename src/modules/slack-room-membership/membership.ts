@@ -69,6 +69,7 @@ import type { MessagingGroup } from '../../types.js';
 import { requestChannelApproval } from '../permissions/channel-approval.js';
 import { getOwners } from '../permissions/db/user-roles.js';
 import { declineAndNotify } from '../permissions/sender-approval.js';
+import { resolveSender } from '../permissions/sender-identity.js';
 import { appendToEnvList, readEnvValue } from './env-file.js';
 
 /** Structural mirror of the bridge's MembershipEvent (generic membership
@@ -203,7 +204,11 @@ function synthesizeJoinEvent(event: MembershipEvent, platformId: string): Inboun
           ? `<@${inviter}> invited the bot to this channel. Introduce yourself briefly and say what you can help with.`
           : 'The bot was added to this channel. Introduce yourself briefly and say what you can help with.',
         sender: inviter ? `<@${inviter}>` : 'system',
-        ...(inviter ? { senderId: inviter, senderName: `<@${inviter}> (invited the bot)` } : {}),
+        // Without an inviter the greeting still needs a sender id: the
+        // resolver never reads `sender` on Slack, and the replay of a message
+        // with no sender is dropped. 'system' resolves to slack:system, the
+        // user this event has always been routed as.
+        ...(inviter ? { senderId: inviter, senderName: `<@${inviter}> (invited the bot)` } : { senderId: 'system' }),
       }),
     },
   };
@@ -628,8 +633,8 @@ async function declineChannelInvite(args: {
   return 'handled';
 }
 
-/** Sender identity off an inbound payload — top-level senderId/sender (v1,
- *  synthesized events) or the chat-sdk bridge's nested author.userId. */
+/** Sender identity off an inbound payload. The user id follows the host
+ *  resolver (../permissions/sender-identity.ts): a platform id, never a name. */
 function senderFromEvent(event: InboundEvent): { userId: string | null; name: string | null } {
   try {
     const parsed = JSON.parse(event.message.content) as Record<string, unknown>;
@@ -637,16 +642,11 @@ function senderFromEvent(event: InboundEvent): { userId: string | null; name: st
       typeof parsed.author === 'object' && parsed.author !== null
         ? (parsed.author as Record<string, unknown>)
         : undefined;
-    const raw =
-      (typeof parsed.senderId === 'string' ? parsed.senderId : undefined) ??
-      (typeof parsed.sender === 'string' ? parsed.sender : undefined) ??
-      (typeof author?.userId === 'string' ? (author.userId as string) : undefined);
     const name =
       (typeof parsed.senderName === 'string' ? parsed.senderName : undefined) ??
       (typeof author?.fullName === 'string' ? (author.fullName as string) : undefined) ??
       null;
-    if (!raw) return { userId: null, name };
-    return { userId: raw.includes(':') ? raw : `slack:${raw}`, name };
+    return { userId: resolveSender(event)?.userId ?? null, name };
   } catch {
     return { userId: null, name: null };
   }

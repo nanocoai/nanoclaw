@@ -33,6 +33,7 @@ import { getDb } from '../../db/connection.js';
 import { registerResponseHandler, type ResponseOutcome, type ResponsePayload } from '../../response-registry.js';
 import { getDeliveryAdapter } from '../../delivery.js';
 import { log } from '../../log.js';
+import { namespacedUserId } from '../../platform-id.js';
 import type { MessagingGroup, MessagingGroupAgent } from '../../types.js';
 import { guard } from '../../guard/index.js';
 import { channelsRegister, sendersAdmit } from './guard.js';
@@ -60,6 +61,7 @@ import { deletePendingSenderApproval, getPendingSenderApproval } from './db/pend
 import { hasAdminPrivilege } from './db/user-roles.js';
 import { getUser, upsertUser } from './db/users.js';
 import { declineAndNotify, requestSenderApproval } from './sender-approval.js';
+import { isOutdatedWhatsAppMessage, resolveSender } from './sender-identity.js';
 import { ensureUserDm } from './user-dm.js';
 
 // ── Free-text name input state ──
@@ -82,38 +84,40 @@ const awaitingNameInput = new Map<string, PendingNameInput>();
 // Keyed by messaging group, in memory alongside the delivery receipts.
 const agentCards = new Map<string, { retired: Set<string>; sending: boolean; blocked?: string }>();
 
+let warnedOutdatedWhatsApp = false;
+
+/**
+ * An old WhatsApp adapter sends the JID only in `sender`, which the resolver
+ * does not read, so its senders are treated as unknown. Say so once per run.
+ */
+function warnIfOutdatedWhatsApp(event: InboundEvent): void {
+  if (warnedOutdatedWhatsApp || !isOutdatedWhatsAppMessage(event)) return;
+  warnedOutdatedWhatsApp = true;
+  log.warn(
+    'WhatsApp adapter is out of date: its messages carry no senderId, so every WhatsApp sender is treated as unknown. Run /update-nanoclaw or re-run /add-whatsapp.',
+    { channelType: event.channelType },
+  );
+}
+
+/** Test hook: let the next outdated WhatsApp message warn again. */
+export function resetOutdatedWhatsAppWarningForTest(): void {
+  warnedOutdatedWhatsApp = false;
+}
+
 async function extractAndUpsertUser(event: InboundEvent): Promise<string | null> {
-  let content: Record<string, unknown>;
-  try {
-    content = JSON.parse(event.message.content) as Record<string, unknown>;
-  } catch {
+  // The rule for which user a message is from lives in ./sender-identity.ts.
+  const sender = resolveSender(event);
+  if (!sender) {
+    warnIfOutdatedWhatsApp(event);
     return null;
   }
 
-  // chat-sdk-bridge serializes author info as a nested `author.userId` and
-  // does NOT populate top-level `senderId`. Older adapters (v1, native) put
-  // `senderId` or `sender` directly at the top level. Check all three.
-  const senderIdField = typeof content.senderId === 'string' ? content.senderId : undefined;
-  const senderField = typeof content.sender === 'string' ? content.sender : undefined;
-  const author =
-    typeof content.author === 'object' && content.author !== null
-      ? (content.author as Record<string, unknown>)
-      : undefined;
-  const authorUserId = typeof author?.userId === 'string' ? (author.userId as string) : undefined;
-  const senderName =
-    (typeof content.senderName === 'string' ? content.senderName : undefined) ??
-    (typeof author?.fullName === 'string' ? (author.fullName as string) : undefined) ??
-    (typeof author?.userName === 'string' ? (author.userName as string) : undefined);
-
-  const rawHandle = senderIdField ?? senderField ?? authorUserId;
-  if (!rawHandle) return null;
-
-  const userId = rawHandle.includes(':') ? rawHandle : `${event.channelType}:${rawHandle}`;
+  const { userId } = sender;
   if (!(await getUser(userId))) {
     await upsertUser({
       id: userId,
       kind: event.channelType,
-      display_name: senderName ?? null,
+      display_name: sender.displayName,
       created_at: new Date().toISOString(),
     });
   }
@@ -284,15 +288,9 @@ async function handleSenderApprovalResponse(payload: ResponsePayload): Promise<R
   const row = await getPendingSenderApproval(payload.questionId);
   if (!row) return false;
 
-  // payload.userId is the raw platform userId (e.g. "6037840640"); namespace it
-  // with the channel type so it matches users(id) format. Some platforms
-  // (e.g. Teams "29:xxx") already include a colon — mirror resolveOrCreateUser
-  // logic and only prefix when the raw id has no colon.
-  const clickerId = payload.userId
-    ? payload.userId.includes(':')
-      ? payload.userId
-      : `${payload.channelType}:${payload.userId}`
-    : null;
+  // payload.userId is the raw platform userId (e.g. "6037840640" or Teams
+  // "29:xxx"); namespace it with the channel type so it matches users(id).
+  const clickerId = payload.userId ? namespacedUserId(payload.channelType, payload.userId) : null;
   const isAuthorized =
     clickerId !== null &&
     (clickerId === row.approver_user_id || (await hasAdminPrivilege(clickerId, row.agent_group_id)));
@@ -306,6 +304,30 @@ async function handleSenderApprovalResponse(payload: ResponsePayload): Promise<R
   }
   const approverId = clickerId;
   const approved = payload.value === 'approve';
+
+  // An approval grants membership to row.sender_identity and then replays the
+  // stored message. Both must name the same user: a row stored under an older
+  // sender rule may hold an id the message no longer resolves to, and granting
+  // it would admit an id that is not the sender. Check before claiming.
+  let event: InboundEvent | null = null;
+  if (approved) {
+    try {
+      event = JSON.parse(row.original_message) as InboundEvent;
+    } catch {
+      event = null;
+    }
+    const resolvedId = event ? (resolveSender(event)?.userId ?? null) : null;
+    if (resolvedId !== row.sender_identity) {
+      if (!(await deletePendingSenderApproval(row.id))) return 'ignored';
+      log.warn('Unknown-sender approval closed — stored message no longer resolves to the held sender', {
+        approvalId: row.id,
+        senderIdentity: row.sender_identity,
+        resolvedId,
+        agentGroupId: row.agent_group_id,
+      });
+      return 'closed';
+    }
+  }
 
   // Deleting the row claims the decision: of two responses, only one proceeds.
   // One transaction with the member insert, so a failed insert keeps the request.
@@ -336,8 +358,7 @@ async function handleSenderApprovalResponse(payload: ResponsePayload): Promise<R
     });
 
     try {
-      const event = JSON.parse(row.original_message) as InboundEvent;
-      await routeInbound(event);
+      await routeInbound(event!);
     } catch (err) {
       log.error('Failed to replay message after sender approval', { approvalId: row.id, err });
     }
@@ -572,11 +593,7 @@ async function handleChannelApprovalResponse(payload: ResponsePayload): Promise<
 
   // Click authorization is the guard's channels.register decision (./guard.ts):
   // the delivered approver, or an admin of the pending row's anchor agent group.
-  const clickerId = payload.userId
-    ? payload.userId.includes(':')
-      ? payload.userId
-      : `${payload.channelType}:${payload.userId}`
-    : null;
+  const clickerId = payload.userId ? namespacedUserId(payload.channelType, payload.userId) : null;
   const decision = await guard(channelsRegister, {
     actor: { kind: 'human', userId: clickerId ?? '' },
     payload: { questionId: payload.questionId },

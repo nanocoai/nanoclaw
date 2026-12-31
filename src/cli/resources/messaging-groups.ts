@@ -313,7 +313,7 @@ registerResource({
       access: 'approval',
       description:
         'Inject a message into a messaging group as if a sender posted it, waking the wired agent — used to send a welcome on first wire. Use --channel-type, --platform-id, --text, optionally --instance, --sender-id, --sender.',
-      handler: async (args) => {
+      handler: async (args, ctx) => {
         const channelType = args.channel_type as string;
         const platformId = args.platform_id as string;
         const text = args.text as string;
@@ -343,6 +343,10 @@ registerResource({
               senderId: (args.sender_id as string) ?? 'cli:local',
             }),
           },
+          // Only the operator's own ncl may name a sender of another channel.
+          // An agent's send (global scope, after approval) resolves its
+          // --sender-id under the normal rule: namespaced with this channel.
+          ...(ctx.caller === 'host' ? { hostOrigin: true as const } : {}),
         });
         return { sent: { channel_type: channelType, platform_id: platformId } };
       },

@@ -229,6 +229,7 @@ import {
 } from '../../db/messaging-groups.js';
 import { createSession } from '../../db/sessions.js';
 import { grantRole } from '../permissions/db/user-roles.js';
+import { resolveSender } from '../permissions/sender-identity.js';
 import type { InboundEvent } from '../../channels/adapter.js';
 import type { MessagingGroup, MessagingGroupAgent, Session } from '../../types.js';
 import {
@@ -365,6 +366,14 @@ describe('own-bot join — adopt flow (case 1)', () => {
     const content = JSON.parse(input.event.message.content) as Record<string, unknown>;
     expect(content.text).toContain(`<@${OPERATOR}> invited the bot`);
     expect(content.senderId).toBe(OPERATOR);
+  });
+
+  it('a join with no inviter keeps a sender the resolver accepts (slack:system)', async () => {
+    await handle(joinEvent());
+
+    expect(mockRequestChannelApproval).toHaveBeenCalledTimes(1);
+    const input = mockRequestChannelApproval.mock.calls[0]![0] as { event: InboundEvent };
+    expect(resolveSender(input.event)?.userId).toBe('slack:system');
   });
 
   it.each([

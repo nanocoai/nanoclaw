@@ -98,9 +98,8 @@ export interface CommandInfo {
  * The extracted `senderId` uses the namespaced user-id form
  * `<channel_type>:<raw>` (see src/cli/resources/users.ts). chat-sdk-bridge
  * serializes `author.userId` as a raw platform id with no prefix, so we
- * prefix it here. If the id already contains a `:` we assume it's
- * pre-namespaced (non-chat-sdk adapters that populate `senderId` directly)
- * and leave it alone.
+ * prefix it here. An id that already starts with its own channel's prefix
+ * (native adapters that populate `senderId` directly) is left alone.
  */
 export function categorizeMessage(msg: MessageInRow, providerName: string): CommandInfo {
   const text = commandText(msg.content);
@@ -153,13 +152,17 @@ export function isRunnerCommand(msg: MessageInRow, providerName: string): boolea
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 function extractSenderId(msg: MessageInRow, content: any): string | null {
-  const raw: string | null = content?.senderId || content?.author?.userId || null;
+  // Mirrors the host resolver (src/modules/permissions/sender-identity.ts):
+  // a display name is never an id, and only the message's own channel prefix
+  // counts as a prefix (Teams ids are natively "29:..."). The host's
+  // operator-origin exception is not visible here; this id is informational.
+  const raw: string | null =
+    (typeof content?.senderId === 'string' && content.senderId) ||
+    (typeof content?.author?.userId === 'string' && content.author.userId) ||
+    null;
   if (!raw) return null;
-  // Already namespaced (e.g. "telegram:123") — use as-is.
-  if (raw.includes(':')) return raw;
-  // Raw platform id from chat-sdk serialization — prefix with channel type.
   if (!msg.channel_type) return raw;
-  return `${msg.channel_type}:${raw}`;
+  return raw.startsWith(`${msg.channel_type}:`) ? raw : `${msg.channel_type}:${raw}`;
 }
 
 /**
