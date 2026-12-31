@@ -453,8 +453,10 @@ async function retryPendingAdoption(sessionId: string): Promise<boolean> {
     await runtime.finishedPromise;
     return false;
   }
-  await markContainerRunning(session.id);
+  // Before the write below: if that fails the container is still adopted, and no
+  // later sweep would come back to it while it runs.
   pendingAdoptions.delete(session.id);
+  await markContainerRunning(session.id);
   log.info('Adopted surviving container on retry', { sessionId: session.id });
   return true;
 }
@@ -1214,7 +1216,9 @@ export async function honorPendingStopIntents(
       await shadowWrite('stop-intent-clear', () => setStopIntent(session.id, null, new Date().toISOString()));
     };
     const respawn = async (): Promise<void> => {
-      if (await wake(session)) await settle();
+      // The kill took time: the session may have been closed meanwhile.
+      const current = await getSession(session.id);
+      if (current?.status !== 'active' || (await wake(current))) await settle();
     };
     if (running && !running.adopted) {
       // Its old container went and a wake has replaced it since: already restarted.

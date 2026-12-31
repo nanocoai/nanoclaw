@@ -549,6 +549,27 @@ describe('fail-closed adoption', () => {
       await vi.waitFor(() => expect(wake).toHaveBeenCalledTimes(1));
     });
 
+    it('runs when recording the adoption failed', async () => {
+      const controls = await deferAdoption();
+      const sessions = await import('./db/sessions.js');
+      vi.spyOn(sessions, 'updateSession').mockRejectedValueOnce(new Error('store down'));
+      const wake = wakeSpy();
+      await retryPendingAdoptions(wake);
+      await expectRestarted(controls, wake);
+    });
+
+    it('wakes nothing when the session was closed while its container stopped', async () => {
+      const controls = await deferAdoption();
+      vi.spyOn(controls.handle, 'stop').mockImplementation(async () => {
+        await updateSession('sess-1', { status: 'closed' });
+        controls.fireTerminal();
+      });
+      const wake = wakeSpy();
+      await retryPendingAdoptions(wake);
+      await vi.waitFor(async () => expect(await intent()).toBeNull());
+      expect(wake).not.toHaveBeenCalled();
+    });
+
     it('does not bring along an intent startup never skipped', async () => {
       await seedSession('sess-2');
       const coordination = await import('./db/coordination.js');
