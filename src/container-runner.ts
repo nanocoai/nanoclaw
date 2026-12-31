@@ -359,20 +359,29 @@ export function _resetAdoptionRetryStateForTesting(): void {
 
 /**
  * Retry the claim-fenced adoption of a container startup could not claim (see
- * `pendingAdoptions`). Re-lists from the driver (fresher truth than any cached handle):
+ * `pendingAdoptions`). Re-lists from the driver (fresher truth than any cached handle),
+ * or uses the one listing of a sweep pass (`passListing`):
  * container gone → false, a fresh spawn is correct; claim lost to a live
  * host → throws, no spawn either; store still down → throws, wake retries.
  * Otherwise it follows startup adoption: a closed or deleted session's
  * container, or one the gateway cannot adopt, is stopped.
  */
-async function retryPendingAdoption(sessionId: string): Promise<boolean> {
+async function retryPendingAdoption(
+  sessionId: string,
+  passListing?: () => Promise<SupervisedSnapshot[]>,
+): Promise<boolean> {
   const driver = getSessionDriver();
-  const snapshots = await driver.listSessions(INSTALL_SLUG);
+  const snapshots = await (passListing?.() ?? driver.listSessions(INSTALL_SLUG));
   const snapshot = snapshots.find(({ handle, phase }) => handle.key.sessionId === sessionId && phase === 'running');
   if (!snapshot) {
     pendingAdoptions.delete(sessionId);
     pendingStops.delete(sessionId);
     return false;
+  }
+  // It may have ended since that listing. status() reads "stopped" on any runtime
+  // error, so this proves nothing: the entry stays, and a fresh listing decides.
+  if (passListing && (await snapshot.handle.status()).phase !== 'running') {
+    throw new Error(`session ${sessionId}: container no longer reads as running — checking again`);
   }
   // Throws while the stop keeps failing, so neither path spawns beside it.
   const stopUnadopted = async (reason: string): Promise<void> => {
@@ -1140,9 +1149,14 @@ export async function stopOrphanedSessions(): Promise<number> {
  * a restart that waited for the adoption (see `deferredStopIntents`).
  */
 export async function retryPendingAdoptions(wake?: (session: Session) => Promise<boolean>): Promise<void> {
+  // One listing for the whole pass: each blocks the host for a runtime call per container.
+  let listing: Promise<SupervisedSnapshot[]> | undefined;
+  const listOnce = () => (listing ??= getSessionDriver().listSessions(INSTALL_SLUG));
   for (const sessionId of [...pendingAdoptions]) {
+    // Settled by a wake during this pass: the listing may show a container that is gone since.
+    if (!pendingAdoptions.has(sessionId)) continue;
     if (activeContainers.has(sessionId) || wakePromises.has(sessionId)) continue;
-    const retry = retryPendingAdoption(sessionId)
+    const retry = retryPendingAdoption(sessionId, listOnce)
       .then(
         () => true,
         (err: unknown) => {

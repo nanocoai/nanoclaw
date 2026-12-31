@@ -110,6 +110,7 @@ describe('storage of a container that survived a host crash', () => {
         key: { installSlug: 'test-install', agentGroupId: AG, sessionId: SESS },
         name: 'container-survivor',
         stop: async () => callbacks.forEach((callback) => callback()),
+        status: async () => ({ phase: 'running' }),
         onTerminal: (callback: () => void) => callbacks.push(callback),
       } as unknown as SupervisedHandle,
     } as SupervisedSnapshot);
