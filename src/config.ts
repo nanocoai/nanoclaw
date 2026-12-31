@@ -23,6 +23,7 @@ const envConfig = readEnvFile([
   'WEBHOOK_HOST',
   'NANOCLAW_ABSOLUTE_CEILING_MS',
   'NANOCLAW_CLAIM_STUCK_MS',
+  'NANOCLAW_CHANNEL_SETUP_TIMEOUT_MS',
 ]);
 
 /**
@@ -117,6 +118,11 @@ export const EGRESS_NETWORK =
 export const ABSOLUTE_CEILING_MS_RAW =
   process.env.NANOCLAW_ABSOLUTE_CEILING_MS || envConfig.NANOCLAW_ABSOLUTE_CEILING_MS || '';
 export const CLAIM_STUCK_MS_RAW = process.env.NANOCLAW_CLAIM_STUCK_MS || envConfig.NANOCLAW_CLAIM_STUCK_MS || '';
+// Boot budget for one channel adapter's setup (see src/channels/channel-registry.ts).
+// Raw string: parsed and range-checked where consumed, so a bad value falls back
+// to the built-in default, not NaN.
+export const CHANNEL_SETUP_TIMEOUT_MS_RAW =
+  process.env.NANOCLAW_CHANNEL_SETUP_TIMEOUT_MS || envConfig.NANOCLAW_CHANNEL_SETUP_TIMEOUT_MS || '';
 
 // Resolve when the listener starts so a late process override still wins.
 export function getWebhookPort(): number {

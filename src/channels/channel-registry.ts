@@ -6,12 +6,70 @@
  */
 import type { ChannelAdapter, ChannelDefaults, ChannelRegistration, ChannelSetup, OutboundFile } from './adapter.js';
 import type { ChannelDeliveryAdapter } from '../delivery.js';
+import { CHANNEL_SETUP_TIMEOUT_MS_RAW } from '../config.js';
 import { log } from '../log.js';
 
 /** Adapter instance registry key shape: a webhook route segment and state-namespace key, so URL-safe only. */
 export const INSTANCE_KEY_RE = /^[A-Za-z0-9._-]+$/;
 
 const SETUP_RETRY_DELAYS_MS = [2000, 5000, 10000];
+
+// Per-adapter boot budget for setup(): one channel whose setup never settles
+// (e.g. an adapter that awaits a dead local daemon forever) must not hang the
+// whole host's boot — the adapter is logged and skipped, and the remaining
+// channels start. Override with NANOCLAW_CHANNEL_SETUP_TIMEOUT_MS (1 s .. 10
+// min); anything that is not a whole number of ms inside that range is refused
+// with a warning and the built-in default is used, matching the sweep-timer
+// overrides in src/reconcile-session.ts.
+const DEFAULT_SETUP_TIMEOUT_MS = 30_000;
+const MIN_SETUP_TIMEOUT_MS = 1_000;
+const MAX_SETUP_TIMEOUT_MS = 600_000;
+
+function resolveSetupTimeoutMs(raw: string): number {
+  if (raw === '') return DEFAULT_SETUP_TIMEOUT_MS;
+  const parsed = /^\d+$/.test(raw) ? Number(raw) : NaN;
+  if (Number.isNaN(parsed) || parsed < MIN_SETUP_TIMEOUT_MS || parsed > MAX_SETUP_TIMEOUT_MS) {
+    log.warn(
+      `Ignoring NANOCLAW_CHANNEL_SETUP_TIMEOUT_MS=${raw}: expected an integer between ${MIN_SETUP_TIMEOUT_MS} and ${MAX_SETUP_TIMEOUT_MS} ms; using ${DEFAULT_SETUP_TIMEOUT_MS}`,
+    );
+    return DEFAULT_SETUP_TIMEOUT_MS;
+  }
+  return parsed;
+}
+
+/** Resolved once at module load, like every other NANOCLAW_* setting. */
+export const CHANNEL_SETUP_TIMEOUT_MS = resolveSetupTimeoutMs(CHANNEL_SETUP_TIMEOUT_MS_RAW);
+
+/** Thrown when an adapter's setup() outlives the boot budget. The abandoned
+ *  setup promise cannot be cancelled — it keeps running in the background —
+ *  but the adapter is never registered, so the channel stays offline until the
+ *  next host restart. */
+export class ChannelSetupTimeoutError extends Error {
+  constructor(
+    readonly channel: string,
+    readonly timeoutMs: number,
+  ) {
+    super(
+      `Channel adapter '${channel}' setup did not finish within ${timeoutMs} ms — skipping it for this boot ` +
+        `(raise NANOCLAW_CHANNEL_SETUP_TIMEOUT_MS if this channel legitimately needs longer)`,
+    );
+    this.name = 'ChannelSetupTimeoutError';
+  }
+}
+
+/** Race one adapter's setup against the boot budget. The timer is unref'd so it
+ *  never delays a graceful shutdown, and is cleared as soon as the race
+ *  settles. Promise.race subscribes to both legs, so a late rejection of the
+ *  abandoned setup promise is absorbed there and never surfaces as an
+ *  unhandled rejection. */
+function withSetupTimeout<T>(channel: string, timeoutMs: number, work: Promise<T>): Promise<T> {
+  let timer: NodeJS.Timeout | undefined;
+  const budget = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new ChannelSetupTimeoutError(channel, timeoutMs)), timeoutMs);
+    timer.unref();
+  });
+  return Promise.race([work, budget]).finally(() => clearTimeout(timer));
+}
 
 /** Duck-type check — adapters that throw an Error with `name === 'NetworkError'`
  * (Chat SDK's `@chat-adapter/shared.NetworkError` and similar) get a retry on
@@ -264,6 +322,12 @@ export function getChannelContainerConfig(name: string): ChannelRegistration['co
 /**
  * Instantiate and set up all registered channel adapters.
  * Skips adapters that return null (missing credentials).
+ *
+ * Each adapter's setup() is bounded by the boot budget
+ * (NANOCLAW_CHANNEL_SETUP_TIMEOUT_MS, default 30 s): a setup that never
+ * settles is logged and skipped, so one dead channel daemon can never hang the
+ * host's boot. The budget applies per attempt, on top of the NetworkError
+ * retry delays below.
  */
 export async function initChannelAdapters(setupFn: (adapter: ChannelAdapter) => ChannelSetup): Promise<void> {
   hotStartSetupFn = setupFn;
@@ -283,7 +347,7 @@ export async function initChannelAdapters(setupFn: (adapter: ChannelAdapter) => 
       let attempt = 0;
       while (true) {
         try {
-          await adapter.setup(setup);
+          await withSetupTimeout(name, CHANNEL_SETUP_TIMEOUT_MS, adapter.setup(setup));
           break;
         } catch (err) {
           if (isNetworkError(err) && attempt < SETUP_RETRY_DELAYS_MS.length) {
@@ -351,7 +415,9 @@ export async function startChannelAdapter(key: string): Promise<'started' | 'alr
   let attempt = 0;
   while (true) {
     try {
-      await adapter.setup(setup);
+      // Same boot budget as initChannelAdapters: a hot-started adapter whose
+      // setup never settles must not hang its caller either.
+      await withSetupTimeout(key, CHANNEL_SETUP_TIMEOUT_MS, adapter.setup(setup));
       break;
     } catch (err) {
       if (isNetworkError(err) && attempt < SETUP_RETRY_DELAYS_MS.length) {
