@@ -1212,8 +1212,12 @@ export async function honorPendingStopIntents(
     // A start or a stop is under way: the next sweep sees how it ended.
     if (only && (wakePromises.has(session.id) || running?.stopReason)) continue;
     const settle = async (): Promise<void> => {
-      deferredStopIntents.delete(session.id); // A later intent is a new restart, not this one.
-      await shadowWrite('stop-intent-clear', () => setStopIntent(session.id, null, new Date().toISOString()));
+      await shadowWrite('stop-intent-clear', async () => {
+        await setStopIntent(session.id, null, new Date().toISOString());
+        // Only once it is cleared, so the next sweep retries a failed write. From here
+        // on, an intent for this session is a new restart, not this one.
+        deferredStopIntents.delete(session.id);
+      });
     };
     const respawn = async (): Promise<void> => {
       // The kill took time: the session may have been closed meanwhile.

@@ -196,6 +196,19 @@ describe('a restart skipped at startup', () => {
     expect(await intent()).toBeNull();
   });
 
+  it('is cleared by the next sweep when the first try fails, without another restart', async () => {
+    const { handle, stop } = fakeHandle('sess-1');
+    prepare.mockResolvedValue(handle);
+    expect(await wakeContainer(session('sess-1'))).toBe(true);
+    vi.spyOn(coordination, 'setStopIntent').mockRejectedValueOnce(new Error('store down'));
+    await retryPendingAdoptions();
+    expect(await intent()).toBe('respawn_after_stop');
+    await retryPendingAdoptions();
+    expect(await intent()).toBeNull();
+    expect(stop).not.toHaveBeenCalled();
+    expect(prepare).toHaveBeenCalledTimes(1);
+  });
+
   it('is kept until the fresh container has started, and carried out if it does not', async () => {
     let fail!: (err: Error) => void;
     const failing = fakeHandle('sess-1').handle;
