@@ -456,7 +456,6 @@ describe('fail-closed adoption', () => {
       await retryPendingAdoptions(wake);
       await expectRestarted(controls, wake);
 
-      await retryPendingAdoptions(wake);
       // Finished with: a later intent is a restart this host carries out itself.
       await setStopIntent('sess-1', 'respawn_after_stop', now());
       await retryPendingAdoptions(wake);
@@ -510,6 +509,44 @@ describe('fail-closed adoption', () => {
 
       await retryPendingAdoptions(wake);
       await expectRestarted(controls, wake);
+    });
+
+    it('is remembered when startup could not read the intents', async () => {
+      const coordination = await import('./db/coordination.js');
+      vi.spyOn(coordination, 'listSessionsWithStopIntent').mockRejectedValueOnce(new Error('store down'));
+      const controls = await deferAdoption();
+      const wake = wakeSpy();
+      await retryPendingAdoptions(wake);
+      await expectRestarted(controls, wake);
+    });
+
+    it('is forgotten when there turns out to be none', async () => {
+      await setStopIntent('sess-1', null, now());
+      const coordination = await import('./db/coordination.js');
+      vi.spyOn(coordination, 'listSessionsWithStopIntent').mockRejectedValueOnce(new Error('store down'));
+      const controls = await deferAdoption();
+      const wake = wakeSpy();
+      await retryPendingAdoptions(wake);
+      await setStopIntent('sess-1', 'respawn_after_stop', now());
+      await retryPendingAdoptions(wake);
+      expect(wake).not.toHaveBeenCalled();
+      expect(controls.stopped).toHaveLength(0);
+    });
+
+    it('is not started over while its container is still stopping', async () => {
+      const controls = await deferAdoption();
+      let stopped!: () => void;
+      const stop = vi
+        .spyOn(controls.handle, 'stop')
+        .mockReturnValue(new Promise<void>((resolve) => (stopped = resolve)));
+      const wake = wakeSpy();
+      await retryPendingAdoptions(wake);
+      await retryPendingAdoptions(wake);
+      expect(stop).toHaveBeenCalledTimes(1);
+      expect(wake).not.toHaveBeenCalled();
+      controls.fireTerminal();
+      stopped();
+      await vi.waitFor(() => expect(wake).toHaveBeenCalledTimes(1));
     });
 
     it('does not bring along an intent startup never skipped', async () => {

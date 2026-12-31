@@ -172,15 +172,20 @@ describe('a delete that lands mid-spawn', () => {
 });
 
 describe('a restart skipped at startup', () => {
-  it('does not kill the fresh container a wake has started since', async () => {
+  const intent = async () => (await coordination.getSessionClaim('sess-1'))?.stop_intent;
+
+  beforeEach(async () => {
     await ensureContainerConfig('ag-1');
     await coordination.setStopIntent('sess-1', 'respawn_after_stop', now());
     vi.spyOn(coordination, 'tryClaimSession').mockRejectedValueOnce(new Error('store down'));
     snapshots.push({ handle: fakeHandle('sess-1').handle, phase: 'running' } as SupervisedSnapshot);
     expect((await adoptRunningSessions()).adopted).toBe(0);
 
-    // The old container ends by itself, and a message starts a new one.
+    // The old container ends by itself.
     snapshots.length = 0;
+  });
+
+  it('does not kill the fresh container a wake has started since', async () => {
     const { handle, stop } = fakeHandle('sess-1');
     prepare.mockResolvedValue(handle);
     expect(await wakeContainer(session('sess-1'))).toBe(true);
@@ -188,6 +193,24 @@ describe('a restart skipped at startup', () => {
 
     expect(stop).not.toHaveBeenCalled();
     expect(prepare).toHaveBeenCalledTimes(1);
-    expect((await coordination.getSessionClaim('sess-1'))?.stop_intent).toBeNull();
+    expect(await intent()).toBeNull();
+  });
+
+  it('is kept until the fresh container has started, and carried out if it does not', async () => {
+    let fail!: (err: Error) => void;
+    const failing = fakeHandle('sess-1').handle;
+    const start = vi.spyOn(failing, 'start').mockReturnValue(new Promise((_resolve, reject) => (fail = reject)));
+    prepare.mockResolvedValue(failing);
+    const waking = wakeContainer(session('sess-1'));
+    await vi.waitFor(() => expect(start).toHaveBeenCalled());
+    await retryPendingAdoptions();
+    expect(await intent()).toBe('respawn_after_stop');
+
+    fail(new Error('no memory'));
+    expect(await waking).toBe(false);
+    prepare.mockResolvedValue(fakeHandle('sess-1').handle);
+    await retryPendingAdoptions();
+    expect(prepare).toHaveBeenCalledTimes(2);
+    expect(await intent()).toBeNull();
   });
 });

@@ -344,8 +344,8 @@ const pendingStops = new Map<string, string>();
 /**
  * Sessions whose durable restart (`respawn_after_stop`) startup skipped because
  * they were in `pendingAdoptions`. `retryPendingAdoptions` runs it once they
- * have left, each sweep until it succeeds; nothing else would before the next
- * host start. Only these: any other intent on record may be a restart this host
+ * have left, each sweep until it succeeds; otherwise it would wait for the next
+ * host start. Only these: most other intents on record are restarts this host
  * is carrying out right now.
  */
 const deferredStopIntents = new Set<string>();
@@ -1182,9 +1182,11 @@ export async function honorPendingStopIntents(
     intents = await listSessionsWithStopIntent();
   } catch (err) {
     log.warn('Failed to read pending stop intents', { err });
+    // Startup could not see which of these it skips: look again once they settle.
+    if (!only) for (const sessionId of pendingAdoptions) deferredStopIntents.add(sessionId);
     return;
   }
-  // Done: a completed restart clears its row, a failed one keeps it and is tried again.
+  // No intent (left): nothing more to do for these.
   for (const sessionId of only ?? []) {
     if (!intents.some((intent) => intent.session_id === sessionId)) deferredStopIntents.delete(sessionId);
   }
@@ -1204,16 +1206,19 @@ export async function honorPendingStopIntents(
       await shadowWrite('stop-intent-clear', () => setStopIntent(intent.session_id, null, new Date().toISOString()));
       continue;
     }
-    const respawn = async (): Promise<void> => {
-      const woke = await wake(session);
-      if (woke) {
-        await shadowWrite('stop-intent-clear', () => setStopIntent(session.id, null, new Date().toISOString()));
-      }
-    };
     const running = activeContainers.get(session.id);
+    // A start or a stop is under way: the next sweep sees how it ended.
+    if (only && (wakePromises.has(session.id) || running?.stopReason)) continue;
+    const settle = async (): Promise<void> => {
+      deferredStopIntents.delete(session.id); // A later intent is a new restart, not this one.
+      await shadowWrite('stop-intent-clear', () => setStopIntent(session.id, null, new Date().toISOString()));
+    };
+    const respawn = async (): Promise<void> => {
+      if (await wake(session)) await settle();
+    };
     if (running && !running.adopted) {
       // Its old container went and a wake has replaced it since: already restarted.
-      await shadowWrite('stop-intent-clear', () => setStopIntent(session.id, null, new Date().toISOString()));
+      await settle();
     } else if (running) {
       // The kill never completed — the container outlived the host that
       // ordered it. Re-issue the kill with the respawn re-armed.
