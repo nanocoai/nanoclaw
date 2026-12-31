@@ -39,6 +39,7 @@ import {
   createMessagingGroup,
   getPendingQuestion,
 } from './db/index.js';
+import { getActiveSessions, getSession } from './db/sessions.js';
 import { getDeliveredIds } from './mailbox/sqlite/session-db.js';
 import { inboundDbPath, outboundDbPath } from './mailbox/sqlite/paths.js';
 import { resolveSession, resolveTaskSession, withMailboxSession } from './session-manager.js';
@@ -58,6 +59,7 @@ import { createChatSdkBridge } from './channels/chat-sdk-bridge.js';
 import { createDestination } from './modules/agent-to-agent/db/agent-destinations.js';
 import { getAgentMailbox } from './mailbox/index.js';
 import { log } from './log.js';
+import { reconcileSession } from './reconcile-session.js';
 
 function openInboundDb(agentGroupId: string, sessionId: string): Database.Database {
   return new Database(inboundDbPath(agentGroupId, sessionId));
@@ -698,6 +700,31 @@ describe('deliverSessionMessages — permission check', () => {
     inDb.close();
     expect(delivered.has('out-broadcast')).toBe(true);
   });
+});
+
+it('retries a failed reply before closing a spent task session', async () => {
+  await seedAgentAndChannel();
+  await createDestination({
+    agent_group_id: 'ag-1',
+    local_name: 'test-chat',
+    target_type: 'channel',
+    target_id: 'mg-1',
+    created_at: now(),
+  });
+  const { session } = await resolveTaskSession('ag-1', 'task-reply');
+  insertOutbound('ag-1', session.id, 'task-reply');
+  const send = vi.fn().mockRejectedValueOnce(new Error('transport unavailable')).mockResolvedValue('sent');
+  setDeliveryAdapter({ deliver: send });
+
+  await deliverSessionMessages(session);
+  expect(send).toHaveBeenCalledTimes(1);
+  await reconcileSession(session.id);
+
+  await Promise.all((await getActiveSessions()).map(deliverSessionMessages));
+  expect(send).toHaveBeenCalledTimes(2);
+  expect(await withMailboxSession('ag-1', session.id, (mailbox) => mailbox.getDeliveredIds())).toContain('task-reply');
+  await reconcileSession(session.id);
+  expect((await getSession(session.id))?.status).toBe('closed');
 });
 
 describe('deliverSessionMessages — task_log rows (one-door task delivery)', () => {

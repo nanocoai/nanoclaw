@@ -223,7 +223,10 @@ async function maintainSessionMailbox(
 
   if (isTaskThread(session.thread_id)) {
     const liveTasks = mailbox.countLiveTasks();
-    if (shouldCloseTaskSession(session.thread_id, isContainerRunning(session.id), liveTasks)) {
+    if (
+      shouldCloseTaskSession(session.thread_id, isContainerRunning(session.id), liveTasks) &&
+      !mailbox.getDueMessages(mailbox.getDeliveredIds()).some((message) => message.kind === 'chat')
+    ) {
       await updateSession(session.id, { status: 'closed' });
       log.info('Closed spent task session', { sessionId: session.id, threadId: session.thread_id });
     }
