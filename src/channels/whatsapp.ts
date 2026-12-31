@@ -481,6 +481,8 @@ registerChannelAdapter('whatsapp', {
     let sock: WASocket;
     let connected = false;
     let shuttingDown = false;
+    // Logged out, or the reconnect failed twice: nothing opens a connection before a restart.
+    let gaveUp = false;
     let setupConfig: ChannelSetup;
 
     // LID → phone JID mapping (WhatsApp's new ID system)
@@ -741,8 +743,19 @@ registerChannelAdapter('whatsapp', {
     }
 
     /**
-     * Send a text, or queue it when the connection is down. Any other failure is
-     * thrown: the host records a normal return as delivered, and retries a throw.
+     * Nothing will flush the queue; only its first text may still get through. The host
+     * already counts them all as delivered, so the loss must show in the log.
+     */
+    function dropQueue(reason: string): void {
+      if (outgoingQueue.length === 0) return;
+      const chats = outgoingQueue.splice(0).map(({ jid }) => jid);
+      log.error('Queued WhatsApp messages may not have been sent', { reason, chats });
+    }
+
+    /**
+     * Send a text, or queue it when the connection is down and will be back. Any
+     * other failure is thrown: the host records a normal return as delivered, and
+     * retries a throw.
      */
     async function sendRawMessage(jid: string, text: string, mentions?: string[]): Promise<string | undefined> {
       const used = sock;
@@ -751,6 +764,9 @@ registerChannelAdapter('whatsapp', {
       } catch (err) {
         if (!isConnectionDown(err, used)) throw err;
       }
+      // With no reconnect to come the queue would lose it: the host can keep it, or mark it failed.
+      if (shuttingDown) throw new Error('WhatsApp adapter is shutting down');
+      if (gaveUp) throw new Error('WhatsApp is disconnected and will not reconnect before a restart');
       outgoingQueue.push({ jid, text, mentions });
       log.info('WA disconnected, message queued', { jid, queueSize: outgoingQueue.length });
       return undefined;
@@ -839,11 +855,15 @@ registerChannelAdapter('whatsapp', {
               log.error('Failed to reconnect, retrying in 5s', { err });
               setTimeout(() => {
                 connectSocket().catch((err2) => {
+                  gaveUp = true;
                   log.error('Reconnection retry failed', { err: err2 });
+                  dropQueue('reconnect failed');
                 });
               }, RECONNECT_DELAY_MS);
             });
           } else if (reason === DisconnectReason.loggedOut) {
+            gaveUp = true;
+            dropQueue('logged out');
             // Server-side logout (account unlinked, 401, etc.). Clear auth so
             // the next start prompts for a fresh pair — stale creds would
             // 401 again and risk WhatsApp's "can't link new devices now"
@@ -1199,6 +1219,7 @@ registerChannelAdapter('whatsapp', {
       async teardown() {
         shuttingDown = true;
         connected = false;
+        dropQueue('shutdown');
         sock?.end(undefined);
         log.info('WhatsApp adapter shut down');
       },

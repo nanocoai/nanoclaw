@@ -6,6 +6,7 @@ const fixture = vi.hoisted(() => ({
   handlers: new Map<string, (event: Record<string, unknown>) => unknown>(),
   send: vi.fn(async (_jid: string, _message: Record<string, unknown>): Promise<unknown> => ({ key: { id: 'sent' } })),
   flushDevices: vi.fn(),
+  failSockets: false,
   download: vi.fn(async () => Buffer.from('ogg')),
   writeFile: vi.fn(),
 }));
@@ -27,12 +28,16 @@ vi.mock('@whiskeysockets/baileys', () => ({
     groupFetchAllParticipating: async () => ({}),
     end: vi.fn(),
   }),
-  useMultiFileAuthState: async () => ({ state: { creds: { me: { id: 'bot' } }, keys: {} }, saveCreds: vi.fn() }),
+  useMultiFileAuthState: async () => {
+    if (fixture.failSockets) throw new Error('no connection');
+    return { state: { creds: { me: { id: 'bot' } }, keys: {} }, saveCreds: vi.fn() };
+  },
   makeCacheableSignalKeyStore: () => ({}),
   normalizeMessageContent: (message: unknown) => message,
   Browsers: { macOS: () => [] },
   DisconnectReason: { loggedOut: 401 },
 }));
+import { log } from '../log.js';
 import './whatsapp.js';
 
 afterEach(() => {
@@ -309,5 +314,78 @@ describe('a send that fails', () => {
     });
     connection('open');
     await vi.waitFor(() => expect(sentTexts()).toEqual(['hello', 'hello', 'next']));
+  });
+
+  describe('when nothing will reconnect', () => {
+    const logOut = () =>
+      fixture.handlers.get('connection.update')!({
+        connection: 'close',
+        lastDisconnect: { error: { output: { statusCode: 401 } } },
+      });
+    const logged = () => vi.spyOn(log, 'error').mockClear();
+
+    it.each([
+      ['a text', text],
+      ['the text of a message with a file', withFile],
+    ])('is thrown after a logout, for %s', async (_name, message) => {
+      logOut();
+      fixture.send.mockRejectedValue(closed());
+      await expect(adapter.deliver('a@s.whatsapp.net', null, message)).rejects.toThrow('will not reconnect');
+    });
+
+    it('is thrown when the logout cuts it off', async () => {
+      let fail!: (err: Error) => void;
+      fixture.send.mockReturnValueOnce(new Promise((_resolve, reject) => (fail = reject)));
+      const delivery = expect(adapter.deliver('a@s.whatsapp.net', null, text)).rejects.toThrow('will not reconnect');
+      logOut();
+      fail(closed());
+      await delivery;
+    });
+
+    it('is queued through one failed reconnect, and thrown after the second', async () => {
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      fixture.failSockets = true;
+      const errors = logged();
+      try {
+        connection('close');
+        await vi.advanceTimersByTimeAsync(1_000);
+        await expect(adapter.deliver('a@s.whatsapp.net', null, text)).resolves.toBeUndefined();
+        await vi.advanceTimersByTimeAsync(5_000);
+        await expect(adapter.deliver('a@s.whatsapp.net', null, text)).rejects.toThrow('will not reconnect');
+        expect(errors).toHaveBeenCalledWith('Queued WhatsApp messages may not have been sent', {
+          reason: 'reconnect failed',
+          chats: ['a@s.whatsapp.net'],
+        });
+      } finally {
+        fixture.failSockets = false;
+        vi.useRealTimers();
+      }
+    });
+
+    it('is thrown during shutdown, also when the shutdown cuts it off', async () => {
+      fixture.send.mockImplementationOnce(async () => {
+        await adapter.teardown();
+        throw closed();
+      });
+      await expect(adapter.deliver('a@s.whatsapp.net', null, text)).rejects.toThrow('shutting down');
+      await expect(adapter.deliver('a@s.whatsapp.net', null, text)).rejects.toThrow('shutting down');
+    });
+
+    it.each([
+      ['logged out', logOut],
+      ['shutdown', () => adapter.teardown()],
+    ])('says in the log which chats lose a queued text (%s)', async (reason, end) => {
+      drop();
+      await adapter.deliver('a@s.whatsapp.net', null, text);
+      await vi.waitFor(() => expect(fixture.handlers.has('connection.update')).toBe(true));
+      const errors = logged();
+      await end();
+      expect(errors).toHaveBeenCalledWith('Queued WhatsApp messages may not have been sent', {
+        reason,
+        chats: ['a@s.whatsapp.net'],
+      });
+      await adapter.teardown();
+      expect(errors.mock.calls.filter(([message]) => message.startsWith('Queued'))).toHaveLength(1);
+    });
   });
 });
