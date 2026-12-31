@@ -313,6 +313,7 @@
           - ".mcp.json"
           - ".claude/skills/add-anydoc/**"
           - ".claude/skills/add-atomic-chat-tool/**"
+          - ".claude/skills/add-caldav-tool/**"
           - ".claude/skills/add-clidash/**"
           - ".claude/skills/add-dashboard/**"
           - ".claude/skills/add-dial-tool/**"
