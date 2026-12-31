@@ -114,6 +114,8 @@ export interface InboundMailbox {
   replaceDestinations(entries: Destination[]): void;
   insertMessage(message: InboundMessage): Promise<void>;
   countDueMessages(): number;
+  /** Pending trigger messages a container would pick up, due now or later (system rows excluded). */
+  countPendingMessages(): number;
   /** The pending trigger messages a container would pick up now (system rows excluded). */
   getDueInboundMessages(): DueMessage[];
   markMessageFailed(messageId: string): void;

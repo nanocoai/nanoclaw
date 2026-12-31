@@ -6,6 +6,7 @@ import { sessionMailboxDir, sessionMailboxPath } from './paths.js';
 export { inboundDbPath, outboundDbPath, sessionMailboxDir, sessionMailboxPath } from './paths.js';
 import {
   countDueMessages,
+  countPendingMessages,
   getDueInboundMessages,
   deleteOrphanProcessingClaims,
   ensureSchema,
@@ -201,6 +202,7 @@ export function wrapSqliteInbound(db: Database.Database, nextSequence = () => ne
       ),
     insertMessage: async (message) => insertMessage(db, message, nextSequence()),
     countDueMessages: () => countDueMessages(db),
+    countPendingMessages: () => countPendingMessages(db),
     getDueInboundMessages: () =>
       getDueInboundMessages(db).map((row) => {
         const received = sqliteTimestamp(row.receivedAt);

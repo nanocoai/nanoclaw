@@ -85,6 +85,7 @@ import {
 } from './container-runner.js';
 import { resetSessionDriver } from './drivers/index.js';
 import { initTestDb, closeDb, runMigrations, createAgentGroup, createSession, getSession } from './db/index.js';
+import { updateSession } from './db/sessions.js';
 import { resetGatewayProvider } from './gateway-providers/index.js';
 
 const release = vi.fn(async () => {});
@@ -297,6 +298,47 @@ describe('adopting a running container under egress lockdown', () => {
     expect(await woke).toBe(true);
     expect(state.alive).toBe(false);
     expect(groupLookups).toHaveBeenCalledTimes(2);
+  });
+
+  it('a wake on a deferred adoption whose session closed meanwhile spawns nothing when nothing is due', async () => {
+    state.networks = { bridge: {} };
+    const coordination = await import('./db/coordination.js');
+    vi.spyOn(coordination, 'tryClaimSession').mockRejectedValueOnce(new Error('store down'));
+    await adoptRunningSessions();
+    const snapshot = (await getSession('sess-1'))!;
+    await updateSession('sess-1', { status: 'closed' });
+    const groups = await import('./db/agent-groups.js');
+    const groupLookups = vi.spyOn(groups, 'getAgentGroup');
+
+    expect(await wakeContainer(snapshot)).toBe(true);
+
+    expect(state.alive).toBe(false);
+    expect(isContainerRunning('sess-1')).toBe(false);
+    // The retry stopped the survivor of a closed session without reading its group, and no spawn followed.
+    expect(groupLookups).not.toHaveBeenCalled();
+    expect((await getSession('sess-1'))?.status).toBe('closed');
+  });
+
+  it('a wake on a deferred adoption whose session closed meanwhile reopens it for a due answer', async () => {
+    state.networks = { bridge: {} };
+    const coordination = await import('./db/coordination.js');
+    vi.spyOn(coordination, 'tryClaimSession').mockRejectedValueOnce(new Error('store down'));
+    await adoptRunningSessions();
+    const snapshot = (await getSession('sess-1'))!;
+    await updateSession('sess-1', { status: 'closed' });
+    // An approval answer waits in the inbox.
+    const sessionManager = await import('./session-manager.js');
+    vi.spyOn(sessionManager, 'withExistingMailboxSession').mockResolvedValue(1 as never);
+    // The spawn ends at its group read, before it touches the filesystem.
+    const groups = await import('./db/agent-groups.js');
+    const groupLookups = vi.spyOn(groups, 'getAgentGroup').mockResolvedValueOnce(undefined);
+
+    expect(await wakeContainer(snapshot)).toBe(true);
+
+    expect(state.alive).toBe(false);
+    expect((await getSession('sess-1'))?.status).toBe('active');
+    // The wake went on to the spawn path (its group read) for the reopened session.
+    expect(groupLookups).toHaveBeenCalledTimes(1);
   });
 
   it('the sweep retries a deferred adoption for an idle session, without spawning', async () => {
