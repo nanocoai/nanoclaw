@@ -26,12 +26,14 @@ import {
   adoptRunningSessions,
   isContainerRunning,
   killContainer,
+  retryPendingAdoptions,
   stopOrphanedSessions,
   wakeContainer,
 } from './container-runner.js';
 import { dispatch } from './cli/dispatch.js';
 import './cli/resources/groups.js';
 import { ensureContainerConfig } from './db/container-configs.js';
+import * as coordination from './db/coordination.js';
 import { initTestDb, closeDb, runMigrations, createAgentGroup, createSession, getDb } from './db/index.js';
 import type { Session } from './types.js';
 
@@ -166,5 +168,26 @@ describe('a delete that lands mid-spawn', () => {
     expect(await spawning).toBe(true);
     expect(await stopOrphanedSessions()).toBe(1);
     expect(stop).toHaveBeenCalledWith('orphaned');
+  });
+});
+
+describe('a restart skipped at startup', () => {
+  it('does not kill the fresh container a wake has started since', async () => {
+    await ensureContainerConfig('ag-1');
+    await coordination.setStopIntent('sess-1', 'respawn_after_stop', now());
+    vi.spyOn(coordination, 'tryClaimSession').mockRejectedValueOnce(new Error('store down'));
+    snapshots.push({ handle: fakeHandle('sess-1').handle, phase: 'running' } as SupervisedSnapshot);
+    expect((await adoptRunningSessions()).adopted).toBe(0);
+
+    // The old container ends by itself, and a message starts a new one.
+    snapshots.length = 0;
+    const { handle, stop } = fakeHandle('sess-1');
+    prepare.mockResolvedValue(handle);
+    expect(await wakeContainer(session('sess-1'))).toBe(true);
+    await retryPendingAdoptions();
+
+    expect(stop).not.toHaveBeenCalled();
+    expect(prepare).toHaveBeenCalledTimes(1);
+    expect((await coordination.getSessionClaim('sess-1'))?.stop_intent).toBeNull();
   });
 });

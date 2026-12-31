@@ -341,9 +341,19 @@ const pendingAdoptions = new Set<string>();
  */
 const pendingStops = new Map<string, string>();
 
+/**
+ * Sessions whose durable restart (`respawn_after_stop`) startup skipped because
+ * they were in `pendingAdoptions`. `retryPendingAdoptions` runs it once they
+ * have left, each sweep until it succeeds; nothing else would before the next
+ * host start. Only these: any other intent on record may be a restart this host
+ * is carrying out right now.
+ */
+const deferredStopIntents = new Set<string>();
+
 export function _resetAdoptionRetryStateForTesting(): void {
   pendingAdoptions.clear();
   pendingStops.clear();
+  deferredStopIntents.clear();
   adoptionRetries.clear();
 }
 
@@ -1125,9 +1135,10 @@ export async function stopOrphanedSessions(): Promise<number> {
  * Retry the adoptions startup deferred (see `pendingAdoptions`). Without this an idle session's
  * surviving container stays unadopted, and unchecked against the network
  * policy, until a message wakes it. Never spawns; a wake that arrives meanwhile
- * waits on `adoptionRetries`, then wakes as usual.
+ * waits on `adoptionRetries`, then wakes as usual. The one wake it asks for is
+ * a restart that waited for the adoption (see `deferredStopIntents`).
  */
-export async function retryPendingAdoptions(): Promise<void> {
+export async function retryPendingAdoptions(wake?: (session: Session) => Promise<boolean>): Promise<void> {
   for (const sessionId of [...pendingAdoptions]) {
     if (activeContainers.has(sessionId) || wakePromises.has(sessionId)) continue;
     const retry = retryPendingAdoption(sessionId)
@@ -1142,6 +1153,12 @@ export async function retryPendingAdoptions(): Promise<void> {
     adoptionRetries.set(sessionId, retry);
     await retry;
   }
+  // Also those a wake adopted or replaced since the last sweep.
+  const settled = new Set([...deferredStopIntents].filter((sessionId) => !pendingAdoptions.has(sessionId)));
+  if (settled.size === 0) return;
+  await honorPendingStopIntents(wake, settled).catch((err: unknown) => {
+    log.warn('Deferred restart failed — the next sweep retries', { sessionIds: [...settled], err });
+  });
 }
 
 /**
@@ -1153,9 +1170,12 @@ export async function retryPendingAdoptions(): Promise<void> {
  * respawn re-armed; one without a container gets the respawn directly. The
  * intent clears only once the respawn wake actually succeeds, so a failed
  * wake is retried at the next startup while the sweep retries it sooner.
+ * `only` limits a later pass to the sessions startup had to skip; those the
+ * sweep does retry (`deferredStopIntents`).
  */
 export async function honorPendingStopIntents(
   wake: (session: Session) => Promise<boolean> = wakeContainer,
+  only?: ReadonlySet<string>,
 ): Promise<void> {
   let intents: SessionClaimRow[];
   try {
@@ -1164,12 +1184,18 @@ export async function honorPendingStopIntents(
     log.warn('Failed to read pending stop intents', { err });
     return;
   }
+  // Done: a completed restart clears its row, a failed one keeps it and is tried again.
+  for (const sessionId of only ?? []) {
+    if (!intents.some((intent) => intent.session_id === sessionId)) deferredStopIntents.delete(sessionId);
+  }
   for (const intent of intents) {
     if (intent.stop_intent !== 'respawn_after_stop') continue;
+    if (only && !only.has(intent.session_id)) continue;
     if (pendingAdoptions.has(intent.session_id)) {
       // The session's container is alive but not yet re-fenced; acting on the
       // intent now could kill or respawn the wrong incarnation. The row stays
-      // for the next recovery pass.
+      // for the pass after its adoption (`retryPendingAdoptions`).
+      deferredStopIntents.add(intent.session_id);
       log.warn('Deferring stop intent — session awaits claim-fenced adoption', { sessionId: intent.session_id });
       continue;
     }
@@ -1184,7 +1210,11 @@ export async function honorPendingStopIntents(
         await shadowWrite('stop-intent-clear', () => setStopIntent(session.id, null, new Date().toISOString()));
       }
     };
-    if (activeContainers.has(session.id)) {
+    const running = activeContainers.get(session.id);
+    if (running && !running.adopted) {
+      // Its old container went and a wake has replaced it since: already restarted.
+      await shadowWrite('stop-intent-clear', () => setStopIntent(session.id, null, new Date().toISOString()));
+    } else if (running) {
       // The kill never completed — the container outlived the host that
       // ordered it. Re-issue the kill with the respawn re-armed.
       log.info('Re-issuing interrupted restart', { sessionId: session.id });
