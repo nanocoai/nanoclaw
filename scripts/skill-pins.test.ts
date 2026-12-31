@@ -190,7 +190,13 @@ describe('scanSkill', () => {
       { version: '1.0.0', line: 8, via: 'nc:dep', detail: 'when:backend=local' },
     ]);
     expect(pin('@scope/sdk')).toMatchObject([
-      { version: '3.1.0-rc.1', line: 17, detail: 'manager:bun cwd:container/agent-runner', edit: 'spec' },
+      {
+        version: '3.1.0-rc.1',
+        line: 17,
+        detail: 'manager:bun cwd:container/agent-runner',
+        cwd: 'container/agent-runner',
+        edit: 'spec',
+      },
     ]);
   });
 

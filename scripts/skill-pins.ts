@@ -31,7 +31,7 @@ export const NOT_COVERED = `${PINS_DIR}/not-covered.json`;
 const SKILLS_DIR = '.claude/skills';
 const CLI_TOOLS = 'container/cli-tools.json';
 
-const GENERATE = 'pnpm run skill-pins:generate';
+export const GENERATE = 'pnpm run skill-pins:generate';
 const SYNC = 'pnpm run skill-pins:sync';
 
 const NPM_NAME = /^(?:@[a-z0-9][a-z0-9._~-]*\/)?[a-z0-9][a-z0-9._~-]*$/;
@@ -61,6 +61,7 @@ export interface NpmPin {
   line: number; // 1-based line holding the version text that sync rewrites
   via: string; // nc:<directive>, 'code block', 'json block' or 'cli-tools.json'
   detail: string; // directive attrs worth showing, e.g. `manager:bun when:x=y`
+  cwd?: string; // nc:dep only: the folder whose package.json gets the pin; unset means the host's
   edit: 'spec' | 'json'; // a `name@version` token, or a `"version": "…"` field
 }
 
@@ -299,11 +300,12 @@ export function scanSkill(file: string, markdown: string): Scan {
     const guard = attr('when');
     if (d?.kind === 'dep') {
       const detail = [attr('manager'), attr('cwd'), guard].filter(Boolean).join(' ');
+      const cwd = typeof d.attrs.cwd === 'string' ? d.attrs.cwd : undefined;
       for (const { text, line } of fence.body) {
         const spec = text.trim();
         if (!spec) continue;
         const parts = splitSpec(spec) ?? { name: spec, version: '' };
-        addNpm({ file, line, via: 'nc:dep', detail, edit: 'spec' }, parts.name, parts.version);
+        addNpm({ file, line, via: 'nc:dep', detail, cwd, edit: 'spec' }, parts.name, parts.version);
       }
       continue;
     }
