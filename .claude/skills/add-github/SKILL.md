@@ -16,7 +16,10 @@ safe to re-run; anything a parser can't apply falls back to the prose beside it.
 
 ## Prerequisites
 
-You need a **dedicated GitHub bot account** (not your personal account). The adapter uses this account to post replies and filters out its own messages to avoid loops. Create a free GitHub account for your bot (e.g. `my-org-bot`), then invite it as a collaborator with write access to the repos you want monitored.
+The agent needs its own GitHub identity, not your personal account. The adapter posts replies as that identity and ignores every comment it authored, so anything else that posts as the same identity (your own comments, or a tool that opens issues with the same token) never reaches the agent. Pick one:
+
+- **Bot account** (`token`): create a free GitHub account for your bot (e.g. `my-org-bot`), then invite it as a collaborator with write access to the repos you want monitored.
+- **GitHub App** (`app`): create an App on your account or organization and install it on the repos. Replies post as `<app-slug>[bot]`. No second account, no collaborator invite, and one App webhook covers every repo it is installed on.
 
 ## Apply
 
@@ -70,6 +73,12 @@ the service is running — see Next Steps and the webhook setup below.
 
 ## Credentials
 
+```nc:prompt github_auth validate:^(token|app)$ choices:token|app
+How should the agent authenticate? `token` (a dedicated bot account's Personal Access Token) or `app` (a GitHub App).
+```
+
+For a bot account, follow steps 1 and 2. For a GitHub App, follow **GitHub App** instead. Both finish with step 3.
+
 ### 1. Create a Personal Access Token for the bot account
 
 Log in as your **bot account**, then:
@@ -90,29 +99,62 @@ On each repo (logged in as the repo owner/admin):
 4. Secret: generate a random string (e.g. `openssl rand -hex 20`)
 5. Events: select **Issue comments** and **Pull request review comments**
 
+### GitHub App (instead of steps 1 and 2)
+
+1. Go to [Settings > Developer settings > GitHub Apps > New GitHub App](https://github.com/settings/apps/new) (for an organization: the org's **Settings > Developer settings > GitHub Apps**).
+2. Webhook URL: `https://your-domain/webhook/github` (the shared webhook server, default port 3000). Webhook secret: generate a random string (e.g. `openssl rand -hex 20`).
+3. Repository permissions: **Issues** (Read & Write), **Pull requests** (Read & Write). **Metadata** (Read) is added automatically.
+4. Subscribe to events: **Issue comment** and **Pull request review comment**.
+5. Create the App and note its **App ID**. Then **Generate a private key** and keep the downloaded `.pem` file.
+6. **Install App** on the repos you want monitored. The installation ID is the number at the end of the URL you land on (`https://github.com/settings/installations/<id>`).
+
+The App's webhook covers every repo it is installed on, so no per-repo webhooks are needed. `.env` values are single lines, so print the key as one line with `\n` for each line break:
+
+```bash
+awk '{printf "%s\\n", $0}' your-app.private-key.pem
+```
+
 ### 3. Configure environment
 
-Capture the three values, then write them. `prompt` only *asks* and binds the
+Capture the values, then write them. `prompt` only *asks* and binds the
 answer to a name; a separate directive consumes it — so the same prompts could
 feed `ncl` or the OneCLI vault instead of `.env` by swapping only the consumer.
 Here they go to `.env` (set-if-absent — a value you've already filled in is
 never overwritten):
 
-```nc:prompt github_token secret
+```nc:prompt github_token secret when:github_auth=token
 Paste the Fine-grained Personal Access Token for the bot account — starts with `github_pat_`.
 ```
+```nc:prompt app_id validate:^\d+$ when:github_auth=app
+Enter the GitHub App's App ID (a number, on the App's settings page).
+```
+```nc:prompt private_key secret validate:^-----BEGIN when:github_auth=app
+Paste the App's private key as the single line printed by the awk command above. It starts with `-----BEGIN RSA PRIVATE KEY-----\n`.
+```
+```nc:prompt installation_id validate:^\d+$ when:github_auth=app
+Enter the App's installation ID (the number at the end of `https://github.com/settings/installations/<id>`).
+```
 ```nc:prompt webhook_secret secret
-Paste the webhook secret you generated for the repo webhook(s). NanoClaw's webhook server listens on 127.0.0.1 only; if the proxy or tunnel serving that URL runs on another machine or in Docker on Linux, add `WEBHOOK_HOST=0.0.0.0` to `.env` (it takes effect at the next restart).
+Paste the webhook secret you generated for the repo webhook(s) or the GitHub App. NanoClaw's webhook server listens on 127.0.0.1 only; if the proxy or tunnel serving that URL runs on another machine or in Docker on Linux, add `WEBHOOK_HOST=0.0.0.0` to `.env` (it takes effect at the next restart).
 ```
 ```nc:prompt bot_username
-Enter the bot account's GitHub username exactly (used for @-mention detection).
+Enter the bot account's GitHub username exactly, or the GitHub App's slug (used for @-mention detection).
+```
+```nc:env-set when:github_auth=token
+GITHUB_TOKEN={{github_token}}
+```
+```nc:env-set when:github_auth=app
+GITHUB_APP_ID={{app_id}}
+GITHUB_PRIVATE_KEY={{private_key}}
+GITHUB_INSTALLATION_ID={{installation_id}}
 ```
 ```nc:env-set
-GITHUB_TOKEN={{github_token}}
 GITHUB_WEBHOOK_SECRET={{webhook_secret}}
 GITHUB_BOT_USERNAME={{bot_username}}
 ```
-`GITHUB_BOT_USERNAME` must match the bot account's GitHub username exactly. This is used for @-mention detection — the agent responds when someone writes `@your-bot-username` in a PR or issue comment.
+`GITHUB_BOT_USERNAME` must match the bot account's GitHub username exactly, or the App's slug (the name in `github.com/apps/<slug>`, without `[bot]`). This is used for @-mention detection — the agent responds when someone writes `@your-bot-username` or `@your-app-slug` in a PR or issue comment.
+
+`GITHUB_TOKEN` wins when it is set alongside the App values, so remove it to switch an install from a token to an App. `GITHUB_INSTALLATION_ID` pins the App to one installation; leave it out only for an App installed on several accounts, and the adapter then takes the installation from each webhook.
 
 ## Wiring
 
@@ -179,9 +221,11 @@ systemctl --user restart $(systemd_unit)              # Linux
 
 **API calls return 401/403 with the token.** The token must be a **fine-grained** PAT starting `github_pat_`, created while logged in as the *bot* account (Settings → Developer Settings → Personal Access Tokens → Fine-grained tokens), with the monitored repos selected under Repository access and both **Pull requests** and **Issues** set to Read & Write. A classic `ghp_` token, or one minted on your personal account, is the usual miss.
 
-**Webhook deliveries show red in the repo settings.** Open **Settings → Webhooks → Recent Deliveries** on the repo: a 401 response means the secret in the webhook form doesn't match `GITHUB_WEBHOOK_SECRET`; a timeout means `https://your-domain/webhook/github` isn't publicly reachable on the shared webhook port (3000). Fix, then use **Redeliver** to retest without writing a new comment.
+**GitHub App: API calls fail with 401 or "Resource not accessible by integration".** A 401 (or "A JSON web token could not be decoded") means `GITHUB_APP_ID` or `GITHUB_PRIVATE_KEY` is wrong: the key must be the App's own `.pem`, on one line with `\n` line breaks. "Resource not accessible by integration" means the App lacks **Issues** or **Pull requests** Read & Write, or isn't installed on that repo. After you change permissions, accept them on the installation page.
 
-**Comments never trigger the agent.** The @-mention must match `GITHUB_BOT_USERNAME` exactly, and the webhook must subscribe to **Issue comments** and **Pull request review comments** (not just pushes). Comments authored by the bot account itself are filtered by design — test from a different account than the bot.
+**Webhook deliveries show red in the repo settings.** Open **Settings → Webhooks → Recent Deliveries** on the repo (for a GitHub App: the App's **Advanced** tab): a 401 response means the secret in the webhook form doesn't match `GITHUB_WEBHOOK_SECRET`; a timeout means `https://your-domain/webhook/github` isn't publicly reachable on the shared webhook port (3000). Fix, then use **Redeliver** to retest without writing a new comment.
+
+**Comments never trigger the agent.** The @-mention must match `GITHUB_BOT_USERNAME` exactly, and the webhook must subscribe to **Issue comments** and **Pull request review comments** (not just pushes). Comments authored by the bot account or App itself are filtered by design — test from a different account than the bot.
 
 **Adapter installed but the channel is dead.** Run `pnpm exec vitest run src/channels/github-registration.test.ts` — red means the barrel import or the `@chat-adapter/github` install drifted, so re-run the Apply steps. If green, restart the service (see Next Steps) so it loads the adapter and the new `.env` values.
 

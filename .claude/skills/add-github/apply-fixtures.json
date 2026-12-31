@@ -4,9 +4,21 @@
     {
       "name": "pat",
       "inputs": {
+        "github_auth": "token",
         "github_token": "ghp_fake0123456789fake0123456789fake01",
         "webhook_secret": "fake-webhook-secret",
         "bot_username": "nanoclaw-bot"
+      }
+    },
+    {
+      "name": "app",
+      "inputs": {
+        "github_auth": "app",
+        "app_id": "123456",
+        "private_key": "-----BEGIN RSA PRIVATE KEY-----\\nfake\\n-----END RSA PRIVATE KEY-----\\n",
+        "installation_id": "7890123",
+        "webhook_secret": "fake-webhook-secret",
+        "bot_username": "nanoclaw-app"
       }
     }
   ]

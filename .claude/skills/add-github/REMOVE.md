@@ -18,7 +18,7 @@ rm -f src/channels/github.ts src/channels/github-registration.test.ts
 
 ## 2. Remove credentials
 
-Remove `GITHUB_TOKEN`, `GITHUB_WEBHOOK_SECRET`, and `GITHUB_BOT_USERNAME` from `.env`.
+Remove `GITHUB_TOKEN`, `GITHUB_APP_ID`, `GITHUB_PRIVATE_KEY`, `GITHUB_INSTALLATION_ID`, `GITHUB_WEBHOOK_SECRET`, and `GITHUB_BOT_USERNAME` from `.env`.
 
 ## 3. Remove the package
 
