@@ -168,3 +168,65 @@ describe('a delete that lands mid-spawn', () => {
     expect(stop).toHaveBeenCalledWith('orphaned');
   });
 });
+
+describe('adoptRunningSessions: stale container_status', () => {
+  async function containerStatus(id: string): Promise<string | null | undefined> {
+    const row = await getDb().get<{ container_status: string | null }>(
+      'SELECT container_status FROM sessions WHERE id = ?',
+      id,
+    );
+    return row?.container_status;
+  }
+
+  it('clears rows marked running or idle whose container is gone', async () => {
+    await createSession({ ...session('sess-2'), container_status: 'idle' });
+    expect(await adoptRunningSessions()).toEqual({ adopted: 0, stopped: 0 });
+    expect(await containerStatus('sess-1')).toBe('stopped');
+    expect(await containerStatus('sess-2')).toBe('stopped');
+  });
+
+  it('keeps the status of a session it adopts', async () => {
+    await adopt();
+    expect(await containerStatus('sess-1')).toBe('running');
+  });
+
+  it('clears the status of a closed session whose container it stops as an orphan', async () => {
+    await getDb().run("UPDATE sessions SET status = 'closed' WHERE id = ?", 'sess-1');
+    const { handle, stop } = fakeHandle('sess-1');
+    snapshots.push({ handle, phase: 'running' } as SupervisedSnapshot);
+    expect((await adoptRunningSessions()).stopped).toBe(1);
+    expect(stop).toHaveBeenCalledWith('orphan-at-startup');
+    expect(await containerStatus('sess-1')).toBe('stopped');
+  });
+
+  it('leaves a row claimed by another live host process alone', async () => {
+    const t = now();
+    await getDb().run(
+      "INSERT INTO host_instances (instance_id, install_id, started_at, lease_expires_at) VALUES ('peer', 'test', ?, ?)",
+      t,
+      new Date(Date.now() + 60_000).toISOString(),
+    );
+    await getDb().run(
+      "INSERT INTO session_claims (session_id, incarnation, claimed_by, claimed_at, updated_at) VALUES ('sess-1', 1, 'peer', ?, ?)",
+      t,
+      t,
+    );
+    await adoptRunningSessions();
+    expect(await containerStatus('sess-1')).toBe('running');
+  });
+
+  it('keeps the status when an orphan teardown fails, since the container may still run', async () => {
+    await getDb().run("UPDATE sessions SET status = 'closed' WHERE id = ?", 'sess-1');
+    const { handle, stop } = fakeHandle('sess-1');
+    stop.mockRejectedValueOnce(new Error('docker stop failed'));
+    snapshots.push({ handle, phase: 'running' } as SupervisedSnapshot);
+    expect((await adoptRunningSessions()).stopped).toBe(1);
+    expect(await containerStatus('sess-1')).toBe('running');
+  });
+
+  it('does not block startup when the stale-status pass fails', async () => {
+    await getDb().run('DROP TABLE session_claims');
+    await expect(adoptRunningSessions()).resolves.toEqual({ adopted: 0, stopped: 0 });
+    expect(await containerStatus('sess-1')).toBe('running');
+  });
+});
