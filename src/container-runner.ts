@@ -360,7 +360,7 @@ export function _resetAdoptionRetryStateForTesting(): void {
 /**
  * Retry the claim-fenced adoption of a container startup could not claim (see
  * `pendingAdoptions`). Re-lists from the driver (fresher truth than any cached handle),
- * or uses the one listing of a sweep pass (`passListing`):
+ * or starts from the one listing of a sweep pass (`passListing`):
  * container gone → false, a fresh spawn is correct; claim lost to a live
  * host → throws, no spawn either; store still down → throws, wake retries.
  * Otherwise it follows startup adoption: a closed or deleted session's
@@ -371,17 +371,19 @@ async function retryPendingAdoption(
   passListing?: () => Promise<SupervisedSnapshot[]>,
 ): Promise<boolean> {
   const driver = getSessionDriver();
-  const snapshots = await (passListing?.() ?? driver.listSessions(INSTALL_SLUG));
-  const snapshot = snapshots.find(({ handle, phase }) => handle.key.sessionId === sessionId && phase === 'running');
+  const findRunning = async (listing: Promise<SupervisedSnapshot[]>) =>
+    (await listing).find(({ handle, phase }) => handle.key.sessionId === sessionId && phase === 'running');
+  let listed = await findRunning(passListing?.() ?? driver.listSessions(INSTALL_SLUG));
+  // It may have ended since that listing. status() proves nothing: it also reads "stopped" on
+  // a runtime error, and "failed" when only an auxiliary has died. A fresh listing decides.
+  if (passListing && listed && (await listed.handle.status()).phase !== 'running') {
+    listed = await findRunning(driver.listSessions(INSTALL_SLUG));
+  }
+  const snapshot = listed;
   if (!snapshot) {
     pendingAdoptions.delete(sessionId);
     pendingStops.delete(sessionId);
     return false;
-  }
-  // It may have ended since that listing. status() reads "stopped" on any runtime
-  // error, so this proves nothing: the entry stays, and a fresh listing decides.
-  if (passListing && (await snapshot.handle.status()).phase !== 'running') {
-    throw new Error(`session ${sessionId}: container no longer reads as running — checking again`);
   }
   // Throws while the stop keeps failing, so neither path spawns beside it.
   const stopUnadopted = async (reason: string): Promise<void> => {

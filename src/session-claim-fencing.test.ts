@@ -646,17 +646,45 @@ describe('fail-closed adoption', () => {
       expect(listCalls).toBe(1);
     });
 
-    it('leaves a container that ended since the listing to the next sweep', async () => {
+    it('does not adopt a container that ended since the listing', async () => {
       const [, second] = await deferTwo();
-      vi.spyOn(second.handle, 'status').mockResolvedValue({ phase: 'stopped' });
+      vi.spyOn(second.handle, 'status').mockImplementation(async () => {
+        snapshots.length = 0;
+        return { phase: 'stopped' };
+      });
       await retryPendingAdoptions();
       expect(isContainerRunning('sess-1')).toBe(true);
       expect(isContainerRunning('sess-2')).toBe(false);
+      expect(hasHostRuntime('sess-2')).toBe(false);
+    });
+
+    it('keeps a container whose fresh listing fails for the next sweep', async () => {
+      const [, second] = await deferTwo();
+      vi.spyOn(second.handle, 'status').mockImplementationOnce(async () => {
+        listFailure.error = new Error('docker down');
+        return { phase: 'stopped' };
+      });
+      await retryPendingAdoptions();
+      expect(isContainerRunning('sess-2')).toBe(false);
       expect(hasHostRuntime('sess-2')).toBe(true);
 
-      snapshots.length = 0;
+      listFailure.error = undefined;
       await retryPendingAdoptions();
-      expect(hasHostRuntime('sess-2')).toBe(false);
+      expect(isContainerRunning('sess-2')).toBe(true);
+    });
+
+    it('still settles a live container that reads as failed because an auxiliary died', async () => {
+      const [first, second] = await deferTwo();
+      for (const { handle } of [first, second]) {
+        vi.spyOn(handle, 'status').mockResolvedValue({
+          phase: 'failed',
+          failure: { kind: 'started-then-died', retryable: false },
+        });
+      }
+      await updateSession('sess-1', { status: 'closed' });
+      await retryPendingAdoptions();
+      expect(first.stopped).toEqual(['orphan-at-startup']);
+      expect(isContainerRunning('sess-2')).toBe(true);
     });
 
     it('does not adopt from the listing a container that a wake has found gone since', async () => {
