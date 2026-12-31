@@ -441,21 +441,20 @@ async function retryPendingAdoption(sessionId: string): Promise<boolean> {
   snapshot.handle.onTerminal((failure) => {
     void finishAndResolve(session.id, runtime, failure);
   });
-  if (await stopIfOffNetworkPolicy(session.id, runtime)) {
-    pendingAdoptions.delete(session.id);
+  // Registered: no later sweep would come back to it while it runs, whatever happens below.
+  pendingAdoptions.delete(session.id);
+  let stopped = await stopIfOffNetworkPolicy(session.id, runtime);
+  if (!stopped && armGatewayAvailability(session.id, gatewaySession)) {
+    await runtime.finishedPromise;
+    stopped = true;
+  }
+  if (stopped) {
     // A stop still being retried keeps the runtime registered; a spawn now would race its teardown.
     if (activeContainers.get(session.id) === runtime) {
       throw new Error(`session ${session.id} is still stopping — not spawning a replacement yet`);
     }
     return false;
   }
-  if (armGatewayAvailability(session.id, gatewaySession)) {
-    await runtime.finishedPromise;
-    return false;
-  }
-  // Before the write below: if that fails the container is still adopted, and no
-  // later sweep would come back to it while it runs.
-  pendingAdoptions.delete(session.id);
   await markContainerRunning(session.id);
   log.info('Adopted surviving container on retry', { sessionId: session.id });
   return true;
@@ -1170,7 +1169,8 @@ export async function retryPendingAdoptions(wake?: (session: Session) => Promise
  * back). The durable `respawn_after_stop` row is consumed here at startup —
  * a session whose container is still up gets its kill re-issued with the
  * respawn re-armed; one without a container gets the respawn directly. The
- * intent clears only once the respawn wake actually succeeds, so a failed
+ * intent clears only once the respawn wake actually succeeds (or there is
+ * nothing left to restart: session closed, container already replaced), so a failed
  * wake is retried at the next startup while the sweep retries it sooner.
  * `only` limits a later pass to the sessions startup had to skip; those the
  * sweep does retry (`deferredStopIntents`).
