@@ -67,9 +67,29 @@ function killProcessTree(proc: ChildProcess): void {
   }
 }
 
+/**
+ * How much startup output the startup wait keeps, split evenly between stdout
+ * and stderr. It only has to explain a failed start, so it is a bounded tail.
+ */
+const STARTUP_OUTPUT_LIMIT = 64 * 1024;
+const STARTUP_STREAM_LIMIT = STARTUP_OUTPUT_LIMIT / 2;
+
+/**
+ * The listen line, which ends the startup wait. It must be a whole line: the
+ * leading newline keeps other text that only mentions a listening server from
+ * matching, and the trailing one keeps a line split across chunks from being
+ * matched half-written. Each stream's tail starts with a newline, so the first
+ * line of output can match too.
+ */
+const LISTENING_URL = /\nopencode server listening on[ \t]+(https?:\/\/[^\s]+)\r?\n/;
+
 export function spawnOpencodeServer(
   config: Record<string, unknown>,
   timeoutMs = 10_000,
+  // Test seam: `OpenCodeSharedRuntimeDeps.spawnServer` bypasses this whole
+  // path, so `opencode.spawn-output.test.ts` drives it with a stand-in process
+  // instead. Defaults to the real spawn.
+  spawnImpl: typeof spawn = spawn,
 ): Promise<{ url: string; proc: ChildProcess }> {
   return new Promise((resolve, reject) => {
     initializeOpenCodeAuth(process.env.XDG_DATA_HOME ?? '/opencode-xdg', process.env.OPENCODE_AUTH_MODE);
@@ -77,7 +97,7 @@ export function spawnOpencodeServer(
     const port = 4096;
     const serverEnv = buildOpenCodeServerEnv(config);
     preventOpenCodePluginInstall(serverEnv, AGENT_DIR);
-    const proc = spawn('opencode', ['serve', `--hostname=${hostname}`, `--port=${port}`], {
+    const proc = spawnImpl('opencode', ['serve', `--hostname=${hostname}`, `--port=${port}`], {
       // `opencode serve` has no directory flag. Its cwd is the project root
       // used by native document discovery and built-in filesystem tools.
       cwd: AGENT_DIR,
@@ -87,33 +107,52 @@ export function spawnOpencodeServer(
 
     const id = setTimeout(() => {
       killProcessTree(proc);
+      stop();
       reject(new Error(`Timeout waiting for OpenCode server to start after ${timeoutMs}ms`));
     }, timeoutMs);
 
-    let output = '';
-    proc.stdout?.on('data', (chunk: Buffer) => {
-      output += chunk.toString();
-      for (const line of output.split('\n')) {
-        if (line.startsWith('opencode server listening')) {
-          const match = line.match(/on\s+(https?:\/\/[^\s]+)/);
-          if (match) {
-            clearTimeout(id);
-            resolve({ url: match[1], proc });
-          }
-        }
+    // Each stream has its own tail, so output on one can never be spliced into
+    // a listen line still arriving on the other. Only stdout can pick the
+    // server URL; stderr is kept just for the failure message.
+    const tails = { stdout: '\n', stderr: '\n' };
+
+    const onStdout = (chunk: Buffer): void => {
+      // Scan before trimming: one large chunk may hold the listen line
+      // followed by more than the tail keeps.
+      const text = tails.stdout + chunk.toString();
+      tails.stdout = text.slice(-STARTUP_STREAM_LIMIT);
+      const match = LISTENING_URL.exec(text);
+      if (match) {
+        stop();
+        resolve({ url: match[1], proc });
       }
-    });
-    proc.stderr?.on('data', (chunk: Buffer) => {
-      output += chunk.toString();
-    });
-    proc.on('exit', (code) => {
+    };
+    const onStderr = (chunk: Buffer): void => {
+      tails.stderr = (tails.stderr + chunk.toString()).slice(-STARTUP_STREAM_LIMIT);
+    };
+
+    function stop(): void {
       clearTimeout(id);
+      proc.stdout?.off('data', onStdout);
+      proc.stderr?.off('data', onStderr);
+    }
+
+    proc.stdout?.on('data', onStdout);
+    proc.stderr?.on('data', onStderr);
+
+    proc.on('exit', (code) => {
+      // A second settle is a no-op, so this only saves rebuilding a failure
+      // message out of the whole log; the retained tail is already capped.
       let msg = `OpenCode server exited with code ${code}`;
-      if (output.trim()) msg += `\nServer output: ${output}`;
+      // Joined with a newline, so the end of one stream never reads as part
+      // of the other's first line.
+      const output = [tails.stdout.trim(), tails.stderr.trim()].filter(Boolean).join('\n');
+      if (output) msg += `\nServer output: ${output}`;
+      stop();
       reject(new Error(msg));
     });
     proc.on('error', (err) => {
-      clearTimeout(id);
+      stop();
       reject(err);
     });
   });
