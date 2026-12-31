@@ -9,7 +9,9 @@ import { getUndeliveredMessages } from '../db/messages-out.js';
 import { getContinuation, setContinuation } from '../db/session-state.js';
 import { GENERIC_FAILURE_NOTICE } from '../formatter.js';
 import { MEMORY_SESSION_HOOK } from '../memory/session-hook.js';
+import { PluginHooks } from '../plugin-hooks/index.js';
 import { processQuery, runPollLoop } from '../poll-loop.js';
+import { HookFixture, when } from '../test-utils/plugin-hooks.js';
 import { CursorProvider, cursorAgentApi } from './cursor.js';
 
 const TEST_ROOT = path.join(import.meta.dir, '..', '..', '.tmp-cursor-poll-loop');
@@ -185,6 +187,55 @@ describe('CursorProvider through the real poll-loop', () => {
     } finally {
       cursorAgentApi.create = original.create;
       cursorAgentApi.resume = original.resume;
+    }
+  });
+
+  it('goes back to work when a Stop hook asks for it, and stays open for the next message', async () => {
+    const original = { ...cursorAgentApi };
+    const fixture = new HookFixture();
+    // `false` is continuation_active: only the first answer is sent back.
+    fixture.add('Stop', when(':false', { decision: 'continue', reason: 'run the tests' }));
+    const sent: string[] = [];
+    let opened = 0;
+    cursorAgentApi.create = async () => {
+      opened += 1;
+      return {
+        agentId: 'agent-stop',
+        send: async (prompt: string) => {
+          sent.push(prompt);
+          const result = `<message to="discord-test">ANSWER ${sent.length}</message>`;
+          return {
+            supports: (op: string) => op === 'stream',
+            stream: async function* () {
+              yield { type: 'assistant', message: { content: [{ type: 'text', text: result }] } };
+            },
+            wait: async () => ({ status: 'finished' as const, result }),
+          };
+        },
+        close: () => {},
+      } as never;
+    };
+    const controller = new AbortController();
+    const replies = () => getUndeliveredMessages().map((row) => JSON.parse(row.content).text);
+    try {
+      const provider = new CursorProvider();
+      provider.registerMemorySessionHook(MEMORY_SESSION_HOOK);
+      const cwd = process.env.NANOCLAW_AGENT_DIR!;
+      const pluginHooks = new PluginHooks(fixture.hooks, 'cursor', cwd);
+      provider.registerPluginHooks(pluginHooks);
+      insertMessage('m1', 'do it');
+      void runPollLoop({ provider, providerName: 'cursor', cwd, pluginHooks, signal: controller.signal });
+
+      await waitFor(() => replies().includes('ANSWER 2'), 4000);
+      expect(sent[1]).toContain('run the tests');
+      insertMessage('m2', 'and this');
+      await waitFor(() => replies().includes('ANSWER 3'), 4000);
+      expect(sent[2]).toContain('and this');
+      expect(opened).toBe(1);
+    } finally {
+      controller.abort();
+      Object.assign(cursorAgentApi, original);
+      fixture.remove();
     }
   });
 

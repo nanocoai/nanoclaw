@@ -20,6 +20,8 @@ import { buildDeliverySentences } from '../compact-instructions.js';
 import type { ResolvedRuntimeConfiguration } from '../provider-contracts/registry.js';
 import { getTaskSeriesId } from '../db/session-routing.js';
 import { getAllDestinations } from '../destinations.js';
+import type { PluginHooks } from '../plugin-hooks/index.js';
+import { serveToolHooks } from '../plugin-hooks/tool-hooks.js';
 import { prepareOpenCodeMemory, type OpenCodeMemorySessionHook } from './opencode-memory.js';
 import {
   boundedOpenCodeCall,
@@ -225,9 +227,10 @@ let sharedInit: Promise<SharedRuntime> | null = null;
 async function ensureSharedRuntime(
   options: ProviderOptions,
   cwd: string,
-  configuration?: ResolvedRuntimeConfiguration,
+  configuration: ResolvedRuntimeConfiguration | undefined,
+  toolHooks: boolean,
 ): Promise<SharedRuntime> {
-  const config = buildOpenCodeConfig(options, configuration);
+  const config = buildOpenCodeConfig(options, configuration, toolHooks);
   const key = JSON.stringify({ config, cwd });
   if (sharedRuntime && sharedConfigKey === key) return sharedRuntime;
 
@@ -548,6 +551,7 @@ function eventPump(runtime: OpenCodeRuntimeHandle): OpenCodeEventPump {
 export class OpenCodeProvider implements AgentProvider {
   readonly supportsNativeSlashCommands = false;
   private memorySessionHook?: OpenCodeMemorySessionHook;
+  private toolHooks = false;
 
   constructor(
     private readonly options: ProviderOptions = {},
@@ -557,6 +561,11 @@ export class OpenCodeProvider implements AgentProvider {
 
   registerMemorySessionHook(hook: OpenCodeMemorySessionHook, configuration?: unknown): void {
     this.memorySessionHook = (configuration ?? hook) as OpenCodeMemorySessionHook;
+  }
+
+  registerPluginHooks(hooks: PluginHooks): void {
+    this.toolHooks = hooks.forEvent('PreToolUse').length + hooks.forEvent('PostToolUse').length > 0;
+    if (this.toolHooks) serveToolHooks(hooks);
   }
 
   isSessionInvalid(error: unknown): boolean {
@@ -577,7 +586,7 @@ export class OpenCodeProvider implements AgentProvider {
       try {
         const runtime = self.runtime
           ? await self.runtime.getRuntime(self.options, input.cwd)
-          : await ensureSharedRuntime(self.options, input.cwd, self.configuration);
+          : await ensureSharedRuntime(self.options, input.cwd, self.configuration, self.toolHooks);
         const pump = eventPump(runtime);
         const promptModel = resolveOpenCodePromptModel(
           (self.configuration?.inference ?? resolveOpenCodeInference(self.options, process.env)) as Record<

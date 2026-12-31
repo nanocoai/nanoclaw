@@ -105,6 +105,14 @@ function writeSkill(root: string, name: string, description: string): void {
   fs.writeFileSync(path.join(dir, 'SKILL.md'), `---\nname: ${name}\ndescription: ${description}\n---\n`);
 }
 
+/** Make the template a 1.1.0 plugin with these hooks. */
+function writeHooks(hooks: Record<string, Array<{ command: string }>>): void {
+  const schema = (file: string) => `https://agent-plugins.org/schemas/1.1.0/${file}.schema.json`;
+  fs.rmSync(path.join(TPL, 'mcp.json'), { force: true }); // written for 1.0.0
+  fs.writeFileSync(path.join(TPL, 'plugin.json'), JSON.stringify({ $schema: schema('plugin'), name: 'sdr' }));
+  fs.writeFileSync(path.join(TPL, 'hooks.json'), JSON.stringify({ $schema: schema('hooks'), hooks }));
+}
+
 function writeTask(name: string, schedule: string, prompt: string): void {
   const dir = path.join(TPL, NANOCLAW_EXTENSION_NS, 'tasks');
   fs.mkdirSync(dir, { recursive: true });
@@ -263,6 +271,20 @@ describe('restampAgentFromTemplate', () => {
       expect(fs.existsSync(stateDir)).toBe(true);
     },
   );
+
+  it('names the hooks an update adds and removes', async () => {
+    writeHooks({ Stop: [{ command: './hooks/check' }, { command: './hooks/old' }] });
+    const g = await stamp();
+    writeHooks({ Stop: [{ command: './hooks/check' }], PreToolUse: [{ command: './hooks/guard' }] });
+
+    const { changes } = await restampAgentFromTemplate('sales/sdr', g.id, { apply: false });
+
+    expect(changes.filter((c) => c.surface === 'hook')).toEqual([
+      { surface: 'hook', name: 'PreToolUse: ./hooks/guard', action: 'create' },
+      { surface: 'hook', name: 'Stop: ./hooks/check', action: 'update' }, // its script may have changed
+      { surface: 'hook', name: 'Stop: ./hooks/old', action: 'remove' },
+    ]);
+  });
 
   it('dry run reports every change but mutates nothing', async () => {
     const g = await stamp();

@@ -1,5 +1,7 @@
 import { describe, expect, it } from 'bun:test';
 
+import { PluginHooks } from '../plugin-hooks/index.js';
+import { HookFixture } from '../test-utils/plugin-hooks.js';
 import { type AppServer, codexRuntimeOwnership, type writeCodexConfigToml } from './codex-app-server.js';
 import { CodexProvider, type CodexRuntimeDeps } from './codex.js';
 
@@ -109,6 +111,30 @@ describe('CodexProvider', () => {
       expect(inference).toEqual({ model: 'gpt-5', effort: 'high', fastMode: undefined });
     } finally {
       codexRuntimeOwnership.contractOwnsRuntimeFiles = previous;
+    }
+  });
+
+  it.each([
+    [['PreToolUse', 'Stop'], ['PreToolUse']],
+    [['SessionStart', 'Stop'], []],
+  ] as const)('asks Codex for the tool events the plugins have hooks for (%j)', async (events, asked) => {
+    const fixture = new HookFixture();
+    try {
+      events.forEach((event) => fixture.add(event));
+      const { runtime } = recordingRuntime();
+      const spawn = runtime.spawnCodexAppServer;
+      let args: readonly string[] = [];
+      runtime.spawnCodexAppServer = (extra = []) => {
+        args = extra;
+        return spawn();
+      };
+      const provider = new CodexProvider({}, runtime);
+      provider.registerPluginHooks(new PluginHooks(fixture.hooks, 'codex', '/workspace/agent'));
+      await runQueryToHandshake(provider);
+      expect(args.flatMap((arg) => /^hooks\.(\w+)=/.exec(arg)?.[1] ?? [])).toEqual([...asked]);
+      expect(args.includes('features.hooks=true')).toBe(asked.length > 0);
+    } finally {
+      fixture.remove();
     }
   });
 

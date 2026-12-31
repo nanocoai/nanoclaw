@@ -1262,6 +1262,11 @@ async function installSelectedTemplateAgent(provider?: string): Promise<Template
       confirmReplace: async (plan) => {
         const resets = plan.changes.filter((c) => c.action !== 'unchanged' && c.action !== 'skip');
         const customized = resets.filter((c) => c.customized).length;
+        const hooks = resets.filter((c) => c.surface === 'hook');
+        if (hooks.length > 0) {
+          const list = hooks.map((c) => `  ${c.action}  ${c.name}`);
+          p.log.info(['Hooks, which run by themselves inside the agent:', ...list].join('\n'));
+        }
         const replace = ensureAnswer(
           await p.confirm({
             message:
@@ -1308,6 +1313,11 @@ async function installSelectedTemplateAgent(provider?: string): Promise<Template
     process.env.NANOCLAW_TEMPLATE_AGENT_ID = result.group.id;
     process.env.NANOCLAW_AGENT_NAME = result.group.name;
     p.log.success(`Template agent "${result.group.name}" created.`);
+    if (result.hooks.length > 0) {
+      const list = result.hooks.map((hook) => `  ${hook}`);
+      p.log.info(['Its hooks run by themselves inside the agent:', ...list].join('\n'));
+    }
+    for (const notice of result.notices) p.log.warn(notice);
     return 'channel-target';
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);

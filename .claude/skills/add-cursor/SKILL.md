@@ -25,15 +25,15 @@ The mechanical steps under **Install** carry `nc:` directive fences: an agent re
 
 ### Pre-flight
 
-Install and refresh require host contract version 1, credential-connection seam version 2 or later (path-scoped credentials), core's shared exchange archive (`container/agent-runner/src/provider-contracts/exchange-archive.ts`), and a runtime contract with `memoryBudgetChars`. The compatibility predicate below guards every later step, so an unsupported core receives no partial payload or dependency changes. If it prints `no`, stop and tell the operator to run `/update-nanoclaw` first.
+Install and refresh require host contract version 1, credential-connection seam version 2 or later (path-scoped credentials), core's shared exchange archive (`container/agent-runner/src/provider-contracts/exchange-archive.ts`), core's plugin tool hooks (`container/agent-runner/src/plugin-hooks/tool-hooks.ts`), and a runtime contract with `memoryBudgetChars`. The compatibility predicate below guards every later step, so an unsupported core receives no partial payload or dependency changes. If it prints `no`, stop and tell the operator to run `/update-nanoclaw` first.
 
 ```nc:run effect:refresh capture:cursor_core_ready validate:^yes$
-node -e "const fs=require('fs'); const r=(f)=>fs.existsSync(f)?fs.readFileSync(f,'utf8'):''; if(/PROVIDER_HOST_CONTRACT_SEAM_VERSION = 1/.test(r('src/provider-contracts/registry.ts')) && /PROVIDER_CREDENTIAL_CONNECTION_SEAM_VERSION = ([2-9]|[1-9][0-9])/.test(r('setup/gateways/credential-store.ts')) && /export function archiveProviderExchange/.test(r('container/agent-runner/src/provider-contracts/exchange-archive.ts')) && /memoryBudgetChars/.test(r('container/agent-runner/src/provider-contracts/registry.ts'))) console.log('yes'); else console.log('no')"
+node -e "const fs=require('fs'); const r=(f)=>fs.existsSync(f)?fs.readFileSync(f,'utf8'):''; if(/PROVIDER_HOST_CONTRACT_SEAM_VERSION = 1/.test(r('src/provider-contracts/registry.ts')) && /PROVIDER_CREDENTIAL_CONNECTION_SEAM_VERSION = ([2-9]|[1-9][0-9])/.test(r('setup/gateways/credential-store.ts')) && /export function archiveProviderExchange/.test(r('container/agent-runner/src/provider-contracts/exchange-archive.ts')) && /memoryBudgetChars/.test(r('container/agent-runner/src/provider-contracts/registry.ts')) && /export function serveToolHooks/.test(r('container/agent-runner/src/plugin-hooks/tool-hooks.ts'))) console.log('yes'); else console.log('no')"
 ```
 
 ### 1. Copy the payload
 
-Copy only the files listed below from this skill's `payload/` to the matching paths at the project root. These are skill-owned files; overwrite them together when refreshing the skill. The host files are the data-only host contract, the env adapter and their guards; the container files are the provider runtime (turn loop, event mapping, hooks.json writer), the runtime contract, the memory hook adapter, the host-side login helper, and their guards — including the conformance test the verifier requires and the gateway-proxy proof; the setup file is the picker entry and auth walk-through.
+Copy only the files listed below from this skill's `payload/` to the matching paths at the project root. These are skill-owned files; overwrite them together when refreshing the skill. The host files are the data-only host contract, the env adapter and their guards; the container files are the provider runtime (turn loop, event mapping, hooks.json writer), the runtime contract, the memory hook adapter, the command that runs plugin tool hooks, the host-side login helper, and their guards — including the conformance test the verifier requires and the gateway-proxy proof; the setup file is the picker entry and auth walk-through.
 
 ```nc:copy when:cursor_core_ready=yes
 payload/src/providers/cursor.ts -> src/providers/cursor.ts
@@ -43,11 +43,13 @@ payload/src/provider-contracts/cursor.ts -> src/provider-contracts/cursor.ts
 payload/container/agent-runner/src/providers/cursor.ts -> container/agent-runner/src/providers/cursor.ts
 payload/container/agent-runner/src/providers/cursor-auth.ts -> container/agent-runner/src/providers/cursor-auth.ts
 payload/container/agent-runner/src/providers/cursor-hook.ts -> container/agent-runner/src/providers/cursor-hook.ts
+payload/container/agent-runner/src/providers/cursor-plugin-hook.ts -> container/agent-runner/src/providers/cursor-plugin-hook.ts
 payload/container/agent-runner/src/providers/cursor-gateway-probe.ts -> container/agent-runner/src/providers/cursor-gateway-probe.ts
 payload/container/agent-runner/src/providers/cursor-registration.test.ts -> container/agent-runner/src/providers/cursor-registration.test.ts
 payload/container/agent-runner/src/providers/cursor.factory.test.ts -> container/agent-runner/src/providers/cursor.factory.test.ts
 payload/container/agent-runner/src/providers/cursor-auth.test.ts -> container/agent-runner/src/providers/cursor-auth.test.ts
 payload/container/agent-runner/src/providers/cursor-hook.test.ts -> container/agent-runner/src/providers/cursor-hook.test.ts
+payload/container/agent-runner/src/providers/cursor-plugin-hook.test.ts -> container/agent-runner/src/providers/cursor-plugin-hook.test.ts
 payload/container/agent-runner/src/providers/cursor.poll-loop.test.ts -> container/agent-runner/src/providers/cursor.poll-loop.test.ts
 payload/container/agent-runner/src/providers/cursor.conformance.test.ts -> container/agent-runner/src/providers/cursor.conformance.test.ts
 payload/container/agent-runner/src/providers/cursor.gateway-proxy.test.ts -> container/agent-runner/src/providers/cursor.gateway-proxy.test.ts

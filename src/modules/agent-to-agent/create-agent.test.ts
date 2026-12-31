@@ -153,7 +153,11 @@ beforeEach(() => {
   vi.clearAllMocks();
   liveApprovals.clear();
   mockEnsureTemplateLocal.mockResolvedValue({ dir: '/tmp/templates/sales/sdr', fetched: true, commit: 'c0ffee' });
-  mockCreateAgentFromTemplate.mockResolvedValue({ group: { id: 'ag-sdr', name: 'SDR', folder: 'sdr' }, report: [] });
+  mockCreateAgentFromTemplate.mockResolvedValue({
+    group: { id: 'ag-sdr', name: 'SDR', folder: 'sdr' },
+    report: [],
+    hooks: ['Stop: ./check'],
+  });
 });
 
 function notifyTexts(): string[] {
@@ -528,6 +532,7 @@ describe('create_agent — from a template', () => {
     expect(mockInitGroupFilesystem).not.toHaveBeenCalled();
     expect(mockWriteDestinations).toHaveBeenCalledWith('ag-1', 'sess-1');
     expect(notifyTexts().at(-1)).toContain('Agent "sdr" created from template "sales/sdr"');
+    expect(notifyTexts().at(-1)).toContain('has a hook on Stop: ./check');
   });
 
   it('a failed download creates nothing and says so', async () => {

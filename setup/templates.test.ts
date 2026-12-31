@@ -88,7 +88,8 @@ describe('setup template steps', () => {
       provider: 'codex',
       runNcl: async (command, args) => {
         calls.push({ command, args });
-        if (command === 'groups-create') return created;
+        if (command === 'groups-create')
+          return { ...created, templateHooks: ['Stop: ./check'], templateReport: ['odd'] };
         return {};
       },
       confirmReplace: async () => {
@@ -96,7 +97,7 @@ describe('setup template steps', () => {
       },
     });
 
-    expect(result).toEqual({ status: 'installed', group: created });
+    expect(result).toMatchObject({ status: 'installed', group: created, notices: ['odd'], hooks: ['Stop: ./check'] });
     expect(calls).toEqual([
       {
         command: 'groups-create',

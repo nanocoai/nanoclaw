@@ -148,6 +148,7 @@ it('resumes the next query just before the refused turn', async () => {
   const provider = newProvider('claude-opus-5-5');
   scripts.push(refusedTurn());
   await drain(provider, SESSION);
+  expect(provider.startsNewSession!(SESSION)).toBe(false);
   await drain(provider, SESSION);
   await drain(provider, SESSION);
 
@@ -267,6 +268,7 @@ it('starts fresh when Claude Code refuses the rewind', async () => {
   await drain(provider, SESSION);
   const { query, results } = await drain(provider, SESSION);
   // A restarted container must read the fresh-start marker from disk.
+  expect(newProvider().startsNewSession!(SESSION)).toBe(true);
   await drain(newProvider(), SESSION);
 
   expect(results).toEqual([{ type: 'result', text: null, isError: true, error: RESUME_REJECTED_NOTICE }]);

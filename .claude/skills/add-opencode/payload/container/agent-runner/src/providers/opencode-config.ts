@@ -215,9 +215,13 @@ export function resolveOpenCodeExecutionPolicy(): Record<string, unknown> {
   };
 }
 
+/** Loaded by OpenCode itself. A path, because a package name would start an install. */
+const TOOL_HOOKS_PLUGIN = path.join(import.meta.dirname, 'opencode-plugin-hooks.ts');
+
 export function buildOpenCodeConfig(
   options: ProviderOptions,
   configuration?: ResolvedRuntimeConfiguration,
+  toolHooks = false,
 ): Record<string, unknown> {
   const inference = (configuration?.inference ?? resolveOpenCodeInference(options, process.env)) as Record<
     string,
@@ -227,6 +231,7 @@ export function buildOpenCodeConfig(
     ...inference,
     permission: configuration ? configuration.executionPolicy : resolveOpenCodeExecutionPolicy(),
     mcp: configuration ? configuration.mcpServers : mcpServersToOpenCodeConfig(options.mcpServers),
+    ...(toolHooks && { plugin: [TOOL_HOOKS_PLUGIN] }),
     autoupdate: false,
     snapshot: false,
     // Core's human-question tool waits up to five minutes. This request budget

@@ -88,6 +88,9 @@ interface InstallWatch {
   attempt: number;
 }
 
+/** How the runner marks a warning: `[plugin-hooks] WARNING: …`. */
+const RUNNER_WARNING_RE = /^\[[\w-]+\] WARNING: /;
+
 export class DockerSessionDriver implements SessionDriver {
   readonly kind = 'docker' as const;
   readonly #cli: Cli;
@@ -544,7 +547,10 @@ class DockerHandle implements SessionHandle {
     const proc = this.cli.start(['start', '--attach', this.name]);
     this.#proc = proc;
     proc.onStderr((line) => {
-      log.debug(line, { container: this.name });
+      // What the runner itself marks as a warning is meant for the operator,
+      // who by default does not see debug lines.
+      const level = RUNNER_WARNING_RE.test(line) ? 'warn' : 'debug';
+      log[level](line, { container: this.name });
       this.#stderrTail.push(line);
       if (this.#stderrTail.length > 10) this.#stderrTail.shift();
     });

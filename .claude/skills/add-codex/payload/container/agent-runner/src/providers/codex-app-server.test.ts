@@ -10,6 +10,7 @@ import {
   buildCodexConfigPlan,
   buildCodexProcessEnv,
   codexInferenceSection,
+  codexMcpToolNames,
   renderCodexConfigToml,
   startOrResumeCodexThread,
   tomlBasicString,
@@ -517,6 +518,50 @@ function fakeServer(): { server: AppServer; writes: string[] } {
   } as unknown as AppServer;
   return { server, writes };
 }
+
+describe('codexMcpToolNames', () => {
+  // What Codex 0.179.0 lists; two tools it would name alike get a hash each.
+  const tools: Record<string, string[]> = {
+    'my-srv': ['send_message', 'create-issue'],
+    dup: ['get-thing', 'get_thing'],
+    a: ['b__c'],
+    a__b: ['c'],
+  };
+  function lookup() {
+    const { server } = autoRespondingServer();
+    const asked: string[] = [];
+    server.process.stdin!.write = ((line: string) => {
+      const { id, params } = JSON.parse(line) as { id: number; params: { serverName: string } };
+      asked.push(params.serverName);
+      const listed = Object.fromEntries((tools[params.serverName] ?? []).map((name) => [name, { name }]));
+      server.pending.get(id)?.resolve({ id, result: { data: [{ name: params.serverName, tools: listed }] } });
+      return true;
+    }) as never;
+    return { find: codexMcpToolNames(server, 'thread-1', Object.keys(tools)), asked };
+  }
+
+  it('finds the name a tool has on its server, and asks only that server, once', async () => {
+    const { find, asked } = lookup();
+    expect(await find('mcp__my_srv__create_issue')).toBe('create-issue');
+    expect(await find('mcp__my_srv__send_message')).toBe('send_message');
+    expect(asked).toEqual(['my-srv']);
+  });
+
+  it.each([
+    ['mcp__dup__get_thing', 'two tools fit'],
+    ['mcp__dup__get_thing_7d33163b437b', 'Codex gave it a hash'],
+    ['mcp__a__b__c', 'tools of two servers fit'],
+    ['mcp__my_srv__gone', 'no tool fits'],
+    ['Bash', 'it is not an MCP tool'],
+  ])('leaves %s unknown: %s', async (tool) => {
+    expect(await lookup().find(tool)).toBeUndefined();
+  });
+
+  it('leaves the name unknown when Codex cannot list the tools', async () => {
+    const { server } = autoRespondingServer({ 'mcpServerStatus/list': 'no such server' });
+    expect(await codexMcpToolNames(server, 'thread-1', ['srv'])('mcp__srv__x')).toBeUndefined();
+  });
+});
 
 function autoRespondingServer(errors: Record<string, string> = {}): {
   server: AppServer;

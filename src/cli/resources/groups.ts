@@ -194,11 +194,15 @@ registerResource({
                 : { ...result, note: `${result.note} Pass --new to stamp a separate agent instead.` };
             }
           }
-          const { group, report } = await createAgentFromTemplate(ref, {
+          const { group, report, hooks } = await createAgentFromTemplate(ref, {
             name: args.name ? String(args.name) : undefined,
             timezone,
           });
-          return report.length > 0 ? { ...group, templateReport: report } : group;
+          return {
+            ...group,
+            ...(report.length > 0 && { templateReport: report }),
+            ...(hooks.length > 0 && { templateHooks: hooks }),
+          };
         }
         const folder = args.folder as string;
         if (!folder) throw new Error('--folder is required');

@@ -19,9 +19,18 @@ import path from 'path';
 import type { McpServerConfig } from './providers/types.js';
 
 /** plugins/<name> and plugin-data/<name> are siblings under the group mount. */
-function pluginDataDir(pluginRoot: string): string {
+export function pluginDataDir(pluginRoot: string): string {
   const groupDir = path.posix.dirname(path.posix.dirname(pluginRoot));
   return path.posix.join(groupDir, 'plugin-data', path.posix.basename(pluginRoot));
+}
+
+/**
+ * Expand the two plugin placeholders. Both replacement values are fixed
+ * container paths with no placeholders in them, so a single substitution pass
+ * is inherently non-recursive.
+ */
+export function expandPluginPaths(value: string, pluginRoot: string, pluginData: string): string {
+  return value.split('${PLUGIN_ROOT}').join(pluginRoot).split('${PLUGIN_DATA}').join(pluginData);
 }
 
 export function resolvePluginServer(config: McpServerConfig): McpServerConfig {
@@ -30,10 +39,7 @@ export function resolvePluginServer(config: McpServerConfig): McpServerConfig {
   if (!pluginRoot) return config;
 
   const pluginData = pluginDataDir(pluginRoot);
-  // Both replacement values are fixed container paths with no placeholders in
-  // them, so a single substitution pass is inherently non-recursive.
-  const expand = (value: string): string =>
-    value.split('${PLUGIN_ROOT}').join(pluginRoot).split('${PLUGIN_DATA}').join(pluginData);
+  const expand = (value: string): string => expandPluginPaths(value, pluginRoot, pluginData);
   const resolveRel = (value: string): string =>
     value.startsWith('./') ? path.posix.join(pluginRoot, value.slice(2)) : value;
 

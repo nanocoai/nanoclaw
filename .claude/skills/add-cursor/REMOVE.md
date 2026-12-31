@@ -37,11 +37,13 @@ rm -f src/providers/cursor.ts \
       container/agent-runner/src/providers/cursor.ts \
       container/agent-runner/src/providers/cursor-auth.ts \
       container/agent-runner/src/providers/cursor-hook.ts \
+      container/agent-runner/src/providers/cursor-plugin-hook.ts \
       container/agent-runner/src/providers/cursor-gateway-probe.ts \
       container/agent-runner/src/providers/cursor-registration.test.ts \
       container/agent-runner/src/providers/cursor.factory.test.ts \
       container/agent-runner/src/providers/cursor-auth.test.ts \
       container/agent-runner/src/providers/cursor-hook.test.ts \
+      container/agent-runner/src/providers/cursor-plugin-hook.test.ts \
       container/agent-runner/src/providers/cursor.poll-loop.test.ts \
       container/agent-runner/src/providers/cursor.conformance.test.ts \
       container/agent-runner/src/providers/cursor.gateway-proxy.test.ts \

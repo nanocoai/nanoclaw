@@ -36,6 +36,8 @@ export interface CreateAgentResult {
   group: AgentGroup;
   /** Named skip/ignore notices from the plugin reader — surface these to the caller. */
   report: string[];
+  /** The plugin's hooks, one line each: scripts that will run by themselves in the agent's container. */
+  hooks: string[];
 }
 
 /** Group-private skills overlay — where plugin skills are discovered and executed from. */
@@ -171,5 +173,7 @@ export async function createAgentFromTemplate(ref: string, opts?: CreateAgentOpt
 
   for (const line of tpl.report) log.warn('Template reader notice', { ref, notice: line });
 
-  return { group, report: tpl.report };
+  if (tpl.hooks.length > 0) log.info('Template hooks', { ref, hooks: tpl.hooks });
+
+  return { group, report: tpl.report, hooks: tpl.hooks };
 }

@@ -2,17 +2,16 @@
 
 A **template** is a reusable directory you stamp into a working agent group: it
 carries the agent's standing instructions, its MCP tool servers, its skills,
-and optional recurring tasks, but **no secrets and no provider**. Point `ncl`
+its hooks, and optional recurring tasks, but **no secrets and no provider**. Point `ncl`
 or the setup wizard at one and you get a configured agent in seconds; you
 choose the runtime/provider separately.
 
 Templates use the vendor-neutral
 [Agent Plugins](https://agent-plugins.org) directory format, version 1.0.0 or
-1.1.0. The portable surface (skills, `mcp.json`) follows the spec exactly;
+1.1.0. The portable surface (skills, `mcp.json`, `hooks.json`) follows the spec;
 everything NanoClaw-specific (persona, extra context, tasks, display name)
 rides in the spec's extension mechanism under the `ai.nanoco.nanoclaw`
-namespace. Plugin hooks (`hooks.json`, new in 1.1.0) do not run yet: a plugin
-that ships them stamps without them, with a notice. Two consequences:
+namespace. Two consequences:
 
 - **A NanoClaw template is a conformant plugin.** Dropped into another
   spec-compatible client (Codex, Cursor, VS Code, ...), its skills and MCP
@@ -79,6 +78,10 @@ This stamps the group but does **not** wire it to a channel. Run
 `/manage-channels` (or `ncl wirings create`) afterward, exactly as for a
 hand-built group.
 
+If the plugin has hooks, the create response lists them under `templateHooks`,
+one line per hook: they are scripts that will run by themselves in the agent's
+container (see [Hooks](#hooks)).
+
 If the reader skipped or ignored anything (a non-conforming skill, an
 unsupported MCP transport, an unknown manifest field), the create response
 carries a `templateReport` listing each item by name — components are never
@@ -125,6 +128,7 @@ and defaults sensibly:
 <template>/
 ├── plugin.json                  # REQUIRED: Agent Plugins manifest ($schema + name; the discovery marker)
 ├── mcp.json                     # optional: stdio or streamable-http MCP servers, NO secrets
+├── hooks.json                   # optional: scripts that run when a message arrives, around tool calls, ...
 ├── skills/<name>/               # optional: one folder per skill (SKILL.md + any references/), copied whole
 ├── ai.nanoco.nanoclaw/          # optional: the NanoClaw extension dir (spec §8.2)
 │   ├── context/
@@ -140,6 +144,7 @@ and defaults sensibly:
 | `plugin.json`                                          | Plugin identity: exact 1.0.0 or 1.1.0 `$schema`, spec-valid `name`, optional metadata and `extensions`      | **Yes**  |
 | `skills/<name>/`                                       | A skill, auto-triggered by its `description` (SKILL.md frontmatter needs `name` + `description`)            | No       |
 | `mcp.json` → `mcpServers`                              | MCP tool servers (validated, then written to container config)                                               | No       |
+| `hooks.json` (1.1.0)                                   | Scripts run at five moments of the agent's work (see [Hooks](#hooks))                                       | No       |
 | `ai.nanoco.nanoclaw/context/instructions.md`           | The agent's persona, prepended to its `CLAUDE.md`/`AGENTS.md` every spawn (system-prompt tier, any provider) | No       |
 | `ai.nanoco.nanoclaw/context/**/*.md` (others)          | Extra context, copied into the agent's workspace with the same layout relative to `instructions.md`          | No       |
 | `ai.nanoco.nanoclaw/tasks/*.md`                        | Recurring scheduled tasks, created paused pending user activation                                            | No       |
@@ -147,8 +152,8 @@ and defaults sensibly:
 
 Failure boundaries follow the spec: an invalid `plugin.json` (or a containment
 or size violation, below) rejects the whole template; a malformed `mcp.json`
-invalidates only the MCP component; one bad skill or server entry skips only
-that skill or server, always with a named report line.
+or `hooks.json` invalidates only that component; one bad skill, server or hook
+entry skips only that entry, always with a named report line.
 
 Notes:
 
@@ -199,7 +204,7 @@ update of that agent (a "restamp"):
 ```bash
 ncl groups create --template <ref>          # dry run: show the update plan
 ncl groups create --template <ref> --yes    # apply it
-ncl groups restart --id <group-id>          # skill/MCP changes take effect
+ncl groups restart --id <group-id>          # skill/MCP/hook changes take effect
 ```
 
 With several groups stamped from the same plugin, pass `--id <group-id>` to
@@ -243,12 +248,61 @@ refuse to edit them; update the plugin and restamp instead. Restamping only
 works against the same plugin name: to switch an agent to a different plugin,
 create a new agent.
 
+## Hooks
+
+`hooks.json` (Agent Plugins 1.1.0) names scripts the plugin wants run while the
+agent works. A script gets one JSON object on stdin and may answer with one on
+stdout; the
+[spec](https://agent-plugins.org) defines both.
+
+| Moment | Runs | Can |
+| --- | --- | --- |
+| `SessionStart` | once per new conversation, before its first message; not after a restart | add context |
+| `UserPromptSubmit` | once per message, task and background message, before the agent sees it | add context, or block that message |
+| `PreToolUse` | before each tool call | block the call |
+| `PostToolUse` | after each tool call, also a failed one | add context |
+| `Stop` | when the agent has answered and nothing is waiting | send it back to work, at most 3 times in a row |
+
+- **Claude, OpenCode, Codex and Cursor.** With any other provider none of the
+  plugin's hooks run, and the log says so. Some moments are not reported:
+  - OpenCode: no `PostToolUse` after a cancelled call, or after a failed one when
+    the agent takes no further step.
+  - Codex: no `PostToolUse` after a patch or MCP call that failed, and no tool
+    hooks around its hosted web search or text typed into a running command.
+  - Cursor: no tool hooks around a web search or page fetch on its own servers,
+    and `PostToolUse` often gets a summary of the result, such as a file's length.
+    Text added after one call is cut at 10,000 characters for all hooks together.
+- **Where they run:** in the agent's container, with the agent's own rights and
+  the plugin folder as working directory. The standard image has `bash`, `node`,
+  `bun` and `perl`; it has no Python, Ruby or `jq`. Ship what you need in the
+  plugin, or add it to the group with `ncl groups config add-package`.
+- **What `prompt` holds:** the message as the agent sees it, with NanoClaw's
+  wrapper around the text, so search it instead of comparing it.
+- **A blocked message** goes no further. Its sender gets the reason; a task gets
+  it in its log. Other messages that arrived with it are answered as usual.
+- **Limits:** 30 seconds per run (120 for `Stop`), and 10,000 characters of
+  context or reason. A new message never waits for a `Stop` hook.
+- **A long MCP result** reaches the hook whole, also when the agent gets it cut
+  short.
+- **A hook that fails is ignored** and the work goes on, so hooks are helpers,
+  not a security boundary. They also see every message and tool call of the
+  agent: install only plugins you trust.
+- **What the log shows:** `logs/nanoclaw.log` names the plugin and the hook each
+  time one fails or blocks something. What a script wrote to stderr is there at
+  `LOG_LEVEL=debug`.
+- **To remove a hook,** delete it from the template's `hooks.json`,
+  [update the agent](#updating-a-stamped-agent) and restart it.
+- **Slash commands** (`/compact`, or `/name` for a skill) are checked like any
+  message, but go to Claude without added context: a command only works as the
+  first thing in a prompt. NanoClaw answers `/clear` and `/upload-trace` itself,
+  so no hook sees them.
+
 ## Security posture
 
 Plugin content is **data on the host and code only in the container**. The
 host process copies and validates plugin files but never executes anything
 inside them; stdio servers, skill scripts, and task script gates all run in
-the agent container. At stamp time NanoClaw enforces:
+the agent container, and so do hooks. At stamp time NanoClaw enforces:
 
 - **No symlinks, no special files.** The whole tree is walked with `lstat`;
   any symlink rejects the template outright (stricter than the spec, which a

@@ -41,6 +41,7 @@ import './providers/index.js';
 import './provider-contracts/index.js';
 import { createProvider } from './providers/factory.js';
 import { getProviderRuntimeContract, requireProviderName } from './providers/provider-registry.js';
+import { createPluginHooks } from './plugin-hooks/index.js';
 import { resolvePluginServer } from './plugin-mcp.js';
 import { registerProviderMemorySessionHook } from './provider-contracts/realize.js';
 import type { McpServerConfig } from './providers/types.js';
@@ -128,6 +129,7 @@ async function main(): Promise<void> {
     speed: config.speed,
   });
   registerProviderMemorySessionHook(providerName, provider, MEMORY_SESSION_HOOK);
+  const pluginHooks = createPluginHooks(provider, providerName, CWD);
 
   try {
     await runPollLoop({
@@ -136,6 +138,7 @@ async function main(): Promise<void> {
       providerName,
       cwd: CWD,
       systemContext: { instructions },
+      pluginHooks,
     });
   } finally {
     await mailbox.stop();
