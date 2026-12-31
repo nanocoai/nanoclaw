@@ -36,7 +36,7 @@ import {
   normalizeMessageContent,
   useMultiFileAuthState,
 } from '@whiskeysockets/baileys';
-import type { GroupMetadata, WAMessageKey, WAMessage, WASocket } from '@whiskeysockets/baileys';
+import type { AnyMessageContent, GroupMetadata, WAMessageKey, WAMessage, WASocket } from '@whiskeysockets/baileys';
 
 import { isSafeAttachmentName } from '../attachment-safety.js';
 import { readEnvFile } from '../env.js';
@@ -51,109 +51,6 @@ import type {
   InboundMessage,
   OutboundMessage,
 } from './adapter.js';
-
-/**
- * Waits between attempts when WhatsApp refuses a send on the delivery path.
- * The whole window (30s plus send time) stays inside the host's 60s delivery
- * deadline, so a refused message is never parked behind the session's later ones.
- * One delivery shares one set of waits, however many files it has.
- */
-export const DELIVERY_SEND_RETRY_DELAYS_MS: readonly number[] = [2_000, 8_000, 20_000];
-
-/**
- * A send WhatsApp refused for a reason that can clear on its own: Baileys'
- * prekey fetch answered `not-acceptable` (406), as it does while a recipient's
- * just-removed linked device is still in the cached device list. Anything else
- * (forbidden, bad jid, timeouts that may already have delivered) is not retried.
- */
-export function isTransientRefusal(err: unknown): boolean {
-  return err instanceof Error && (err.message === 'not-acceptable' || (err as { data?: unknown }).data === 406);
-}
-
-/**
- * Minimal TTL cache handed to Baileys as `userDevicesCache`, so the adapter can
- * drop cached device lists when a send is refused. Baileys' own default keeps
- * them for five minutes, which kept a removed device in every send's key fetch.
- */
-export function createTtlCache(ttlMs: number, now: () => number = Date.now) {
-  const entries = new Map<string, { value: unknown; expires: number }>();
-  return {
-    get<T>(key: string): T | undefined {
-      const entry = entries.get(key);
-      if (!entry) return undefined;
-      if (entry.expires <= now()) {
-        entries.delete(key);
-        return undefined;
-      }
-      return entry.value as T;
-    },
-    set<T>(key: string, value: T): void {
-      entries.set(key, { value, expires: now() + ttlMs });
-    },
-    del(key: string): void {
-      entries.delete(key);
-    },
-    flushAll(): void {
-      entries.clear();
-    },
-  };
-}
-
-/** Thrown when the socket dropped between attempts: nothing went out, so the caller queues for reconnect. */
-export class DisconnectedDuringRetry extends Error {
-  constructor(readonly lastError: unknown) {
-    super('WhatsApp disconnected while retrying a send');
-    this.name = 'DisconnectedDuringRetry';
-  }
-}
-
-/**
- * A send that failed because the socket is down, so nothing went out and it
- * can wait for the reconnect without risk of going twice. Besides a drop
- * between attempts this is Baileys' `Connection Closed` (428), thrown before
- * the message is written. Baileys can close its socket up to 30s before it
- * reports `connection: 'close'`; until then the adapter still reads as
- * connected and every send fails this way.
- */
-export function isConnectionDown(err: unknown): boolean {
-  if (err instanceof DisconnectedDuringRetry) return true;
-  return (err as { output?: { statusCode?: unknown } } | null)?.output?.statusCode === 428;
-}
-
-/**
- * Run `send`, retrying a transient refusal after each delay; rethrow any other
- * error at once, and the last refusal once the delays run out.
- *
- * A refused send must reach the host as an error: returning `undefined` makes
- * the host record the message as delivered.
- */
-export async function sendWithRetry<T>(opts: {
-  send: () => Promise<T>;
-  isConnected: () => boolean;
-  isRetryable?: (err: unknown) => boolean;
-  delaysMs?: readonly number[];
-  sleep?: (ms: number) => Promise<void>;
-  onRetry?: (err: unknown, attempt: number, delayMs: number) => void;
-}): Promise<T> {
-  const delays = opts.delaysMs ?? DELIVERY_SEND_RETRY_DELAYS_MS;
-  const isRetryable = opts.isRetryable ?? isTransientRefusal;
-  const sleep =
-    opts.sleep ??
-    ((ms: number) =>
-      new Promise<void>((resolve) => {
-        setTimeout(resolve, ms).unref?.();
-      }));
-  for (let attempt = 0; ; attempt++) {
-    try {
-      return await opts.send();
-    } catch (err) {
-      if (attempt >= delays.length || !isRetryable(err)) throw err;
-      opts.onRetry?.(err, attempt + 1, delays[attempt]);
-      await sleep(delays[attempt]);
-      if (!opts.isConnected()) throw new DisconnectedDuringRetry(err);
-    }
-  }
-}
 
 const baileysLogger = pino({ level: 'silent' });
 
@@ -208,6 +105,10 @@ const GROUP_SYNC_INTERVAL_MS = 24 * 60 * 60 * 1000; // 24h
 const GROUP_METADATA_CACHE_TTL_MS = 60_000; // 1 min for outbound sends
 const SENT_MESSAGE_CACHE_MAX = 256;
 const RECONNECT_DELAY_MS = 5000;
+/** Baileys' status for a send on a closed socket, thrown before the message is written. */
+const CONNECTION_CLOSED = 428;
+/** WhatsApp's answer when it refuses the key fetch that comes before a send. */
+const NOT_ACCEPTABLE = 406;
 const PENDING_QUESTIONS_MAX = 64;
 /**
  * Inbound media rides to the host as base64 in the message row, so it is capped
@@ -580,11 +481,7 @@ registerChannelAdapter('whatsapp', {
     let sock: WASocket;
     let connected = false;
     let shuttingDown = false;
-    // Logged out, or the reconnect failed twice: nothing will open a connection before a restart.
-    let gaveUp = false;
     let setupConfig: ChannelSetup;
-    // Baileys' device-list cache, held here so a refused send can drop stale lists before retrying.
-    const userDevicesCache = createTtlCache(5 * 60_000);
 
     // LID → phone JID mapping (WhatsApp's new ID system)
     const lidToPhoneMap: Record<string, string> = {};
@@ -592,14 +489,7 @@ registerChannelAdapter('whatsapp', {
     let botPhoneJid: string | undefined;
 
     // Outgoing queue for messages sent while disconnected
-    interface OutgoingText {
-      jid: string;
-      text: string;
-      mentions?: string[];
-      /** The question this text asks: answerable once it has gone out, not before. */
-      question?: PendingQuestion;
-    }
-    const outgoingQueue: OutgoingText[] = [];
+    const outgoingQueue: Array<{ jid: string; text: string; mentions?: string[] }> = [];
     let flushing = false;
 
     // Sent message cache for retry/re-encrypt requests
@@ -717,31 +607,17 @@ registerChannelAdapter('whatsapp', {
       flushing = true;
       try {
         log.info('Flushing outgoing message queue', { count: outgoingQueue.length });
-        // One set of retry waits per chat, so a chat that refuses everything holds up the rest once.
-        const waits = new Map<string, RetryWaits>();
-        while (outgoingQueue.length > 0 && connected) {
-          // Peek, so a send cut off by a disconnect keeps its place for the next flush. The host
-          // already counts these as delivered, so a refusal is retried here; one refused every
-          // time while connected is dropped, or it would stall the rest.
-          const item = outgoingQueue[0];
-          if (!waits.has(item.jid)) waits.set(item.jid, newRetryWaits());
-          let used = sock;
-          const send = () => {
-            used = sock;
-            return sendTextNow(item);
-          };
+        while (connected && outgoingQueue.length > 0) {
+          const { jid, text, mentions } = outgoingQueue[0];
+          const used = sock;
           try {
-            await sendRetryingRefusals(item.jid, send, waits.get(item.jid));
-            outgoingQueue.shift();
-            waits.delete(item.jid);
+            await sendNow(jid, textPayload(text, mentions));
           } catch (err) {
-            // The socket was replaced while this was failing, and its 'open' found this flush
-            // already running: carry on here with the new one.
-            if (sock !== used) continue;
-            if (!connected || isConnectionDown(err)) break;
-            outgoingQueue.shift();
-            log.error('Queued WhatsApp message refused, dropped', { jid: item.jid, err });
+            if (isConnectionDown(err, used)) return; // Keeps its place for the next flush.
+            if (sock !== used) continue; // Reconnected meanwhile: try again on the new socket.
+            log.error('Queued WhatsApp message refused, dropped', { jid, err });
           }
+          outgoingQueue.shift();
         }
       } finally {
         flushing = false;
@@ -831,10 +707,20 @@ registerChannelAdapter('whatsapp', {
       return { attachments: results, failures };
     }
 
-    async function sendTextNow({ jid, text, mentions, question }: OutgoingText): Promise<string | undefined> {
-      const payload: { text: string; mentions?: string[] } = { text };
-      if (mentions && mentions.length > 0) payload.mentions = mentions;
-      const sent = await sock.sendMessage(jid, payload);
+    function textPayload(text: string, mentions?: string[]): { text: string; mentions?: string[] } {
+      return mentions && mentions.length > 0 ? { text, mentions } : { text };
+    }
+
+    async function sendNow(jid: string, payload: AnyMessageContent): Promise<string | undefined> {
+      const used = sock;
+      const sent = await used.sendMessage(jid, payload).catch(async (err: unknown) => {
+        if ((err as { data?: unknown } | null)?.data !== NOT_ACCEPTABLE) throw err;
+        // Refused before anything went out, as when a linked device removed minutes ago
+        // is still in Baileys' device cache. Try once more with a fresh list.
+        log.warn('WhatsApp send refused, retrying with a fresh device list', { jid, err });
+        await used.userDevicesCache.flushAll();
+        return used.sendMessage(jid, payload);
+      });
       if (sent?.key?.id && sent.message) {
         sentMessageCache.set(sent.key.id, sent.message);
         if (sentMessageCache.size > SENT_MESSAGE_CACHE_MAX) {
@@ -842,116 +728,37 @@ registerChannelAdapter('whatsapp', {
           sentMessageCache.delete(oldest);
         }
       }
-      // Only now: a chat has one open question, and registering one still in the queue would
-      // let a reply to the question on screen answer the one nobody has seen.
-      if (question) {
-        pendingQuestions.set(jid, question);
-        if (pendingQuestions.size > PENDING_QUESTIONS_MAX) {
-          const oldest = pendingQuestions.keys().next().value!;
-          pendingQuestions.delete(oldest);
-        }
-      }
       return sent?.key?.id ?? undefined;
     }
 
-    /** The retry waits still unused; shared between sends that must fit one deadline. */
-    interface RetryWaits {
-      delaysMs: readonly number[];
-    }
-    const newRetryWaits = (): RetryWaits => ({ delaysMs: DELIVERY_SEND_RETRY_DELAYS_MS });
-
     /**
-     * Retry a delivery-path send that WhatsApp refused. Each retry first drops
-     * the cached device lists, so a linked device removed since the last
-     * refresh stops being included in the prekey fetch.
+     * Whether a failed send must wait for the reconnect. Baileys can close its socket
+     * up to 30s before it reports the close; until then sends throw Connection Closed.
      */
-    function sendRetryingRefusals<T>(jid: string, send: () => Promise<T>, waits = newRetryWaits()): Promise<T> {
-      return sendWithRetry({
-        send,
-        isConnected: () => connected,
-        delaysMs: waits.delaysMs,
-        onRetry: (err, attempt, delayMs) => {
-          waits.delaysMs = waits.delaysMs.slice(1);
-          userDevicesCache.flushAll();
-          log.warn('WhatsApp send refused, retrying with fresh device lists', { jid, attempt, delayMs, err });
-        },
-      });
-    }
-
-    /** The in-memory queue dies with the process: during shutdown the host must keep the row. */
-    function assertNotShuttingDown(): void {
-      if (shuttingDown) throw new Error('WhatsApp adapter is shutting down; message left for redelivery');
+    function isConnectionDown(err: unknown, used: WASocket): boolean {
+      const status = (err as { output?: { statusCode?: number } } | null)?.output?.statusCode;
+      return !connected || (sock === used && status === CONNECTION_CLOSED);
     }
 
     /**
-     * Queue a text for the host, which will record it as delivered: refused when no
-     * reconnect will come to send it, during shutdown or once the adapter gave up.
+     * Send a text, or queue it when the connection is down. Any other failure is
+     * thrown: the host records a normal return as delivered, and retries a throw.
      */
-    function queueDelivery(item: OutgoingText): void {
-      assertNotShuttingDown();
-      if (gaveUp) throw new Error('WhatsApp is disconnected and will not reconnect until restarted or re-linked');
-      queueForReconnect(item);
-    }
-
-    /** The host counts queued texts as delivered, so losing them must at least show in the log. */
-    function reportLostQueue(reason: string): void {
-      if (outgoingQueue.length === 0) return;
-      log.error('Queued WhatsApp messages will not be sent', { reason, chats: outgoingQueue.map((item) => item.jid) });
-    }
-
-    /** Hold a text until the next `connection: 'open'` flushes it. */
-    function queueForReconnect(item: OutgoingText): void {
-      outgoingQueue.push(item);
-      log.info('WA disconnected, message queued', { jid: item.jid, queueSize: outgoingQueue.length });
-    }
-
-    /**
-     * Send for the host's delivery path: a refused send is retried, then thrown,
-     * so the host retries and finally marks the row failed, never delivered.
-     * Only a dropped or closing socket (not a shutdown) queues for reconnect.
-     */
-    async function sendForDelivery(item: OutgoingText, waits = newRetryWaits()): Promise<string | undefined> {
-      if (!connected) {
-        queueDelivery(item);
-        return;
-      }
+    async function sendRawMessage(jid: string, text: string, mentions?: string[]): Promise<string | undefined> {
       const used = sock;
       try {
-        return await sendRetryingRefusals(item.jid, () => sendTextNow(item), waits);
+        if (connected) return await sendNow(jid, textPayload(text, mentions));
       } catch (err) {
-        if (isConnectionDown(err)) {
-          // A send can hang on a dead socket until long after the reconnect. That 'open' has been
-          // and gone, so nothing would flush the queue: send on the new socket instead.
-          if (connected && sock !== used) return sendForDelivery(item, waits);
-          // Straight to the queue: `connected` can still be true here, and another send would fail too.
-          queueDelivery(item);
-          return;
-        }
-        log.error('WhatsApp send failed', { jid: item.jid, err });
-        throw err;
+        if (!isConnectionDown(err, used)) throw err;
       }
-    }
-
-    async function sendRawMessage(jid: string, text: string, mentions?: string[]): Promise<string | undefined> {
-      const item: OutgoingText = { jid, text, mentions };
-      if (!connected) {
-        queueForReconnect(item);
-        return;
-      }
-      try {
-        return await sendTextNow(item);
-      } catch (err) {
-        outgoingQueue.push(item);
-        log.warn('Failed to send, message queued', { jid, err, queueSize: outgoingQueue.length });
-        return undefined;
-      }
+      outgoingQueue.push({ jid, text, mentions });
+      log.info('WA disconnected, message queued', { jid, queueSize: outgoingQueue.length });
+      return undefined;
     }
 
     // --- Socket creation ---
 
     async function connectSocket(): Promise<void> {
-      // Lists cached before the drop may have gone stale while we were offline.
-      userDevicesCache.flushAll();
       const { state, saveCreds } = await useMultiFileAuthState(authDir);
 
       const version = await resolveWaWebVersion();
@@ -966,7 +773,6 @@ registerChannelAdapter('whatsapp', {
         logger: baileysLogger,
         browser: Browsers.macOS('Chrome'),
         cachedGroupMetadata: async (jid: string) => getNormalizedGroupMetadata(jid),
-        userDevicesCache,
         getMessage: async (key: WAMessageKey) => {
           // Check in-memory cache first (recently sent messages)
           const cached = sentMessageCache.get(key.id || '');
@@ -1033,8 +839,6 @@ registerChannelAdapter('whatsapp', {
               log.error('Failed to reconnect, retrying in 5s', { err });
               setTimeout(() => {
                 connectSocket().catch((err2) => {
-                  gaveUp = true;
-                  reportLostQueue('reconnect failed');
                   log.error('Reconnection retry failed', { err: err2 });
                 });
               }, RECONNECT_DELAY_MS);
@@ -1044,8 +848,6 @@ registerChannelAdapter('whatsapp', {
             // the next start prompts for a fresh pair — stale creds would
             // 401 again and risk WhatsApp's "can't link new devices now"
             // cooldown.
-            gaveUp = true;
-            reportLostQueue('logged out');
             log.info('WhatsApp logged out');
             try {
               fs.rmSync(authDir, { recursive: true, force: true });
@@ -1313,7 +1115,15 @@ registerChannelAdapter('whatsapp', {
 
           const optionLines = options.map((o) => `  ${optionToCommand(o.label)}`).join('\n');
           const text = `*${title}*\n\n${question}\n\nReply with:\n${optionLines}`;
-          return sendForDelivery({ jid: platformId, text, question: { questionId, options } });
+          const msgId = await sendRawMessage(platformId, text);
+          if (msgId) {
+            pendingQuestions.set(platformId, { questionId, options });
+            if (pendingQuestions.size > PENDING_QUESTIONS_MAX) {
+              const oldest = pendingQuestions.keys().next().value!;
+              pendingQuestions.delete(oldest);
+            }
+          }
+          return msgId;
         }
 
         // Reaction → emoji on a message
@@ -1338,14 +1148,12 @@ registerChannelAdapter('whatsapp', {
         if (!text && !hasFiles) return;
 
         // Send file attachments (first file gets the caption, rest are captionless)
-        const waits = newRetryWaits();
         if (hasFiles) {
           let captionUsed = false;
-          let anyFileSent = false;
-          let closedSocket: WASocket | undefined;
-          assertNotShuttingDown();
+          let anySent = false;
+          let connectionDown = false;
           for (const file of message.files!) {
-            let used = sock;
+            const used = sock;
             try {
               const ext = path.extname(file.filename).toLowerCase();
               let caption: string | undefined;
@@ -1357,40 +1165,26 @@ registerChannelAdapter('whatsapp', {
               }
               const mediaMsg = buildMediaMessage(file.data, file.filename, ext, caption);
               if (captionMentions) mediaMsg.mentions = captionMentions;
-              const send = () => {
-                used = sock;
-                return sock.sendMessage(platformId, mediaMsg);
-              };
-              const sent = await sendRetryingRefusals(platformId, send, waits);
-              if (sent?.key?.id && sent.message) {
-                sentMessageCache.set(sent.key.id, sent.message);
-              }
-              anyFileSent = true;
+              await sendNow(platformId, mediaMsg);
+              anySent = true;
               if (caption) captionUsed = true;
             } catch (err) {
-              if (isConnectionDown(err)) closedSocket = used;
+              connectionDown = isConnectionDown(err, used);
               log.error('Failed to send file', { platformId, filename: file.filename, err });
             }
           }
-          // Nothing went out: throw before any text is sent, so the host retries the
-          // whole message instead of recording it delivered without its files.
-          // (A partial failure is only logged above: retrying would resend the files that went.)
-          // Except when the connection is down and there is text: the host's tries run out in
-          // seconds, so the text goes on to the reconnect queue below rather than being lost too.
-          // Down now, that is: if it is back, the host's retry can send the files as well.
-          const connectionDown = !connected || (closedSocket !== undefined && closedSocket === sock);
-          if (!anyFileSent && !(connectionDown && text)) {
+          if (captionUsed) return; // Text was sent as caption
+          // Let the host retry the whole message. While the connection is down its tries
+          // run out in seconds, so the text goes to the reconnect queue below instead.
+          if (!anySent && !(connectionDown && text)) {
             throw new Error(`WhatsApp: none of ${message.files!.length} attachment(s) could be sent`);
           }
-          if (captionUsed) return; // Text was sent as caption
         }
 
         if (text) {
           const { text: formatted, mentions } = formatWhatsApp(text);
           const prefixed = WHATSAPP_SHARED ? `${ASSISTANT_NAME}: ${formatted}` : formatted;
-          // A refusal is thrown even when some file went out: the host's retry sends that
-          // file twice, but swallowing it would lose the text with nobody told.
-          return sendForDelivery({ jid: platformId, text: prefixed, mentions }, waits);
+          return sendRawMessage(platformId, prefixed, mentions);
         }
       },
 
@@ -1405,7 +1199,6 @@ registerChannelAdapter('whatsapp', {
       async teardown() {
         shuttingDown = true;
         connected = false;
-        reportLostQueue('shutdown');
         sock?.end(undefined);
         log.info('WhatsApp adapter shut down');
       },
