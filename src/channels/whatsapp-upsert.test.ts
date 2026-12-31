@@ -198,9 +198,13 @@ describe('a send that fails', () => {
   const text = { kind: 'chat', content: { text: 'hello' } };
   const withFile = { ...text, files: [{ filename: 'a.pdf', data: Buffer.from('x') }] };
   const sentTexts = () => fixture.send.mock.calls.map(([, message]) => message.text ?? message.caption);
+  const onAction = vi.fn(async (_questionId: string, _value: string) => 'accepted');
+  const onInbound = vi.fn();
   let adapter: ChannelAdapter;
 
   beforeEach(async () => {
+    onAction.mockClear();
+    onInbound.mockClear();
     vi.stubGlobal(
       'fetch',
       vi.fn(async () => new Response('2.3000.123456')),
@@ -210,8 +214,8 @@ describe('a send that fails', () => {
     fixture.send.mockReset().mockResolvedValue({ key: { id: 'sent' } });
     adapter = (await fixture.registrations.get('whatsapp')!.factory())!;
     const setup = adapter.setup({
-      onAction: vi.fn(),
-      onInbound: vi.fn(),
+      onAction,
+      onInbound,
       onMetadata: vi.fn(),
     } as unknown as ChannelSetup);
     await vi.waitFor(() => expect(fixture.handlers.has('connection.update')).toBe(true));
@@ -309,5 +313,125 @@ describe('a send that fails', () => {
     });
     connection('open');
     await vi.waitFor(() => expect(sentTexts()).toEqual(['hello', 'hello', 'next']));
+  });
+
+  describe('and is a question that has to wait in the queue', () => {
+    const answered = () => onAction.mock.calls.map(([id]) => id);
+    const ask = (questionId: string) =>
+      adapter.deliver('c@g.us', null, {
+        kind: 'chat-sdk',
+        content: {
+          type: 'ask_question',
+          questionId,
+          title: questionId,
+          question: 'Allow?',
+          options: [
+            { label: 'Approve', value: 'approve', selectedLabel: 'Approved' },
+            { label: 'Not now', value: 'reject', selectedLabel: 'Rejected' },
+          ],
+        },
+      });
+    /** WhatsApp marks a message it held while we were offline 'append'. */
+    const reply = (type: 'notify' | 'append', conversation: string) =>
+      fixture.handlers.get('messages.upsert')!({
+        type,
+        messages: [
+          {
+            key: { remoteJid: 'c@g.us', participant: 'owner@s.whatsapp.net', id: 'reply' },
+            messageTimestamp: 1,
+            message: { conversation },
+          },
+        ],
+      });
+    /** Drops the connection, asks, and returns the commands each question shows once it is sent. */
+    async function askOffline(...ids: string[]): Promise<string[][]> {
+      drop();
+      for (const id of ids) await ask(id);
+      await reopen();
+      await vi.waitFor(() => expect(fixture.send).toHaveBeenCalledTimes(ids.length));
+      await new Promise(setImmediate);
+      return sentTexts().map((sentText) => String(sentText).match(/\/\S+/g)!);
+    }
+
+    it('shows commands with a code of its own, and is answered by them', async () => {
+      const [first, second] = await askOffline('first', 'second');
+      expect(first).toEqual([expect.stringMatching(/^\/approve-\d{4}$/), expect.stringMatching(/^\/not-now-\d{4}$/)]);
+      // No two codes differ in only one digit.
+      expect(Number(second[0].slice(-4)) - Number(first[0].slice(-4))).toBe(11);
+      await reply('notify', first[0]);
+      await reply('append', second[1].toUpperCase());
+      expect(onAction.mock.calls.map(([id, value]) => [id, value])).toEqual([
+        ['first', 'approve'],
+        ['second', 'reject'],
+      ]);
+      await reply('notify', first[0]);
+      expect(onInbound).toHaveBeenCalledTimes(1); // Closed: the agent gets it as a message.
+    });
+
+    it.each(['notify', 'append'] as const)('is never answered without its code (%s)', async (type) => {
+      await askOffline('queued');
+      await reply(type, '/approve');
+      expect(answered()).toEqual([]);
+      expect(onInbound).toHaveBeenCalledTimes(1);
+    });
+
+    it('leaves a reply that WhatsApp held to the question before it, also after another drop', async () => {
+      await ask('seen');
+      await askOffline('queued');
+      await askOffline();
+      await reply('append', '/approve');
+      expect(answered()).toEqual(['seen']);
+    });
+
+    it('does not let a live reply without the code answer the question before it while it is open', async () => {
+      await ask('seen');
+      const [first, second] = await askOffline('first', 'second');
+      await reply('notify', '/approve');
+      expect(answered()).toEqual([]);
+      await reply('notify', second[0]);
+      await reply('notify', '/approve');
+      expect(answered()).toEqual(['second']);
+      await reply('notify', first[0]);
+      await reply('notify', '/approve');
+      expect(answered()).toEqual(['second', 'first', 'seen']);
+    });
+
+    it.each(['after it', 'while it goes out'])('leaves a question sent straight away, %s, as it is', async (when) => {
+      drop();
+      await ask('queued');
+      await vi.waitFor(() => expect(fixture.handlers.has('connection.update')).toBe(true));
+      let sent!: (message: unknown) => void;
+      fixture.send.mockReturnValueOnce(new Promise((resolve) => (sent = resolve)));
+      connection('open');
+      const release = async () => {
+        sent({ key: { id: 'sent' } });
+        await new Promise(setImmediate);
+      };
+      if (when === 'after it') await release();
+      await ask('direct');
+      await release();
+      await reply('notify', '/approve');
+      expect(answered()).toEqual(['direct']);
+    });
+
+    it('takes no time to look for a code in a long text of digits', async () => {
+      const started = performance.now();
+      await reply('notify', `${'1'.repeat(65_000)}x`);
+      expect(onInbound).toHaveBeenCalledTimes(1);
+      expect(performance.now() - started).toBeLessThan(2_000);
+    });
+
+    it('needs no code when it is sent straight away', async () => {
+      await ask('direct');
+      expect(sentTexts()[0]).toContain('  /approve\n  /not-now');
+      await reply('notify', '/approve');
+      expect(answered()).toEqual(['direct']);
+    });
+
+    it('does not take a question sent straight away for one with a code', async () => {
+      await ask('direct');
+      await reply('notify', '/approve-1234');
+      expect(answered()).toEqual([]);
+    });
   });
 });
