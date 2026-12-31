@@ -273,14 +273,16 @@ async function maintainSessionMailbox(
   // MODULE-HOOK:scheduling-recurrence:end
 
   if (isTaskThread(session.thread_id)) {
-    const liveTasks = mailbox.countLiveTasks();
+    const spent = () =>
+      shouldCloseTaskSession(session.thread_id, isContainerRunning(session.id), mailbox.countLiveTasks());
     // Nothing sweeps a closed session, so closing it under a survivor of a host
     // restart would leave that container unsupervised.
     if (
-      shouldCloseTaskSession(session.thread_id, isContainerRunning(session.id), liveTasks) &&
+      spent() &&
       !(await mayHaveUnregisteredContainer(session.id)) &&
-      // A wake may have started during the await.
-      !hasHostRuntime(session.id)
+      // A wake may have started, or a task been added, during the await.
+      !hasHostRuntime(session.id) &&
+      spent()
     ) {
       await updateSession(session.id, { status: 'closed' });
       log.info('Closed spent task session', { sessionId: session.id, threadId: session.thread_id });

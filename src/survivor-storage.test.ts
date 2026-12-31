@@ -12,9 +12,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { SupervisedHandle, SupervisedSnapshot } from './drivers/session-events.js';
 
-const { TEST_DIR, snapshots } = vi.hoisted(() => ({
+const { TEST_DIR, snapshots, runtime } = vi.hoisted(() => ({
   TEST_DIR: `/tmp/nanoclaw-test-survivor-storage-${process.pid}`,
   snapshots: [] as unknown[],
+  runtime: { onList: async (): Promise<void> => {} },
 }));
 
 vi.mock('./config.js', async () => ({
@@ -22,7 +23,13 @@ vi.mock('./config.js', async () => ({
   DATA_DIR: TEST_DIR,
 }));
 vi.mock('./drivers/index.js', () => ({
-  getSessionDriver: () => ({ listSessions: async () => snapshots, capabilities: () => ({}) }),
+  getSessionDriver: () => ({
+    listSessions: async () => {
+      await runtime.onList();
+      return snapshots;
+    },
+    capabilities: () => ({}),
+  }),
   isSessionEventsDriver: () => false,
 }));
 // The wake itself is not under test, and an unblocked one would build a real spawn.
@@ -68,6 +75,7 @@ describe('storage of a container that survived a host crash', () => {
   beforeEach(async () => {
     vi.mocked(requestWake).mockClear();
     snapshots.length = 0;
+    runtime.onList = async () => {};
     _resetAdoptionRetryStateForTesting();
     resetGatewayProvider({
       kind: 'fixture',
@@ -195,6 +203,27 @@ describe('storage of a container that survived a host crash', () => {
     await retryPendingAdoptions();
     await reconcileSession(SESS);
     expect((await getSession(SESS))!.status).toBe('closed');
+  });
+
+  it('leaves a task session open when a task is added while the runtime is asked', async () => {
+    await getDb().run('UPDATE sessions SET thread_id = ? WHERE id = ?', 'system:tasks:t-1', SESS);
+    await expireLease();
+    snapshots.length = 0;
+    const onList = vi.fn(async () => {
+      if (onList.mock.calls.length > 1) return;
+      // Its own connection, as another caller has: a nested mailbox session is refused.
+      const db = new Database(inboundDbPath(AG, SESS));
+      db.exec(
+        `CREATE TEMP TABLE added AS SELECT * FROM messages_in WHERE id = 'm-1';
+         UPDATE added SET id = 'task-new', kind = 'task', status = 'pending', seq = seq + 2;
+         INSERT INTO messages_in SELECT * FROM added;`,
+      );
+      db.close();
+    });
+    runtime.onList = onList;
+    await reconcileSession(SESS);
+    expect(onList).toHaveBeenCalled();
+    expect((await getSession(SESS))!.status).toBe('active');
   });
 
   it('has its claim cleared once it is really gone', async () => {
