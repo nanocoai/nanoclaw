@@ -54,26 +54,19 @@ function formatData(data: Record<string, unknown>): string {
   return parts.length ? ' ' + parts.join(' ') : '';
 }
 
-function ts(): string {
-  const d = new Date();
-  const hh = String(d.getHours()).padStart(2, '0');
-  const mm = String(d.getMinutes()).padStart(2, '0');
-  const ss = String(d.getSeconds()).padStart(2, '0');
-  const ms = String(d.getMilliseconds()).padStart(3, '0');
-  return `${hh}:${mm}:${ss}.${ms}`;
-}
-
 function emit(level: Level, msg: string, data?: Record<string, unknown>): void {
   if (LEVELS[level] < threshold) return;
   const tag = `${COLORS[level]}${level.toUpperCase()}${level === 'fatal' ? FULL_RESET : RESET}`;
   const stream = LEVELS[level] >= LEVELS.warn ? process.stderr : process.stdout;
   /* eslint-disable no-catch-all/no-catch-all -- logging must never throw: a throw here reaches uncaughtException, which exits the host */
   try {
-    stream.write(`[${ts()}] ${tag} ${MSG_COLOR}${msg}${RESET}${data ? formatData(data) : ''}\n`);
+    stream.write(`[${new Date().toISOString()}] ${tag} ${MSG_COLOR}${msg}${RESET}${data ? formatData(data) : ''}\n`);
   } catch {
     // e.g. a throwing getter on the data bag itself, read before safeStringify sees it.
     try {
-      process.stderr.write(`[${ts()}] ${tag} ${MSG_COLOR}${msg}${RESET} [log data unserializable]\n`);
+      process.stderr.write(
+        `[${new Date().toISOString()}] ${tag} ${MSG_COLOR}${msg}${RESET} [log data unserializable]\n`,
+      );
     } catch {
       /* nowhere left to report it */
     }

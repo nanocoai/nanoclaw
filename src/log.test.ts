@@ -207,3 +207,29 @@ describe('log err formatting', () => {
     expect(out).toContain('opaqueRef: "docker-1700000000000"');
   });
 });
+
+describe('log lines', () => {
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  });
+
+  it('start with the full ISO timestamp, so a line can be dated without its neighbours', () => {
+    vi.useFakeTimers({ toFake: ['Date'], now: new Date('2026-01-31T14:19:28.277Z') });
+    const write = vi.spyOn(process.stderr, 'write').mockReturnValue(true);
+    log.error('it broke');
+    expect(write.mock.calls[0][0]).toMatch(/^\[2026-01-31T14:19:28\.277Z\] /);
+  });
+
+  it('keep the timestamp when the data cannot be logged', () => {
+    vi.useFakeTimers({ toFake: ['Date'], now: new Date('2026-01-31T14:19:28.277Z') });
+    const write = vi.spyOn(process.stderr, 'write').mockReturnValue(true);
+    const data = {
+      get bad(): never {
+        throw new Error('getter');
+      },
+    };
+    log.error('it broke', data);
+    expect(write.mock.calls[0][0]).toMatch(/^\[2026-01-31T14:19:28\.277Z\] .*\[log data unserializable\]/);
+  });
+});
