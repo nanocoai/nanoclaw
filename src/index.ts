@@ -18,6 +18,7 @@ import { closeDb, initDb } from './db/connection.js';
 import { runMigrations } from './db/migrations/index.js';
 import { getSessionDriver } from './drivers/index.js';
 import { startActiveDeliveryPoll, startSweepDeliveryPoll, setDeliveryAdapter, stopDeliveryPolls } from './delivery.js';
+import { registerHealthEndpoint } from './health.js';
 import { startHostInstanceLease, stopHostInstanceLease } from './host-instance.js';
 import { startHostSweep, stopHostSweep } from './host-sweep.js';
 import { startHostModules, stopHostModules } from './host-lifecycle.js';
@@ -187,6 +188,9 @@ async function main(): Promise<void> {
 
   // 9. Start the `ncl` CLI socket server (data/ncl.sock).
   await startCliServer();
+
+  // 10. Serve /webhook/health once startup is complete.
+  registerHealthEndpoint();
 
   log.info('NanoClaw running');
 

@@ -153,10 +153,54 @@ function unparkDelivery(sessionId: string, messageId: string): void {
  */
 const backgroundDrains = new Set<Promise<void>>();
 
+/**
+ * Per session, when a drain first saw each due row that is not yet delivered
+ * (parked rows included), on the host clock. Each successful queue read
+ * replaces the session's entry with exactly what is due now, keeping first-seen
+ * times, so a row that left the queue any way leaves here too. Feeds
+ * getDeliveryBacklog; in memory, so ages restart with the host.
+ */
+const undeliveredSince = new Map<string, Map<string, number>>();
+
+function trackUndelivered(sessionId: string, dueIds: Iterable<string>, now: number): void {
+  const previous = undeliveredSince.get(sessionId);
+  const next = new Map<string, number>();
+  for (const id of dueIds) next.set(id, previous?.get(id) ?? now);
+  if (next.size === 0) undeliveredSince.delete(sessionId);
+  else undeliveredSince.set(sessionId, next);
+}
+
+function settleUndelivered(sessionId: string, messageId: string): void {
+  const rows = undeliveredSince.get(sessionId);
+  if (!rows) return;
+  rows.delete(messageId);
+  if (rows.size === 0) undeliveredSince.delete(sessionId);
+}
+
+export interface DeliveryBacklog {
+  /** Due outbound rows not yet delivered or marked failed, across active sessions. */
+  undelivered: number;
+  /** How long the oldest of them has been due, as seen by this host process; null when none. */
+  oldestUndeliveredAgeMs: number | null;
+}
+
+export function getDeliveryBacklog(now: number = Date.now()): DeliveryBacklog {
+  let undelivered = 0;
+  let oldest: number | null = null;
+  for (const rows of undeliveredSince.values()) {
+    for (const since of rows.values()) {
+      undelivered++;
+      if (oldest === null || since < oldest) oldest = since;
+    }
+  }
+  return { undelivered, oldestUndeliveredAgeMs: oldest === null ? null : Math.max(0, now - oldest) };
+}
+
 export function _resetDeliveryStateForTesting(): void {
   inflightDeliveries.clear();
   overdueDeliveries.clear();
   backgroundDrains.clear();
+  undeliveredSince.clear();
 }
 
 export interface ChannelDeliveryAdapter {
@@ -259,7 +303,11 @@ async function pollSweep(): Promise<void> {
   const startedAt = Date.now();
 
   try {
-    await deliverToSessions(await getActiveSessions());
+    const sessions = await getActiveSessions();
+    // The sweep covers every active session, so backlog entries for any other session are stale.
+    const active = new Set(sessions.map((session) => session.id));
+    for (const sessionId of undeliveredSince.keys()) if (!active.has(sessionId)) undeliveredSince.delete(sessionId);
+    await deliverToSessions(sessions);
   } catch (err) {
     log.error('Sweep delivery poll error', { err });
   }
@@ -344,8 +392,12 @@ async function drainSession(session: Session): Promise<void> {
           .filter((candidate) => !delivered.has(candidate.id) && !parked.has(candidate.id)),
       };
     });
-    if (!existing) return;
+    if (!existing) {
+      undeliveredSince.delete(session.id);
+      return;
+    }
     ({ delivered, pending } = existing);
+    trackUndelivered(session.id, [...parked, ...pending.map((row) => row.id)], Date.now());
   } catch (err) {
     log.error('Session mailbox delivery failed', {
       agentGroupId: agentGroup.id,
@@ -416,6 +468,7 @@ async function completeDelivery(
   await withExistingMailboxSession(agentGroup.id, session.id, (mailbox) =>
     mailbox.markDelivered(msg.id, platformMsgId ?? null),
   );
+  settleUndelivered(session.id, msg.id);
   await clearAttemptRow(msg.id);
   if (msg.kind !== 'system' && msg.channelType !== 'agent') {
     pauseTypingRefreshAfterDelivery(session.id);
@@ -478,6 +531,7 @@ async function failDelivery(
 async function markFailed(msg: OutboundMessage, session: Session, agentGroup: AgentGroup): Promise<void> {
   try {
     await withExistingMailboxSession(agentGroup.id, session.id, (mailbox) => mailbox.markDeliveryFailed(msg.id));
+    settleUndelivered(session.id, msg.id);
     await clearAttemptRow(msg.id);
   } catch (markErr) {
     log.error('Failed to record permanent delivery failure', {

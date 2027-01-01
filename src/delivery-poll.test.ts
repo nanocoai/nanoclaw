@@ -39,14 +39,26 @@ vi.mock('./db/agent-groups.js', async () => {
 
 vi.mock('./db/sessions.js', async () => {
   const actual = await vi.importActual<typeof import('./db/sessions.js')>('./db/sessions.js');
-  return { ...actual, getRunningSessions: vi.fn(actual.getRunningSessions) };
+  return {
+    ...actual,
+    getRunningSessions: vi.fn(actual.getRunningSessions),
+    getActiveSessions: vi.fn(actual.getActiveSessions),
+  };
 });
 
 const TEST_DIR = '/tmp/nanoclaw-test-delivery-poll';
 
 import { closeDb, createAgentGroup, createMessagingGroup, initTestDb, runMigrations } from './db/index.js';
-import { getRunningSessions } from './db/sessions.js';
-import { deliverToSessions, setDeliveryAdapter, startActiveDeliveryPoll, stopDeliveryPolls } from './delivery.js';
+import { getActiveSessions, getRunningSessions } from './db/sessions.js';
+import {
+  _resetDeliveryStateForTesting,
+  deliverToSessions,
+  getDeliveryBacklog,
+  setDeliveryAdapter,
+  startActiveDeliveryPoll,
+  startSweepDeliveryPoll,
+  stopDeliveryPolls,
+} from './delivery.js';
 import { log } from './log.js';
 import { outboundDbPath } from './mailbox/sqlite/paths.js';
 import { resolveSession } from './session-manager.js';
@@ -97,6 +109,7 @@ beforeEach(async () => {
 
 afterEach(async () => {
   stopDeliveryPolls();
+  _resetDeliveryStateForTesting();
   vi.useRealTimers();
   vi.restoreAllMocks();
   await closeDb();
@@ -190,5 +203,66 @@ describe('active poll cadence', () => {
 
     // t=0 (runs until 1500) → breather 100 ms → t=1600 (until 3100) → t=3200.
     expect(startedAt.map((t) => t - startedAt[0])).toEqual([0, 1600, 3200]);
+  });
+});
+
+describe('delivery backlog', () => {
+  function failingAdapter(): void {
+    setDeliveryAdapter({
+      deliver: async () => {
+        throw new Error('channel down');
+      },
+    });
+  }
+
+  it('is empty before any drain has seen a due row', () => {
+    expect(getDeliveryBacklog()).toEqual({ undelivered: 0, oldestUndeliveredAgeMs: null });
+  });
+
+  it('ages a row from the first drain that saw it, until it is delivered', async () => {
+    const [session] = await seedSessions(1);
+    vi.spyOn(log, 'warn').mockImplementation(() => {});
+    failingAdapter();
+    const before = Date.now();
+    await deliverToSessions([session]);
+    const after = Date.now();
+
+    const first = getDeliveryBacklog(after + 60_000);
+    expect(first.undelivered).toBe(1);
+    expect(first.oldestUndeliveredAgeMs).toBeGreaterThanOrEqual(60_000);
+    expect(first.oldestUndeliveredAgeMs).toBeLessThanOrEqual(after + 60_000 - before);
+
+    // A later failed drain keeps the first-seen time.
+    await deliverToSessions([session]);
+    expect(getDeliveryBacklog(after + 60_000)).toEqual(first);
+
+    setDeliveryAdapter({ deliver: async () => 'pm' });
+    await deliverToSessions([session]);
+    expect(getDeliveryBacklog()).toEqual({ undelivered: 0, oldestUndeliveredAgeMs: null });
+  });
+
+  it('drops a row once it is marked failed for good', async () => {
+    const [session] = await seedSessions(1);
+    vi.spyOn(log, 'warn').mockImplementation(() => {});
+    vi.spyOn(log, 'error').mockImplementation(() => {});
+    failingAdapter();
+    await deliverToSessions([session]);
+    await deliverToSessions([session]);
+    expect(getDeliveryBacklog().undelivered).toBe(1);
+
+    await deliverToSessions([session]); // third attempt: MAX_DELIVERY_ATTEMPTS
+    expect(getDeliveryBacklog().undelivered).toBe(0);
+  });
+
+  it('the sweep forgets sessions that are no longer active', async () => {
+    const [session] = await seedSessions(1);
+    vi.spyOn(log, 'warn').mockImplementation(() => {});
+    failingAdapter();
+    await deliverToSessions([session]);
+    expect(getDeliveryBacklog().undelivered).toBe(1);
+
+    vi.mocked(getActiveSessions).mockResolvedValue([]);
+    startSweepDeliveryPoll();
+    await vi.waitFor(() => expect(getDeliveryBacklog().undelivered).toBe(0));
   });
 });
