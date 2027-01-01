@@ -37,6 +37,16 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
+describe('startTypingRefresh', () => {
+  it('says whether it started the refresh or joined one already running', () => {
+    captureAdapter();
+    expect(startTypingRefresh('sess-1', 'ag-1', 'slack', 'slack:C1', null)).toBe(true);
+    expect(startTypingRefresh('sess-1', 'ag-1', 'slack', 'slack:C1', null)).toBe(false);
+    stopTypingRefresh('sess-1');
+    expect(startTypingRefresh('sess-1', 'ag-1', 'slack', 'slack:C1', null)).toBe(true);
+  });
+});
+
 describe('startTypingRefresh — instance forwarding', () => {
   it('immediate tick passes the instance to the adapter', async () => {
     const calls = captureAdapter();

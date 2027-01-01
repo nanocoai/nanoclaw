@@ -97,6 +97,7 @@ function isHeartbeatFresh(agentGroupId: string, sessionId: string): boolean {
   }
 }
 
+/** Returns true when this call started the refresh, false when one was already running. */
 export function startTypingRefresh(
   sessionId: string,
   agentGroupId: string,
@@ -104,7 +105,7 @@ export function startTypingRefresh(
   platformId: string,
   threadId: string | null,
   instance?: string,
-): void {
+): boolean {
   const existing = typingRefreshers.get(sessionId);
   if (existing) {
     // Already refreshing. Fire an immediate tick for the new inbound
@@ -125,7 +126,7 @@ export function startTypingRefresh(
     existing.platformId = platformId;
     existing.threadId = threadId;
     existing.instance = instance;
-    return;
+    return false;
   }
 
   // Immediate tick + periodic refresh.
@@ -162,6 +163,7 @@ export function startTypingRefresh(
     startedAt,
     pausedUntil: 0,
   });
+  return true;
 }
 
 /**

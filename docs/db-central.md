@@ -408,6 +408,35 @@ CREATE TABLE agent_message_policies (
 - Access layer: `src/modules/agent-to-agent/db/agent-message-policies.ts`
 - **Readers/writers:** `src/cli/resources/policies.ts`; approved messages create a row in `pending_approvals` (see §1.11) via the a2a send path.
 
+### 1.19 `conversation_timeline`
+
+Each conversation's top-level talk, recorded as the Host sees it: one row for a session's root (the first user message that woke it) and one for each delivered top-level agent post. The session backfill seeds a new or long-idle session from these rows with one read, instead of opening each sibling session's mailbox.
+
+```sql
+CREATE TABLE conversation_timeline (
+  id                  TEXT PRIMARY KEY,   -- '<session id>:root' or '<session id>:out:<outbound message id>'
+  agent_group_id      TEXT NOT NULL,
+  messaging_group_id  TEXT NOT NULL,
+  session_id          TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+  timestamp           TEXT NOT NULL,
+  sender              TEXT NOT NULL,
+  sender_id           TEXT NOT NULL,
+  text                TEXT NOT NULL,      -- at most 4000 characters
+  self                INTEGER NOT NULL,   -- 1 = written by the agent itself
+  platform_message_id TEXT
+);
+CREATE INDEX idx_conversation_timeline_conversation
+  ON conversation_timeline(agent_group_id, messaging_group_id, timestamp);
+CREATE INDEX idx_conversation_timeline_session ON conversation_timeline(session_id);
+```
+
+- A session's rows are deleted with the session (`ON DELETE CASCADE`), and a chat's rows by the chat delete. There is no foreign key to the chat: with two, an insert can deadlock with a chat delete on PostgreSQL. A row is inserted only while its session still has that chat, so a recording that lands after the delete leaves nothing.
+- A post a session sends to another chat is not recorded.
+- A new session's root is the message it was created for. For a session that existed before the message now waking it, with no root recorded, the root is read from its own mailbox, so a later message is never recorded as the root.
+- Rows older than the backfill horizon (`ECHO_MAX_AGE_MS`, by the Host's clock) are never read, and are deleted when their conversation records its next row.
+- Access layer: `src/modules/cross-session-context/timeline.ts`
+- **Writers:** `src/router.ts` (roots), `src/delivery.ts` (top-level posts). **Reader:** `src/modules/cross-session-context/backfill.ts`.
+
 ---
 
 ## 2. Migration system
@@ -446,6 +475,7 @@ Several early migrations were later renamed/retired and replaced by "module" fil
 | 21 | `approval-question-render-metadata` | `021-approval-question.ts` | `question` card-body column on all three approval tables so terminal edits retain the original request |
 | 22 | `messaging-group-detached-at` | `022-messaging-group-detached.ts` | `messaging_groups.detached_at` — records when the bot left a channel without deleting its wiring |
 | 26 | `pending-question-body` | `026-pending-question-body.ts` | `pending_questions.question` — the card body, so an answered ask_user_question card keeps its question |
+| 27 | `conversation-timeline` | `027-conversation-timeline.ts` | `conversation_timeline` — each conversation's top-level talk, read by the session backfill (see §1.19) |
 
 Numbers 5 and 6 are intentionally absent — migrations were renumbered during early development.
 

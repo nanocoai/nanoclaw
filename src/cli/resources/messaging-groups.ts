@@ -250,6 +250,9 @@ registerResource({
             await db.run(`DELETE FROM wake_signals WHERE session_id IN (${sessionIds})`, id)
           ).changes;
           counts.sessions = (await db.run('DELETE FROM sessions WHERE messaging_group_id = ?', id)).changes;
+          // A kept session's recorded top-level talk from this chat (cross-session-context timeline.ts);
+          // the deleted sessions took theirs with them.
+          await db.run('DELETE FROM conversation_timeline WHERE messaging_group_id = ?', id);
           if (hasAgentDestinations) {
             destinationOwners = (
               await db.all<{ agent_group_id: string }>(
