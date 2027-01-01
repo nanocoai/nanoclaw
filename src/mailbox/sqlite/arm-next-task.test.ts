@@ -57,6 +57,25 @@ describe('armNextTask', () => {
     expect(getCompletedRecurring(db)).toHaveLength(0);
   });
 
+  it('arms a finished run once: a second caller that read the same run arms nothing', async () => {
+    const db = freshDb();
+    completedRecurringOriginal(db, 'task-original');
+    const mailbox = wrapSqliteInbound(db);
+    const next = (id: string) => ({
+      id,
+      seriesId: 'task-original',
+      processAfter: new Date(Date.now() + 3_600_000).toISOString(),
+      recurrence: '0 9 * * *',
+      content: JSON.stringify({ prompt: 'noop' }),
+    });
+
+    expect(await mailbox.armNextTask('task-original', next('task-next-a'))).toBe(true);
+    expect(await mailbox.armNextTask('task-original', next('task-next-b'))).toBe(false);
+
+    expect(mailbox.getTask('task-next-a')?.id).toBe('task-next-a');
+    expect(mailbox.getTask('task-next-b')).toBeUndefined();
+  });
+
   it('a failure mid-pair leaves the recurrence intact for a clean retry', async () => {
     const db = freshDb();
     completedRecurringOriginal(db, 'task-original');
