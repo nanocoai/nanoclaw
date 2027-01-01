@@ -3,7 +3,13 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 // Keep the SDK's system trust order and its proxy-only fallback.
-const SYSTEM_CA_PATHS = ['/etc/ssl/cert.pem', '/etc/ssl/certs/ca-certificates.crt', '/etc/pki/tls/certs/ca-bundle.crt'];
+// macOS/BSD/Alpine, Debian/Ubuntu/Arch, RHEL/Fedora, openSUSE/SLES.
+const SYSTEM_CA_PATHS = [
+  '/etc/ssl/cert.pem',
+  '/etc/ssl/certs/ca-certificates.crt',
+  '/etc/pki/tls/certs/ca-bundle.crt',
+  '/etc/ssl/ca-bundle.pem',
+];
 
 export function combinedCaBundle(certificate: string): string | undefined {
   for (const file of SYSTEM_CA_PATHS) {
