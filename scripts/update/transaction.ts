@@ -9,7 +9,7 @@ import { pinnedBunVersion } from '../provider-contract-verifier.js';
 import { refreshInstalledSkills, type SkillsRefreshReport } from '../update-skills.js';
 import { stampChannel, type UpdateChannel } from './channel.js';
 import { claimCutoverLock } from './cutover-lock.js';
-import { assertLockfilesUnmarked, lockfileNote, resolveLockfileConflicts } from './lockfiles.js';
+import { assertLockfilesUnmarked, lockfileNote, resolveLockfileConflicts, stageMergedManifests } from './lockfiles.js';
 import {
   createCommandRunner,
   defaultServiceEnvironment,
@@ -63,6 +63,8 @@ export interface UpdateState {
   changedFiles: string[];
   /** Lockfile conflicts the controller resolved by regenerating them. */
   regeneratedLockfiles?: string[];
+  /** Manifest conflicts the controller resolved by merging the dependency lists. */
+  mergedManifests?: string[];
   requirements: UpdateRequirement[];
   skillRefresh?: SkillsRefreshReport;
   service?: ServiceHandle;
@@ -398,7 +400,14 @@ export function prepareUpdate(options: PrepareOptions, runtime = createUpdateRun
   }
 
   if (!applied.ok) {
-    const lockfiles = strategy === 'merge' ? resolveLockfileConflicts(runtime.runner, stageRoot) : undefined;
+    if (strategy === 'merge') {
+      // Saved before the lockfiles: a run killed there resumes knowing which lockfiles to regenerate.
+      const manifests = stageMergedManifests(runtime.runner, stageRoot);
+      if (manifests.length > 0) state.mergedManifests = manifests;
+      saveState(state);
+    }
+    const lockfiles =
+      strategy === 'merge' ? resolveLockfileConflicts(runtime.runner, stageRoot, state.mergedManifests) : undefined;
     if (lockfiles?.kind !== 'resolved') {
       state.phase = 'conflict';
       const note = lockfiles && lockfileNote(lockfiles);
@@ -406,7 +415,7 @@ export function prepareUpdate(options: PrepareOptions, runtime = createUpdateRun
       saveState(state);
       return state;
     }
-    state.regeneratedLockfiles = lockfiles.files;
+    if (lockfiles.files.length > 0) state.regeneratedLockfiles = lockfiles.files;
   }
   refreshPreparedState(state, runtime);
   return state;
@@ -437,7 +446,7 @@ export function resumePreparedUpdate(projectRoot: string, id: string, runtime = 
   if (state.phase === 'conflict' && state.strategy === 'merge') {
     // Before the resolver, which commits the merge wherever HEAD is.
     assertOnStageBranch(state, runtime);
-    const lockfiles = resolveLockfileConflicts(runtime.runner, state.stageRoot);
+    const lockfiles = resolveLockfileConflicts(runtime.runner, state.stageRoot, state.mergedManifests);
     if (lockfiles.kind === 'failed' || lockfiles.kind === 'blocked') {
       state.lastError = lockfileNote(lockfiles);
       saveState(state);
@@ -445,7 +454,7 @@ export function resumePreparedUpdate(projectRoot: string, id: string, runtime = 
     }
     if (lockfiles.kind === 'resolved') {
       // Saved now: the clean check below can still refuse an operator's leftover file.
-      state.regeneratedLockfiles = lockfiles.files;
+      if (lockfiles.files.length > 0) state.regeneratedLockfiles = lockfiles.files;
       saveState(state);
     }
   }
@@ -1525,6 +1534,7 @@ export function summarizeState(state: UpdateState): Record<string, unknown> {
     stageCleanedAt: state.stageCleanedAt,
     changedFiles: state.changedFiles,
     regeneratedLockfiles: state.regeneratedLockfiles,
+    mergedManifests: state.mergedManifests,
     requirements: state.requirements,
     skillRefresh: state.skillRefresh,
     service: state.service,
