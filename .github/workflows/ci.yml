@@ -76,8 +76,14 @@ jobs:
           bun-version: 1.4.4
       - run: pnpm install --frozen-lockfile
 
+      # The runner's umask is 022, but Debian and Ubuntu users get 002, and
+      # skill tests run on their machines at install time. Node 22 runs at 002
+      # and Node 24 at 022, so every test file sees both and a test that only
+      # passes at one of them is red here, not on a user's machine.
       - name: Host tests, shard ${{ matrix.shard }} of ${{ env.HOST_TEST_SHARDS }}
-        run: pnpm exec vitest run --shard=${{ matrix.shard }}/${{ env.HOST_TEST_SHARDS }}
+        run: |
+          umask ${{ matrix.node-version == 22 && '002' || '022' }}
+          pnpm exec vitest run --shard=${{ matrix.shard }}/${{ env.HOST_TEST_SHARDS }}
 
   container-test:
     runs-on: ubuntu-26.04
@@ -90,9 +96,15 @@ jobs:
         working-directory: container/agent-runner
         run: bun install --frozen-lockfile
 
+      # Once per umask, for the reason given at the host tests above.
       - name: Container tests
         working-directory: container/agent-runner
-        run: bun run test
+        run: |
+          for mask in 022 002; do
+            echo "::group::umask $mask"
+            (umask "$mask" && bun run test)
+            echo "::endgroup::"
+          done
 
   iron-front:
     runs-on: ubuntu-26.04
