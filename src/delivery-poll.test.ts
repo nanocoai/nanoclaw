@@ -191,4 +191,19 @@ describe('active poll cadence', () => {
     // t=0 (runs until 1500) → breather 100 ms → t=1600 (until 3100) → t=3200.
     expect(startedAt.map((t) => t - startedAt[0])).toEqual([0, 1600, 3200]);
   });
+
+  it('a system clock set back during a tick delays the next tick by one interval, not by the step', async () => {
+    vi.useFakeTimers();
+    let ticks = 0;
+    vi.mocked(getRunningSessions).mockImplementation(async () => {
+      ticks++;
+      if (ticks === 1) vi.setSystemTime(Date.now() - 60 * 60_000);
+      return [];
+    });
+
+    startActiveDeliveryPoll();
+    await vi.advanceTimersByTimeAsync(2_050);
+
+    expect(ticks).toBe(3);
+  });
 });
