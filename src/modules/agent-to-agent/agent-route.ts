@@ -141,10 +141,11 @@ export interface RoutableAgentMessage {
   platform_id: string | null;
   content: string;
   /**
-   * For replies, the id of the inbound message being replied to. The
-   * container's formatter sets this from the first inbound in the batch
-   * (`container/agent-runner/src/formatter.ts`). Used here to route the
-   * reply back to the originating session — see `resolveTargetSession`.
+   * The inbound message the container says this answers. Used here to route
+   * the reply back to the originating session — see `resolveTargetSession`.
+   * It can name a message from someone else: the send tools stamp whatever
+   * started the turn, so when this agent passes on a third agent's answer it
+   * is that agent's message.
    */
   in_reply_to: string | null;
 }
@@ -159,39 +160,34 @@ export interface RoutableAgentMessage {
  *    triggering row's `source_session_id`. That column was stamped when the
  *    original outbound was routed — it's the session that started the
  *    conversation, and replies should land there even when the target has
- *    multiple active sessions.
+ *    multiple active sessions. Used only if it is an active session of the
+ *    target.
  *
- * 2. **Peer-affinity fallback**: if (1) misses (in_reply_to is null or the
- *    referenced row isn't an a2a inbound), look up the most recent a2a
+ * 2. **Peer-affinity fallback**: if (1) gives no usable session (in_reply_to
+ *    is null, the row isn't an a2a inbound, it came from another agent, or
+ *    the session is closed or deleted), look up the most recent a2a
  *    inbound *from the target agent group* in source's inbound and use its
  *    `source_session_id`. The intuition: the last time this peer talked to
  *    me, which target session was driving? Route the reply there, since
- *    that's the session most plausibly in active conversation.
+ *    that's the session most plausibly in active conversation. It is a guess:
+ *    when two of the target's sessions have asked, nothing here says which
+ *    one a relayed answer is for.
  *
  * 3. **Newest active session**: legacy heuristic. Used when no prior a2a
  *    has been recorded with `source_session_id` (e.g. fresh installs,
- *    pre-migration data).
+ *    pre-migration data), or its session is closed or deleted.
  */
 async function resolveTargetSession(
   msg: RoutableAgentMessage,
   sourceSession: Session,
   targetAgentGroupId: string,
 ): Promise<Session> {
-  const originSessionId = await withExistingMailboxSession(sourceSession.agent_group_id, sourceSession.id, (srcDb) => {
-    let origin: string | null = null;
-    if (msg.in_reply_to) {
-      origin = srcDb.getInboundSourceSessionId(msg.in_reply_to);
-    }
-    if (!origin) {
-      // Peer-affinity fallback — covers the case where the container's
-      // outbound write didn't carry in_reply_to (e.g. legacy MCP send_message
-      // path, container running pre-fix code).
-      origin = srcDb.getMostRecentPeerSourceSessionId(targetAgentGroupId);
-    }
-    return origin;
-  });
-  if (originSessionId) {
-    const candidate = await getSession(originSessionId);
+  const candidateIds = await withExistingMailboxSession(sourceSession.agent_group_id, sourceSession.id, (srcDb) => [
+    msg.in_reply_to ? srcDb.getInboundSourceSessionId(msg.in_reply_to) : null,
+    srcDb.getMostRecentPeerSourceSessionId(targetAgentGroupId),
+  ]);
+  for (const id of candidateIds ?? []) {
+    const candidate = id ? await getSession(id) : undefined;
     if (candidate && candidate.agent_group_id === targetAgentGroupId && candidate.status === 'active') {
       return candidate;
     }
