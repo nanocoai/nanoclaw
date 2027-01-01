@@ -18,6 +18,7 @@ import { getContainerConfig } from '../db/container-configs.js';
 import { getAgentGroup } from '../db/agent-groups.js';
 import { getMessagingGroupAgentByPair } from '../db/messaging-groups.js';
 import { getSession } from '../db/sessions.js';
+import { log } from '../log.js';
 import { guard, type GuardActor } from '../guard/index.js';
 import { registerApprovalHandler, requestApproval } from '../modules/approvals/index.js';
 import type { PendingApproval } from '../types.js';
@@ -254,7 +255,20 @@ export async function dispatch(
 
 registerApprovalHandler('cli_command', async ({ payload, approval, notify }) => {
   const frame = payload.frame as RequestFrame;
-  const callerContext = parseCallerContext(payload.callerContext) ?? { caller: 'host' };
+  // Every request held for approval stores the caller that made it. One that
+  // does not parse is refused, never replayed as the host: a host caller is
+  // trusted further (e.g. its `messaging-groups send` may speak as any user).
+  const callerContext = parseCallerContext(payload.callerContext);
+  if (!callerContext) {
+    log.warn('Approved ncl request has no valid caller context; not run', {
+      approvalId: approval.approval_id,
+      command: frame?.command,
+    });
+    await notify(
+      `Your \`ncl ${frame?.command ?? ''}\` request was approved but not run: its stored caller is not valid.`,
+    );
+    return;
+  }
   const response = await dispatch(frame, callerContext, { grant: approval });
 
   if (response.ok) {

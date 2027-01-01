@@ -78,6 +78,16 @@ export interface InboundEvent {
     isGroup?: boolean;
   };
   replyTo?: DeliveryAddress;
+  /**
+   * Set only by host code acting for the operator (the CLI admin transport's
+   * routed messages, and `ncl messaging-groups send` run by a host caller).
+   * The sender resolver then takes the content's sender id as given, so the
+   * operator can post as a user of another channel (e.g. `cli:local`).
+   * Never set from message content or by an agent. Kept on the event, outside
+   * the content JSON, so it survives an approval's stored-event replay;
+   * events stored before it existed read as unmarked.
+   */
+  hostOrigin?: true;
 }
 
 /** Inbound message from adapter to host. */

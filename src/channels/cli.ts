@@ -247,6 +247,9 @@ function createAdapter(): ChannelAdapter {
           }),
         },
         replyTo: replyTo ?? undefined,
+        // The CLI socket is host-only (data/cli.sock): the operator may name a
+        // sender of any channel, so the resolver takes the id as given.
+        hostOrigin: true,
       };
       try {
         await config.onInboundEvent(event);
