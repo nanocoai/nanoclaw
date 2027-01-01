@@ -220,7 +220,7 @@ template version and touches nothing else:
 | `plugins/<name>/` (replaced wholesale) | Memory, sessions, wiring |
 | Skills overlay (per skill: updated, added, or removed) | Skills the agent authored itself |
 | Plugin-owned MCP servers (swapped as a set) | MCP servers you added via `add-mcp-server` |
-| Persona (`instructions.prepend.md`) and context files | Other workspace files |
+| Persona (`instructions.prepend.md`) and context files outside `memory/` | Other workspace files |
 | Tasks (definitions update by name; dropped tasks are deleted) | Task pause/resume state, `plugin-data/<name>/` |
 
 The dry-run plan lists every surface with its action and flags files whose
@@ -228,6 +228,12 @@ live copy differs from what the previous template version stamped as
 **CUSTOMIZED**: applying resets them and the local edits are lost. The
 baseline for that comparison is the previous plugin copy still sitting at
 `plugins/<name>/`, so no extra bookkeeping exists to drift.
+
+A template can ship starting memory files under
+`ai.nanoco.nanoclaw/context/memory/`. Once the agent has a memory file it
+belongs to the agent: restamping lists it as `skip` and never resets or removes
+it, so a new template version of that file reaches new agents only. A memory
+file the agent does not have is added.
 
 Two collision rules keep operator state safe: a template server whose name is
 already taken by a server you added is skipped with a notice (yours wins),

@@ -119,6 +119,14 @@ function writeTask(name: string, schedule: string, prompt: string): void {
   fs.writeFileSync(path.join(dir, `${name}.md`), `---\nschedule: "${schedule}"\n---\n\n${prompt}\n`);
 }
 
+/** Replace the template's starting memory files with exactly these. */
+function writeTemplateMemory(files: Record<string, string>): void {
+  const dir = path.join(TPL, NANOCLAW_EXTENSION_NS, 'context', 'memory');
+  fs.rmSync(dir, { recursive: true, force: true });
+  fs.mkdirSync(dir, { recursive: true });
+  for (const [name, content] of Object.entries(files)) fs.writeFileSync(path.join(dir, name), content);
+}
+
 async function servers(groupId: string): Promise<Record<string, McpServerConfig>> {
   return JSON.parse((await getContainerConfig(groupId))!.mcp_servers) as Record<string, McpServerConfig>;
 }
@@ -388,6 +396,79 @@ describe('restampAgentFromTemplate', () => {
     expect(fs.readFileSync(path.join(groupDir, PERSONA_PREPEND_FILE), 'utf-8')).toBe('You are an SDR agent v2.\n');
     expect(fs.readFileSync(path.join(groupDir, 'playbook.md'), 'utf-8')).toBe('# Playbook v2\n');
     expect(fs.readFileSync(overlaySkill(g.id, 'widget'), 'utf-8')).toContain('v2');
+  });
+
+  it.each([
+    ['changes them', { 'index.md': '# Index v2\n', 'todo.md': '# To do v2\n' }],
+    ['no longer ships them', {}],
+    ['did not change', { 'index.md': '# Index\n', 'todo.md': '# To do\n' }],
+  ])("keeps an existing agent's memory index and to-do list when the template %s", async (_case, updated) => {
+    writeTemplateMemory({ 'index.md': '# Index\n', 'todo.md': '# To do\n' });
+    const g = await stamp();
+    const memory = path.join(GROUPS_DIR, g.folder, 'memory');
+    expect(fs.readFileSync(path.join(memory, 'index.md'), 'utf-8')).toBe('# Index\n');
+    const index = '# Index\n\n- Always answer in French.\n';
+    const todo = '# To do\n\n- Call the venue on Friday.\n';
+    fs.writeFileSync(path.join(memory, 'index.md'), index);
+    fs.writeFileSync(path.join(memory, 'todo.md'), todo);
+    writeTemplateV2();
+    writeTemplateMemory(updated);
+
+    const result = await restampAgentFromTemplate('sales/sdr', g.id, { apply: true });
+
+    expect(fs.readFileSync(path.join(memory, 'index.md'), 'utf-8')).toBe(index);
+    expect(fs.readFileSync(path.join(memory, 'todo.md'), 'utf-8')).toBe(todo);
+    for (const name of ['memory/index.md', 'memory/todo.md']) {
+      const planned = change(result.changes, 'context', name);
+      expect(planned.action).toBe('skip');
+      // The flag is printed as "local edits lost", which would be false here.
+      expect(planned.customized).toBeUndefined();
+    }
+    // The rest of the template still updates.
+    expect(fs.readFileSync(path.join(GROUPS_DIR, g.folder, 'playbook.md'), 'utf-8')).toBe('# Playbook v2\n');
+  });
+
+  it('adds a memory file the agent does not have yet', async () => {
+    const g = await stamp();
+    writeTemplateMemory({ 'contacts.md': '# Contacts\n' });
+
+    const result = await restampAgentFromTemplate('sales/sdr', g.id, { apply: true });
+
+    expect(change(result.changes, 'context', 'memory/contacts.md').action).toBe('create');
+    const added = path.join(GROUPS_DIR, g.folder, 'memory', 'contacts.md');
+    expect(fs.readFileSync(added, 'utf-8')).toBe('# Contacts\n');
+  });
+
+  it('keeps memory when the template spells the folder in another case', async () => {
+    // One folder on a case-insensitive volume (the macOS default), two on Linux.
+    writeTemplateMemory({ 'index.md': '# Index\n' });
+    const g = await stamp();
+    const index = path.join(GROUPS_DIR, g.folder, 'memory', 'index.md');
+    fs.writeFileSync(index, '# Written by the agent\n');
+    const context = path.join(TPL, NANOCLAW_EXTENSION_NS, 'context');
+    fs.renameSync(path.join(context, 'memory'), path.join(context, 'Memory'));
+
+    await restampAgentFromTemplate('sales/sdr', g.id, { apply: true });
+
+    expect(fs.readFileSync(index, 'utf-8')).toBe('# Written by the agent\n');
+  });
+
+  it('keeps a memory file the agent creates while the update runs, and finishes the update', async () => {
+    const g = await stamp();
+    writeTemplateV2();
+    writeTemplateMemory({ 'contacts.md': '# Contacts\n' });
+    const contacts = path.join(GROUPS_DIR, g.folder, 'memory', 'contacts.md');
+    const openDir = AnchoredDir.prototype.openDir;
+    vi.spyOn(AnchoredDir.prototype, 'openDir').mockImplementation(function (this: AnchoredDir, name, create) {
+      const dir = openDir.call(this, name, create);
+      if (name === 'memory') fs.writeFileSync(contacts, '# Written by the agent\n');
+      return dir;
+    });
+
+    await restampAgentFromTemplate('sales/sdr', g.id, { apply: true });
+
+    expect(fs.readFileSync(contacts, 'utf-8')).toBe('# Written by the agent\n');
+    expect(fs.existsSync(overlaySkill(g.id, 'lookup'))).toBe(true);
   });
 
   it('never clobbers a user-added server whose name a new plugin server takes', async () => {
