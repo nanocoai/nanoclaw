@@ -1,4 +1,7 @@
 import { describe, expect, it } from 'bun:test';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 
 import { buildCompactInstructions, buildPostCompactionReminder } from './compact-instructions.js';
 
@@ -57,5 +60,37 @@ describe('post-compaction reminder', () => {
     expect(reminder).toContain('tasks/daily-digest-a1b2.md');
     expect(reminder).toContain('Available destinations: (none).');
     expect(reminder).not.toContain('<message to="name">');
+  });
+});
+
+describe('PreCompact hook entry point', () => {
+  // The hook is its own process: nothing else registers or starts a mailbox for it.
+  it('starts the session mailbox and prints only the instructions', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'compact-hook-'));
+    const preload = path.join(dir, 'fake-mailbox.ts');
+    fs.writeFileSync(
+      preload,
+      `import { mock } from 'bun:test';
+       const calls = [];
+       mock.module(${JSON.stringify(path.join(import.meta.dir, 'mailbox/sqlite/index.ts'))}, () => ({
+         SqliteAgentMailbox: class {
+           operations = {
+             getDestinations: () => [{ name: 'family', displayName: 'Family', type: 'channel' }],
+             getSessionRouting: () => ({ channelType: null, platformId: null, threadId: null }),
+           };
+           async start() { calls.push('start'); }
+           async run(action) { calls.push('run'); return action(); }
+           async stop() { calls.push('stop'); console.error('calls=' + calls.join()); }
+         },
+       }));`,
+    );
+    const child = Bun.spawnSync(
+      [process.execPath, '--preload', preload, path.join(import.meta.dir, 'compact-instructions.ts')],
+      { timeout: 10_000 },
+    );
+    fs.rmSync(dir, { recursive: true, force: true });
+    expect(child.stderr.toString()).toContain('calls=start,run,stop');
+    expect(child.exitCode).toBe(0);
+    expect(child.stdout.toString()).toBe(`${buildCompactInstructions(['family'], null)}\n`);
   });
 });
