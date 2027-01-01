@@ -52,6 +52,9 @@ import path from 'node:path';
 
 import * as p from '@clack/prompts';
 
+import { upsertEnvVars } from '../setup/set-env.js';
+import { envValue as dotEnvValue } from '../src/env.js';
+
 // ---------------------------------------------------------------------------
 // Constants
 // ---------------------------------------------------------------------------
@@ -575,48 +578,6 @@ export async function getImessageLine(
 // .env + token storage
 // ---------------------------------------------------------------------------
 
-/**
- * Upsert `key=value` pairs into a .env file's contents (pure). Existing keys
- * are replaced in place; new keys are appended. Comments and unrelated lines
- * are preserved.
- */
-export function upsertEnv(existing: string, kv: Record<string, string>): string {
-  const remaining = new Map(Object.entries(kv));
-  const lines = existing.length ? existing.split('\n') : [];
-  const out = lines.map((line) => {
-    const trimmed = line.trim();
-    if (!trimmed || trimmed.startsWith('#')) return line;
-    const eq = trimmed.indexOf('=');
-    if (eq === -1) return line;
-    const key = trimmed.slice(0, eq).trim();
-    if (remaining.has(key)) {
-      const value = remaining.get(key)!;
-      remaining.delete(key);
-      return `${key}=${value}`;
-    }
-    return line;
-  });
-  if (remaining.size > 0) {
-    // Drop a single trailing blank line (from the file's final newline) so
-    // appended keys sit flush with existing content instead of after a gap.
-    while (out.length && out[out.length - 1].trim() === '') out.pop();
-    for (const [key, value] of remaining) out.push(`${key}=${value}`);
-  }
-  let result = out.join('\n');
-  if (result.length && !result.endsWith('\n')) result += '\n';
-  return result;
-}
-
-function writeEnv(envPath: string, kv: Record<string, string>): void {
-  let existing = '';
-  try {
-    existing = fs.readFileSync(envPath, 'utf-8');
-  } catch {
-    existing = '';
-  }
-  fs.writeFileSync(envPath, upsertEnv(existing, kv), { mode: 0o600 });
-}
-
 interface StoredAuth {
   access_token?: string;
   project_id?: string;
@@ -644,21 +605,9 @@ function saveAuth(patch: StoredAuth): void {
   fs.writeFileSync(authPath(), JSON.stringify(merged, null, 2), { mode: 0o600 });
 }
 
+/** The process environment first, then `.env` read by the host's own rules. */
 function envValue(key: string): string | undefined {
-  if (process.env[key]) return process.env[key];
-  try {
-    const content = fs.readFileSync(path.join(process.cwd(), '.env'), 'utf-8');
-    for (const line of content.split('\n')) {
-      const trimmed = line.trim();
-      if (!trimmed || trimmed.startsWith('#')) continue;
-      const eq = trimmed.indexOf('=');
-      if (eq === -1) continue;
-      if (trimmed.slice(0, eq).trim() === key) return trimmed.slice(eq + 1).trim();
-    }
-  } catch {
-    /* no .env */
-  }
-  return undefined;
+  return process.env[key] || dotEnvValue(key);
 }
 
 // ---------------------------------------------------------------------------
@@ -884,7 +833,7 @@ async function runSetup(args: Args, fetchFn: FetchFn = fetch, deps: SetupDeps = 
       return 1;
     }
   }
-  writeEnv(path.join(process.cwd(), '.env'), { PHOTON_PROJECT_ID: projectId, PHOTON_PROJECT_SECRET: secret });
+  upsertEnvVars({ PHOTON_PROJECT_ID: projectId, PHOTON_PROJECT_SECRET: secret });
   saveAuth({ project_id: projectId, name: args.projectName });
   p.log.info(`Saved PHOTON_PROJECT_ID + PHOTON_PROJECT_SECRET to .env (project id ${projectId})`);
 
