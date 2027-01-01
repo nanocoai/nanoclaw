@@ -369,6 +369,27 @@ describe('lifecycle', () => {
     expect(terminal).toHaveBeenCalledExactlyOnceWith({ kind: 'started-then-died', retryable: false, exitCode: 3 });
   });
 
+  it('still reports the exit code after a listing', async () => {
+    const hub = withSessionEvents(driver());
+    const spec = fixtureSpec();
+    const handle = await hub.prepare(spec);
+    const terminal = vi.fn();
+    handle.onTerminal(terminal);
+    await handle.start();
+    cli.responses.unshift({
+      match: /^ps -a .*role=agent/,
+      output: `${handle.name}|running|${spec.key.agentGroupId}|${spec.key.sessionId}\n`,
+    });
+    expect(await hub.listSessions(spec.key.installSlug)).toHaveLength(1);
+
+    // Removed on exit (--rm): only the attached process still knows the code.
+    cli.responses.unshift({ match: /^inspect .*State\.Status/, throws: new Error('No such container') });
+    cli.started.at(-1)!.proc.emitExit(137);
+    await settled();
+
+    expect(terminal).toHaveBeenCalledExactlyOnceWith({ kind: 'started-then-died', retryable: false, exitCode: 137 });
+  });
+
   it('surfaces the stderr tail at warn when the container exits non-zero', async () => {
     // A container that dies at boot (unknown provider, missing binary, bad
     // config) explains itself only on stderr, which logs at debug.

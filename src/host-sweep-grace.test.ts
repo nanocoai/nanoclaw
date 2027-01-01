@@ -32,6 +32,8 @@ vi.mock('./config.js', async () => {
 // Mock container runner to prevent actual Docker spawning
 vi.mock('./container-runner.js', () => ({
   getContainerStartedAtMs: vi.fn(() => Date.now()),
+  hasHostRuntime: vi.fn().mockReturnValue(false),
+  mayHaveUnregisteredContainer: vi.fn().mockResolvedValue(false),
   isContainerRunning: vi.fn().mockReturnValue(false),
   wakeContainer: vi.fn().mockResolvedValue(true),
   killContainer: vi.fn(),
@@ -39,7 +41,13 @@ vi.mock('./container-runner.js', () => ({
 
 import { initTestDb, closeDb, runMigrations, createAgentGroup } from './db/index.js';
 import { createSession } from './db/sessions.js';
-import { getContainerStartedAtMs, isContainerRunning, killContainer, wakeContainer } from './container-runner.js';
+import {
+  getContainerStartedAtMs,
+  hasHostRuntime,
+  isContainerRunning,
+  killContainer,
+  wakeContainer,
+} from './container-runner.js';
 import { startHostSweep, stopHostSweep } from './host-sweep.js';
 import { CLAIM_STUCK_MS } from './reconcile-session.js';
 import { log } from './log.js';
@@ -218,6 +226,30 @@ describe('host sweep incarnation-gated grace period', () => {
     await runSweepTick();
     expect(killContainer).toHaveBeenCalledTimes(1);
     expect(killContainer).toHaveBeenCalledWith(SESS, 'claim-stuck');
+  });
+});
+
+describe('claims left behind by a container that is not registered', () => {
+  const claims = (): number => {
+    const db = new Database(outboundDbPath(AG, SESS), { readonly: true });
+    try {
+      return (db.prepare("SELECT count(*) n FROM processing_ack WHERE status = 'processing'").get() as { n: number }).n;
+    } finally {
+      db.close();
+    }
+  };
+
+  it('stay when a wake starts while the sweep asks whether one is running', async () => {
+    vi.mocked(wakeContainer).mockResolvedValue(false);
+    vi.mocked(hasHostRuntime).mockReturnValue(true);
+    try {
+      await runSweepTick();
+      expect(claims()).toBe(1);
+    } finally {
+      vi.mocked(hasHostRuntime).mockReturnValue(false);
+    }
+    await runSweepTick();
+    expect(claims()).toBe(0);
   });
 });
 

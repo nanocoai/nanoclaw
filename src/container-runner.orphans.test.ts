@@ -23,16 +23,20 @@ vi.mock('./drivers/index.js', () => {
 });
 
 import {
+  _setFinishFenceScheduleForTesting,
   adoptRunningSessions,
   isContainerRunning,
   killContainer,
+  retryPendingAdoptions,
   stopOrphanedSessions,
   wakeContainer,
 } from './container-runner.js';
 import { dispatch } from './cli/dispatch.js';
 import './cli/resources/groups.js';
 import { ensureContainerConfig } from './db/container-configs.js';
+import * as coordination from './db/coordination.js';
 import { initTestDb, closeDb, runMigrations, createAgentGroup, createSession, getDb } from './db/index.js';
+import { resetGatewayProvider } from './gateway-providers/index.js';
 import type { Session } from './types.js';
 
 function now(): string {
@@ -166,5 +170,114 @@ describe('a delete that lands mid-spawn', () => {
     expect(await spawning).toBe(true);
     expect(await stopOrphanedSessions()).toBe(1);
     expect(stop).toHaveBeenCalledWith('orphaned');
+  });
+});
+
+describe('a restart skipped at startup', () => {
+  const intent = async () => (await coordination.getSessionClaim('sess-1'))?.stop_intent;
+
+  beforeEach(async () => {
+    await ensureContainerConfig('ag-1');
+    await coordination.setStopIntent('sess-1', 'respawn_after_stop', now());
+    vi.spyOn(coordination, 'tryClaimSession').mockRejectedValueOnce(new Error('store down'));
+    snapshots.push({ handle: fakeHandle('sess-1').handle, phase: 'running' } as SupervisedSnapshot);
+    expect((await adoptRunningSessions()).adopted).toBe(0);
+
+    // The old container ends by itself.
+    snapshots.length = 0;
+  });
+
+  it('does not kill the fresh container a wake has started since', async () => {
+    const { handle, stop } = fakeHandle('sess-1');
+    prepare.mockResolvedValue(handle);
+    expect(await wakeContainer(session('sess-1'))).toBe(true);
+    await retryPendingAdoptions();
+
+    expect(stop).not.toHaveBeenCalled();
+    expect(prepare).toHaveBeenCalledTimes(1);
+    expect(await intent()).toBeNull();
+  });
+
+  it('is cleared by the next sweep when the first try fails, without another restart', async () => {
+    const { handle, stop } = fakeHandle('sess-1');
+    prepare.mockResolvedValue(handle);
+    expect(await wakeContainer(session('sess-1'))).toBe(true);
+    vi.spyOn(coordination, 'setStopIntent').mockRejectedValueOnce(new Error('store down'));
+    await retryPendingAdoptions();
+    expect(await intent()).toBe('respawn_after_stop');
+    await retryPendingAdoptions();
+    expect(await intent()).toBeNull();
+    expect(stop).not.toHaveBeenCalled();
+    expect(prepare).toHaveBeenCalledTimes(1);
+  });
+
+  it('is kept until the fresh container has started, and carried out if it does not', async () => {
+    let fail!: (err: Error) => void;
+    const failing = fakeHandle('sess-1').handle;
+    const start = vi.spyOn(failing, 'start').mockReturnValue(new Promise((_resolve, reject) => (fail = reject)));
+    prepare.mockResolvedValue(failing);
+    const waking = wakeContainer(session('sess-1'));
+    await vi.waitFor(() => expect(start).toHaveBeenCalled());
+    await retryPendingAdoptions();
+    expect(await intent()).toBe('respawn_after_stop');
+
+    fail(new Error('no memory'));
+    expect(await waking).toBe(false);
+    prepare.mockResolvedValue(fakeHandle('sess-1').handle);
+    await retryPendingAdoptions();
+    expect(prepare).toHaveBeenCalledTimes(2);
+    expect(await intent()).toBeNull();
+  });
+});
+
+describe('a survivor whose gateway is unavailable when a wake adopts it', () => {
+  const unavailable = () =>
+    resetGatewayProvider({
+      kind: 'fixture',
+      agentSkills: [],
+      sessions: {
+        ensure: async ({ disposition }) => ({
+          contribution: { networkAccess: { endpoint: 'localhost', target: { kind: 'host' as const } } },
+          release: async () => {},
+          onUnavailable: (report: (reason: string) => void) => {
+            if (disposition === 'adopt') report('gone');
+          },
+        }),
+      },
+      approvals: { subscribe: async () => {} },
+    });
+
+  async function defer() {
+    await ensureContainerConfig('ag-1');
+    vi.spyOn(coordination, 'tryClaimSession').mockRejectedValueOnce(new Error('store down'));
+    const old = fakeHandle('sess-1');
+    snapshots.push({ handle: old.handle, phase: 'running' } as SupervisedSnapshot);
+    expect((await adoptRunningSessions()).adopted).toBe(0);
+    unavailable();
+    prepare.mockResolvedValue(fakeHandle('sess-1').handle);
+    return old;
+  }
+
+  it('gets no second container while its stop is failing', async () => {
+    const old = await defer();
+    const works = old.stop.getMockImplementation()!;
+    _setFinishFenceScheduleForTesting([], 10);
+    old.stop.mockRejectedValue(new Error('daemon unavailable'));
+    expect(await wakeContainer(session('sess-1'))).toBe(false);
+    expect(old.stop).toHaveBeenCalled();
+    expect(prepare).not.toHaveBeenCalled();
+    old.stop.mockImplementation(works);
+    await vi.waitFor(() => expect(isContainerRunning('sess-1')).toBe(false));
+    _setFinishFenceScheduleForTesting();
+  });
+
+  it('is replaced once it has stopped, and the deferred restart is then done', async () => {
+    await coordination.setStopIntent('sess-1', 'respawn_after_stop', now());
+    const old = await defer();
+    expect(await wakeContainer(session('sess-1'))).toBe(true);
+    expect(old.stop).toHaveBeenCalled();
+    await retryPendingAdoptions();
+    expect((await coordination.getSessionClaim('sess-1'))?.stop_intent).toBeNull();
+    expect(prepare).toHaveBeenCalledTimes(1);
   });
 });

@@ -41,10 +41,16 @@ import { getAgentGroup } from './db/agent-groups.js';
 import { ABSOLUTE_CEILING_MS_RAW, CLAIM_STUCK_MS_RAW } from './config.js';
 import { log } from './log.js';
 import { heartbeatPath, withExistingMailboxSession } from './session-manager.js';
-import { getContainerStartedAtMs, isContainerRunning, killContainer } from './container-runner.js';
+import {
+  getContainerStartedAtMs,
+  hasHostRuntime,
+  isContainerRunning,
+  killContainer,
+  mayHaveUnregisteredContainer,
+} from './container-runner.js';
 import { requestWake } from './request-wake.js';
 import type { Session } from './types.js';
-import type { ContainerState, InboundMailbox, OutboundMailbox } from './mailbox/index.js';
+import { getAgentMailbox, type ContainerState, type InboundMailbox, type OutboundMailbox } from './mailbox/index.js';
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 
@@ -165,7 +171,7 @@ export async function reconcileSession(sessionId: string): Promise<void> {
   await reconcileActiveSession(session);
 }
 
-async function reconcileActiveSession(session: Session): Promise<void> {
+async function reconcileActiveSession(session: Session, afterRecovery = false): Promise<void> {
   const agentGroup = await getAgentGroup(session.agent_group_id);
   if (!agentGroup) return;
 
@@ -195,11 +201,49 @@ async function reconcileActiveSession(session: Session): Promise<void> {
       await maintainSessionMailbox(mailbox, session, agentGroup.id);
     });
   } catch (err) {
+    if (!afterRecovery && (await recoverResidue(err, agentGroup.id, session))) {
+      // Read cleanly now: run the sweep once more so due messages wake this tick.
+      await reconcileActiveSession(session, true);
+      return;
+    }
     log.error('Session mailbox sweep failed', {
       agentGroupId: agentGroup.id,
       sessionId: session.id,
       err,
     });
+  }
+}
+
+/**
+ * A container killed mid-write can leave residue that makes every host read of
+ * the session fail (for SQLite, a hot outbound journal). The failure comes
+ * before the due-message count, so without this the session would never be
+ * woken, and its messages and tasks would wait for an unrelated inbound
+ * message (upstream #4056). Clears it through the mailbox's writable path
+ * (the one deleteOrphanProcessingClaims already uses) only while no runtime
+ * can be writing it (`mayHaveUnregisteredContainer`). The error itself proves
+ * nothing: where file locks do not cross the VM (Docker Desktop), a live
+ * container mid-write reads the same as a dead one, and clearing its journal
+ * corrupts the database. Spawns nothing. Never throws; true when residue was
+ * cleared.
+ */
+async function recoverResidue(err: unknown, agentGroupId: string, session: Session): Promise<boolean> {
+  try {
+    if (!getAgentMailbox().isRecoverableResidue?.(err)) return false;
+    if (await mayHaveUnregisteredContainer(session.id)) return false;
+    const recovered = await withExistingMailboxSession(agentGroupId, session.id, (mailbox) => {
+      // Checked again with no await before the writable open: a wake may have
+      // started a spawn while the mailbox session opened.
+      if (!mailbox.recoverResidue || hasHostRuntime(session.id)) return false;
+      mailbox.recoverResidue();
+      return true;
+    });
+    if (!recovered) return false;
+    log.warn('Cleared crash residue in session storage', { agentGroupId, sessionId: session.id });
+    return true;
+  } catch (recoveryErr) {
+    log.error('Session storage recovery failed', { agentGroupId, sessionId: session.id, err: recoveryErr });
+    return false;
   }
 }
 
@@ -212,8 +256,15 @@ async function maintainSessionMailbox(
   if (alive) {
     await enforceRunningContainerSla(mailbox, mailbox, session, agentGroupId);
   }
-  if (!alive) {
-    resetStuckProcessingRows(mailbox, mailbox, session, 'container not running');
+  // Not registered is not the same as not running: a container that survived a
+  // host restart still owns its claims until it is adopted or gone. Taking them
+  // would run its message twice, and the delete writes to a database it may be
+  // writing. Asked only when there is a claim to clear.
+  if (!alive && mailbox.getProcessingClaims().length > 0 && !(await mayHaveUnregisteredContainer(session.id))) {
+    // A wake may have started during the await; its container cleans up at start.
+    if (!hasHostRuntime(session.id)) {
+      resetStuckProcessingRows(mailbox, mailbox, session, 'container not running');
+    }
   }
 
   // MODULE-HOOK:scheduling-recurrence:start
@@ -222,8 +273,17 @@ async function maintainSessionMailbox(
   // MODULE-HOOK:scheduling-recurrence:end
 
   if (isTaskThread(session.thread_id)) {
-    const liveTasks = mailbox.countLiveTasks();
-    if (shouldCloseTaskSession(session.thread_id, isContainerRunning(session.id), liveTasks)) {
+    const spent = () =>
+      shouldCloseTaskSession(session.thread_id, isContainerRunning(session.id), mailbox.countLiveTasks());
+    // Nothing sweeps a closed session, so closing it under a survivor of a host
+    // restart would leave that container unsupervised.
+    if (
+      spent() &&
+      !(await mayHaveUnregisteredContainer(session.id)) &&
+      // A wake may have started, or a task been added, during the await.
+      !hasHostRuntime(session.id) &&
+      spent()
+    ) {
       await updateSession(session.id, { status: 'closed' });
       log.info('Closed spent task session', { sessionId: session.id, threadId: session.thread_id });
     }

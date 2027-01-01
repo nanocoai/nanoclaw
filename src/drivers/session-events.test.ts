@@ -264,6 +264,30 @@ describe('arming order', () => {
     expect(late).toHaveBeenCalledExactlyOnceWith(undefined);
   });
 
+  it('reads the newest listed handle until one is watched, then keeps that one', async () => {
+    const driver = new FakeDriver();
+    const hub = withSessionEvents(driver);
+    const handles = ['old', 'watched', 'later'].map((name) => new FakeHandle(makeKey('s1'), name));
+    const list = async (inner: FakeHandle) => {
+      driver.snapshots = [{ handle: inner, phase: 'running' }];
+      return (await hub.listSessions('spike'))[0].handle;
+    };
+    await list(handles[0]);
+    const terminal = vi.fn();
+    (await list(handles[1])).onTerminal(terminal);
+    await list(handles[2]);
+
+    for (const unread of [handles[0], handles[2]]) unread.statusValue = { phase: 'stopped' };
+    driver.emit({ key: handles[1].key, kind: 'terminal' });
+    await settled();
+    expect(terminal).not.toHaveBeenCalled();
+
+    handles[1].statusValue = { phase: 'stopped' };
+    driver.emit({ key: handles[1].key, kind: 'terminal' });
+    await settled();
+    expect(terminal).toHaveBeenCalledTimes(1);
+  });
+
   it('a fresh incarnation resets fired and stop-intent for its key', async () => {
     const driver = new FakeDriver();
     const first = await prepared(driver, 's1');

@@ -101,11 +101,15 @@ class SessionEventsHub {
     });
   }
 
-  /** A listed handle refreshes the truth-read channel without resetting state. */
+  /**
+   * A listed handle refreshes the truth-read channel without resetting state.
+   * A session being watched keeps its handle: the one that started the
+   * container knows its exit code, a listed one may not.
+   */
   trackListed(handle: SessionHandle): void {
     const state = this.#states.get(idOf(handle.key));
-    if (state) state.handle = handle;
-    else this.trackPrepared(handle);
+    if (!state) this.trackPrepared(handle);
+    else if (!state.cb || state.fired) state.handle = handle;
   }
 
   arm(key: SessionKey, cb: (failure?: SessionFailure) => void): void {

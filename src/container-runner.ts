@@ -170,16 +170,13 @@ function claimantId(): string {
 async function claimSessionRun(sessionId: string, containerRef: string): Promise<number | null> {
   const current = await getSessionClaim(sessionId);
   const self = claimantId();
-  if (current?.claimed_by && current.claimed_by !== self) {
-    const holder = await getLiveHostInstance(current.claimed_by, new Date().toISOString());
-    if (holder) {
-      log.warn('Refusing session claim held by a live peer host', {
-        sessionId,
-        holder: current.claimed_by,
-        claimant: self,
-      });
-      return null;
-    }
+  if (await heldByLivePeer(current)) {
+    log.warn('Refusing session claim held by a live peer host', {
+      sessionId,
+      holder: current?.claimed_by,
+      claimant: self,
+    });
+    return null;
   }
   return tryClaimSession({
     sessionId,
@@ -188,6 +185,21 @@ async function claimSessionRun(sessionId: string, containerRef: string): Promise
     containerRef,
     now: new Date().toISOString(),
   });
+}
+
+/** True when another live host process (not stopped, lease unexpired) holds the claim. */
+async function heldByLivePeer(claim: { claimed_by: string | null } | undefined): Promise<boolean> {
+  if (!claim?.claimed_by || claim.claimed_by === claimantId()) return false;
+  return (await getLiveHostInstance(claim.claimed_by, new Date().toISOString())) !== undefined;
+}
+
+/**
+ * True when another live host process holds this session's claim, so its
+ * runtime may be writing the session's storage even though nothing in this
+ * process tracks it (see hasHostRuntime).
+ */
+export async function isClaimedByLivePeer(sessionId: string): Promise<boolean> {
+  return heldByLivePeer(await getSessionClaim(sessionId));
 }
 
 /** Release our claim at this incarnation. Never throws — a failed release is
@@ -224,6 +236,53 @@ export function getActiveContainerCount(): number {
 
 export function isContainerRunning(sessionId: string): boolean {
   return activeContainers.has(sessionId);
+}
+
+/**
+ * True while any path in this host holds, or is about to hold, the session's
+ * runtime: registered, spawning (its container may be starting before it
+ * registers), being re-adopted, or a live survivor awaiting adoption or a stop.
+ * Only what this process knows: the guard for host writes to container-owned
+ * storage is `mayHaveUnregisteredContainer`.
+ */
+export function hasHostRuntime(sessionId: string): boolean {
+  return (
+    activeContainers.has(sessionId) ||
+    wakePromises.has(sessionId) ||
+    adoptionRetries.has(sessionId) ||
+    pendingAdoptions.has(sessionId) ||
+    pendingStops.has(sessionId)
+  );
+}
+
+/**
+ * True when the runtime itself lists a running container for this session,
+ * whether or not any host tracks it: a startup listing or a stop that failed
+ * leaves one alive that `hasHostRuntime` knows nothing about. Throws when the
+ * runtime cannot be asked.
+ */
+async function hasRunningContainer(sessionId: string): Promise<boolean> {
+  const snapshots = await getSessionDriver().listSessions(INSTALL_SLUG);
+  return snapshots.some(({ handle, phase }) => handle.key.sessionId === sessionId && phase === 'running');
+}
+
+/**
+ * The guard for host writes to storage a container owns, for a session this
+ * host has not registered (`isContainerRunning` false): true unless it is
+ * certain that no container can be writing. An unregistered container may be a
+ * survivor awaiting adoption, another live host's, or one nothing tracks.
+ * Fails closed when the runtime cannot be asked. Asks the runtime, so call it
+ * only when there is something to write, and check `hasHostRuntime` again right
+ * before the write: a wake may have started during the awaits.
+ */
+export async function mayHaveUnregisteredContainer(sessionId: string): Promise<boolean> {
+  if (hasHostRuntime(sessionId)) return true;
+  try {
+    return (await hasRunningContainer(sessionId)) || (await isClaimedByLivePeer(sessionId));
+  } catch (err) {
+    log.warn('Could not tell whether a container is running — treating it as running', { sessionId, err });
+    return true;
+  }
 }
 
 export function getContainerStartedAtMs(sessionId: string): number | undefined {
@@ -263,11 +322,16 @@ export function resumeGatewaySessionAdmission(): void {
 }
 
 /**
- * Sessions whose running container could not be claim-fenced at adoption (the
- * store was unreachable). They are deliberately NOT in the registry — nothing
+ * Sessions whose running container could not be claim-fenced at adoption: the
+ * store was unreachable, or another host's lease on the claim had not expired
+ * (a live peer, or this host's own last run when it crashed and came back
+ * within the lease). They are deliberately NOT in the registry — nothing
  * supervises them yet — but they are alive, so the wake path must reclaim them
- * instead of spawning a duplicate. Cleared on a successful retry, on
- * discovering the container gone, or on losing the claim to another live host.
+ * instead of spawning a duplicate, and nothing may write the storage their
+ * container owns (`mayHaveUnregisteredContainer`). Cleared on a successful retry or on
+ * discovering the container gone. Losing the claim again keeps the entry: the
+ * holder's lease may run out while its container lives on, and only a later
+ * retry can then adopt it.
  */
 const pendingAdoptions = new Set<string>();
 /**
@@ -277,24 +341,45 @@ const pendingAdoptions = new Set<string>();
  */
 const pendingStops = new Map<string, string>();
 
+/**
+ * Sessions whose durable restart (`respawn_after_stop`) startup skipped because
+ * they were in `pendingAdoptions`. `retryPendingAdoptions` runs it once they
+ * have left, each sweep until it succeeds; otherwise it would wait for the next
+ * host start. Only these: most other intents on record are restarts this host
+ * is carrying out right now.
+ */
+const deferredStopIntents = new Set<string>();
+
 export function _resetAdoptionRetryStateForTesting(): void {
   pendingAdoptions.clear();
   pendingStops.clear();
+  deferredStopIntents.clear();
   adoptionRetries.clear();
 }
 
 /**
- * Retry the claim-fenced adoption of a container that survived a failed claim
- * write. Re-lists from the driver (fresher truth than any cached handle):
+ * Retry the claim-fenced adoption of a container startup could not claim (see
+ * `pendingAdoptions`). Re-lists from the driver (fresher truth than any cached handle),
+ * or starts from the one listing of a sweep pass (`passListing`):
  * container gone → false, a fresh spawn is correct; claim lost to a live
  * host → throws, no spawn either; store still down → throws, wake retries.
  * Otherwise it follows startup adoption: a closed or deleted session's
  * container, or one the gateway cannot adopt, is stopped.
  */
-async function retryPendingAdoption(sessionId: string): Promise<boolean> {
+async function retryPendingAdoption(
+  sessionId: string,
+  passListing?: () => Promise<SupervisedSnapshot[]>,
+): Promise<boolean> {
   const driver = getSessionDriver();
-  const snapshots = await driver.listSessions(INSTALL_SLUG);
-  const snapshot = snapshots.find(({ handle, phase }) => handle.key.sessionId === sessionId && phase === 'running');
+  const findRunning = async (listing: Promise<SupervisedSnapshot[]>) =>
+    (await listing).find(({ handle, phase }) => handle.key.sessionId === sessionId && phase === 'running');
+  let listed = await findRunning(passListing?.() ?? driver.listSessions(INSTALL_SLUG));
+  // It may have started or ended since that listing. status() proves nothing: it also reads "stopped"
+  // on a runtime error, and "failed" when only an auxiliary has died. A fresh listing decides.
+  if (passListing && (!listed || (await listed.handle.status()).phase !== 'running')) {
+    listed = await findRunning(driver.listSessions(INSTALL_SLUG));
+  }
+  const snapshot = listed;
   if (!snapshot) {
     pendingAdoptions.delete(sessionId);
     pendingStops.delete(sessionId);
@@ -316,8 +401,7 @@ async function retryPendingAdoption(sessionId: string): Promise<boolean> {
     // Re-fence first: a live peer may have claimed the session since, making the container its own.
     const incarnation = await claimSessionRun(sessionId, snapshot.handle.name);
     if (incarnation === null) {
-      pendingAdoptions.delete(sessionId);
-      pendingStops.delete(sessionId);
+      // Both entries stay: should that host's lease run out, the container is ours to stop again.
       throw new Error(`session ${sessionId} is claimed by another live host process — leaving its container alone`);
     }
     try {
@@ -329,12 +413,15 @@ async function retryPendingAdoption(sessionId: string): Promise<boolean> {
   }
   const session = await getSession(sessionId);
   if (!session || session.status !== 'active') {
+    // A live peer's container is its own to stop.
+    if (await isClaimedByLivePeer(sessionId)) {
+      throw new Error(`session ${sessionId} is claimed by another live host process — leaving its container alone`);
+    }
     await stopUnadopted('orphan-at-startup');
     return false;
   }
   const claimIncarnation = await claimSessionRun(session.id, snapshot.handle.name);
   if (claimIncarnation === null) {
-    pendingAdoptions.delete(session.id);
     throw new Error(
       `session ${session.id} is claimed by another live host process — not adopting or spawning a duplicate`,
     );
@@ -365,21 +452,22 @@ async function retryPendingAdoption(sessionId: string): Promise<boolean> {
   snapshot.handle.onTerminal((failure) => {
     void finishAndResolve(session.id, runtime, failure);
   });
-  if (await stopIfOffNetworkPolicy(session.id, runtime)) {
-    pendingAdoptions.delete(session.id);
+  // Registered: no later sweep would come back to it while it runs, whatever happens below.
+  pendingAdoptions.delete(session.id);
+  let stopped = await stopIfOffNetworkPolicy(session.id, runtime);
+  if (!stopped && armGatewayAvailability(session.id, gatewaySession)) {
+    await runtime.finishedPromise;
+    stopped = true;
+  }
+  if (stopped) {
     // A stop still being retried keeps the runtime registered; a spawn now would race its teardown.
     if (activeContainers.get(session.id) === runtime) {
       throw new Error(`session ${session.id} is still stopping — not spawning a replacement yet`);
     }
     return false;
   }
-  if (armGatewayAvailability(session.id, gatewaySession)) {
-    await runtime.finishedPromise;
-    return false;
-  }
   await markContainerRunning(session.id);
-  pendingAdoptions.delete(session.id);
-  log.info('Adopted surviving container on retry after a failed claim write', { sessionId: session.id });
+  log.info('Adopted surviving container on retry', { sessionId: session.id });
   return true;
 }
 
@@ -446,8 +534,8 @@ function logPolicyRefusal(sessionId: string, err: unknown): void {
 
 async function spawnContainer(session: Session): Promise<void> {
   if (pendingAdoptions.has(session.id)) {
-    // A running container is waiting to be re-fenced after a failed adoption
-    // claim. Reclaim it rather than spawning a duplicate; its poll loop picks
+    // A running container is waiting to be re-fenced after startup could not
+    // claim it. Reclaim it rather than spawning a duplicate; its poll loop picks
     // up any pending mail the moment it is ours again.
     if (await retryPendingAdoption(session.id)) return;
     // The retry stops a closed session's survivor; never respawn it from a stale snapshot.
@@ -970,6 +1058,8 @@ export async function adoptRunningSessions(): Promise<{ adopted: number; stopped
     /* eslint-enable no-catch-all/no-catch-all */
     if (claimIncarnation === null) {
       log.warn('Session adoption skipped — another live host process holds the claim', { sessionId: session.id });
+      // Still running and not ours: tracked, so a later sweep adopts it once that lease ends.
+      pendingAdoptions.add(session.id);
       continue;
     }
     pendingAdoptions.delete(session.id);
@@ -1054,15 +1144,21 @@ export async function stopOrphanedSessions(): Promise<number> {
 }
 
 /**
- * Retry adoptions a failed claim write deferred. Without this an idle session's
+ * Retry the adoptions startup deferred (see `pendingAdoptions`). Without this an idle session's
  * surviving container stays unadopted, and unchecked against the network
  * policy, until a message wakes it. Never spawns; a wake that arrives meanwhile
- * waits on `adoptionRetries`, then wakes as usual.
+ * waits on `adoptionRetries`, then wakes as usual. The one wake it asks for is
+ * a restart that waited for the adoption (see `deferredStopIntents`).
  */
-export async function retryPendingAdoptions(): Promise<void> {
+export async function retryPendingAdoptions(wake?: (session: Session) => Promise<boolean>): Promise<void> {
+  // One listing for the whole pass: each blocks the host for a runtime call per container.
+  let listing: Promise<SupervisedSnapshot[]> | undefined;
+  const listOnce = () => (listing ??= getSessionDriver().listSessions(INSTALL_SLUG));
   for (const sessionId of [...pendingAdoptions]) {
+    // Settled by a wake during this pass: the listing may show a container that is gone since.
+    if (!pendingAdoptions.has(sessionId)) continue;
     if (activeContainers.has(sessionId) || wakePromises.has(sessionId)) continue;
-    const retry = retryPendingAdoption(sessionId)
+    const retry = retryPendingAdoption(sessionId, listOnce)
       .then(
         () => true,
         (err: unknown) => {
@@ -1074,6 +1170,12 @@ export async function retryPendingAdoptions(): Promise<void> {
     adoptionRetries.set(sessionId, retry);
     await retry;
   }
+  // Also those a wake adopted or replaced since the last sweep.
+  const settled = new Set([...deferredStopIntents].filter((sessionId) => !pendingAdoptions.has(sessionId)));
+  if (settled.size === 0) return;
+  await honorPendingStopIntents(wake, settled).catch((err: unknown) => {
+    log.warn('Deferred restart failed — the next sweep retries', { sessionIds: [...settled], err });
+  });
 }
 
 /**
@@ -1083,25 +1185,37 @@ export async function retryPendingAdoptions(): Promise<void> {
  * back). The durable `respawn_after_stop` row is consumed here at startup —
  * a session whose container is still up gets its kill re-issued with the
  * respawn re-armed; one without a container gets the respawn directly. The
- * intent clears only once the respawn wake actually succeeds, so a failed
+ * intent clears only once the respawn wake actually succeeds (or there is
+ * nothing left to restart: session closed, container already replaced), so a failed
  * wake is retried at the next startup while the sweep retries it sooner.
+ * `only` limits a later pass to the sessions startup had to skip; those the
+ * sweep does retry (`deferredStopIntents`).
  */
 export async function honorPendingStopIntents(
   wake: (session: Session) => Promise<boolean> = wakeContainer,
+  only?: ReadonlySet<string>,
 ): Promise<void> {
   let intents: SessionClaimRow[];
   try {
     intents = await listSessionsWithStopIntent();
   } catch (err) {
     log.warn('Failed to read pending stop intents', { err });
+    // Startup could not see which of these it skips: look again once they settle.
+    if (!only) for (const sessionId of pendingAdoptions) deferredStopIntents.add(sessionId);
     return;
+  }
+  // No intent (left): nothing more to do for these.
+  for (const sessionId of only ?? []) {
+    if (!intents.some((intent) => intent.session_id === sessionId)) deferredStopIntents.delete(sessionId);
   }
   for (const intent of intents) {
     if (intent.stop_intent !== 'respawn_after_stop') continue;
+    if (only && !only.has(intent.session_id)) continue;
     if (pendingAdoptions.has(intent.session_id)) {
       // The session's container is alive but not yet re-fenced; acting on the
       // intent now could kill or respawn the wrong incarnation. The row stays
-      // for the next recovery pass.
+      // for the pass after its adoption (`retryPendingAdoptions`).
+      deferredStopIntents.add(intent.session_id);
       log.warn('Deferring stop intent — session awaits claim-fenced adoption', { sessionId: intent.session_id });
       continue;
     }
@@ -1110,17 +1224,35 @@ export async function honorPendingStopIntents(
       await shadowWrite('stop-intent-clear', () => setStopIntent(intent.session_id, null, new Date().toISOString()));
       continue;
     }
-    const respawn = async (): Promise<void> => {
-      const woke = await wake(session);
-      if (woke) {
-        await shadowWrite('stop-intent-clear', () => setStopIntent(session.id, null, new Date().toISOString()));
-      }
+    const running = activeContainers.get(session.id);
+    // A start or a stop is under way: the next sweep sees how it ended.
+    if (only && (wakePromises.has(session.id) || running?.stopReason)) continue;
+    const settle = async (): Promise<void> => {
+      await shadowWrite('stop-intent-clear', async () => {
+        await setStopIntent(session.id, null, new Date().toISOString());
+        // Only once it is cleared, so the next sweep retries a failed write. From here
+        // on, an intent for this session is a new restart, not this one.
+        deferredStopIntents.delete(session.id);
+      });
     };
-    if (activeContainers.has(session.id)) {
+    const respawn = async (): Promise<void> => {
+      // The kill took time: the session may have been closed meanwhile.
+      const current = await getSession(session.id);
+      if (current?.status !== 'active' || (await wake(current))) await settle();
+    };
+    if (running && !running.adopted) {
+      // Its old container went and a wake has replaced it since: already restarted.
+      await settle();
+    } else if (running) {
       // The kill never completed — the container outlived the host that
       // ordered it. Re-issue the kill with the respawn re-armed.
       log.info('Re-issuing interrupted restart', { sessionId: session.id });
-      killContainer(session.id, 'restart-intent-recovery', () => void respawn());
+      killContainer(session.id, 'restart-intent-recovery', () => {
+        respawn().catch((err: unknown) => {
+          // The intent stays: the next sweep retries a deferred one, the next host start any other.
+          log.warn('Interrupted restart: respawn failed', { sessionId: session.id, err });
+        });
+      });
     } else {
       await respawn();
     }

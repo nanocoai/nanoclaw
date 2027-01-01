@@ -9,9 +9,15 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import type { SupervisedHandle, SupervisedSnapshot } from './drivers/session-events.js';
 
 const snapshots: SupervisedSnapshot[] = [];
+const listFailure: { error?: Error } = {};
+let listCalls = 0;
 vi.mock('./drivers/index.js', () => ({
   getSessionDriver: () => ({
-    listSessions: async () => snapshots,
+    listSessions: async () => {
+      listCalls += 1;
+      if (listFailure.error) throw listFailure.error;
+      return [...snapshots];
+    },
     capabilities: () => ({}),
   }),
   isSessionEventsDriver: () => false,
@@ -21,13 +27,21 @@ import {
   _resetAdoptionRetryStateForTesting,
   _setFinishFenceScheduleForTesting,
   adoptRunningSessions,
+  hasHostRuntime,
+  mayHaveUnregisteredContainer,
   honorPendingStopIntents,
   isContainerRunning,
   killContainer,
   retryPendingAdoptions,
   wakeContainer,
 } from './container-runner.js';
-import { getSessionClaim, setStopIntent, tryClaimSession } from './db/coordination.js';
+import {
+  getSessionClaim,
+  registerHostInstance,
+  renewHostInstanceLease,
+  setStopIntent,
+  tryClaimSession,
+} from './db/coordination.js';
 import {
   initTestDb,
   closeDb,
@@ -102,6 +116,7 @@ beforeEach(async () => {
     approvals: { subscribe: async () => {} },
   });
   snapshots.length = 0;
+  listFailure.error = undefined;
   _resetAdoptionRetryStateForTesting();
   _setFinishFenceScheduleForTesting();
   const db = await initTestDb();
@@ -117,9 +132,10 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
-  if (isContainerRunning('sess-1')) {
-    killContainer('sess-1', 'test-teardown');
-    await vi.waitFor(() => expect(isContainerRunning('sess-1')).toBe(false));
+  for (const id of ['sess-1', 'sess-2']) {
+    if (!isContainerRunning(id)) continue;
+    killContainer(id, 'test-teardown');
+    await vi.waitFor(() => expect(isContainerRunning(id)).toBe(false));
   }
   await closeDb();
 });
@@ -159,6 +175,106 @@ describe('claim-fenced adoption', () => {
     const claim = await getSessionClaim('sess-1');
     expect(claim?.incarnation).toBe(2);
     expect(claim?.claimed_by).toMatch(/:\d+$/);
+  });
+});
+
+describe('a survivor whose claim is still leased to another host', () => {
+  const OLD_HOST = 'previous-run';
+  const ahead = () => new Date(Date.now() + 60_000).toISOString();
+  const expireOldLease = () => renewHostInstanceLease(OLD_HOST, new Date(Date.now() - 1_000).toISOString());
+
+  /** The host crashed and came back inside its own lease: the container runs, its claim still reads as live. */
+  async function restartInsideLease(): Promise<FakeHandleControls> {
+    await registerHostInstance({
+      instanceId: OLD_HOST,
+      installId: 'test-install',
+      hostname: 'here',
+      pid: 1,
+      now: now(),
+      leaseExpiresAt: ahead(),
+    });
+    await tryClaimSession({ sessionId: 'sess-1', instanceId: OLD_HOST, expectedIncarnation: 0, now: now() });
+    const controls = fakeHandle('sess-1', 'container-survivor');
+    snapshots.push({ handle: controls.handle, phase: 'running' } as SupervisedSnapshot);
+    expect(await adoptRunningSessions()).toEqual({ adopted: 0, stopped: 0 });
+    return controls;
+  }
+
+  it('stays guarded until a later sweep adopts it, however long the lease lasts', async () => {
+    const controls = await restartInsideLease();
+    // hasHostRuntime is what keeps journal recovery off the live container's database.
+    expect(hasHostRuntime('sess-1')).toBe(true);
+
+    await retryPendingAdoptions();
+    await retryPendingAdoptions();
+    expect(hasHostRuntime('sess-1')).toBe(true);
+    expect(isContainerRunning('sess-1')).toBe(false);
+
+    await expireOldLease();
+    // The gap the guard has to cover: no live claim any more, not adopted yet.
+    expect(hasHostRuntime('sess-1')).toBe(true);
+
+    await retryPendingAdoptions();
+    expect(isContainerRunning('sess-1')).toBe(true);
+    expect(controls.stopped).toHaveLength(0);
+  });
+
+  it('a wake neither spawns beside it nor stops it while the lease lasts', async () => {
+    const controls = await restartInsideLease();
+    expect(await wakeContainer((await getSession('sess-1'))!)).toBe(false);
+    expect(hasHostRuntime('sess-1')).toBe(true);
+    expect(controls.stopped).toHaveLength(0);
+  });
+
+  it('is not stopped for a closed session until the lease ends', async () => {
+    const controls = await restartInsideLease();
+    await updateSession('sess-1', { status: 'closed' });
+
+    await retryPendingAdoptions();
+    expect(controls.stopped).toHaveLength(0);
+
+    await expireOldLease();
+    await retryPendingAdoptions();
+    expect(controls.stopped).toEqual(['orphan-at-startup']);
+  });
+
+  it('is forgotten once its container is gone', async () => {
+    await restartInsideLease();
+    expect(hasHostRuntime('sess-1')).toBe(true);
+    snapshots.length = 0;
+    // Unlisted is not enough while this host still tracks it (a spawn is tracked before it is listed).
+    await expireOldLease();
+    expect(await mayHaveUnregisteredContainer('sess-1')).toBe(true);
+    await retryPendingAdoptions();
+    expect(hasHostRuntime('sess-1')).toBe(false);
+    expect(await mayHaveUnregisteredContainer('sess-1')).toBe(false);
+  });
+});
+
+describe('mayHaveUnregisteredContainer', () => {
+  it('sees a running container no host tracks, but not a corpse or another session', async () => {
+    snapshots.push({ handle: fakeHandle('sess-1', 'corpse').handle, phase: 'terminal' } as SupervisedSnapshot);
+    snapshots.push({ handle: fakeHandle('sess-2', 'other').handle, phase: 'running' } as SupervisedSnapshot);
+    expect(await mayHaveUnregisteredContainer('sess-1')).toBe(false);
+    snapshots.push({ handle: fakeHandle('sess-1', 'untracked').handle, phase: 'running' } as SupervisedSnapshot);
+    expect(hasHostRuntime('sess-1')).toBe(false);
+    expect(await mayHaveUnregisteredContainer('sess-1')).toBe(true);
+  });
+
+  it('is true while a live peer holds the claim, even with no container listed yet', async () => {
+    await registerHostInstance({
+      instanceId: 'peer',
+      installId: 'test-install',
+      now: now(),
+      leaseExpiresAt: new Date(Date.now() + 60_000).toISOString(),
+    });
+    await tryClaimSession({ sessionId: 'sess-1', instanceId: 'peer', expectedIncarnation: 0, now: now() });
+    expect(await mayHaveUnregisteredContainer('sess-1')).toBe(true);
+  });
+
+  it('is true when the runtime cannot be asked', async () => {
+    listFailure.error = new Error('daemon unreachable');
+    expect(await mayHaveUnregisteredContainer('sess-1')).toBe(true);
   });
 });
 
@@ -323,6 +439,181 @@ describe('fail-closed adoption', () => {
     return controls;
   }
 
+  describe('a restart startup skipped for a deferred container', () => {
+    const intent = async () => (await getSessionClaim('sess-1'))?.stop_intent;
+    const wakeSpy = () => vi.fn(async (_session: Session) => true);
+
+    async function expectRestarted(controls: FakeHandleControls, wake: ReturnType<typeof wakeSpy>): Promise<void> {
+      await vi.waitFor(async () => {
+        expect(wake).toHaveBeenCalledTimes(1);
+        expect(await intent()).toBeNull();
+      });
+      expect(controls.stopped).toContain('restart-intent-recovery');
+    }
+
+    beforeEach(() => setStopIntent('sess-1', 'respawn_after_stop', now()));
+
+    it('runs once the sweep has adopted the container', async () => {
+      const controls = await deferAdoption();
+      const wake = wakeSpy();
+      await retryPendingAdoptions(wake);
+      await expectRestarted(controls, wake);
+
+      // Finished with: a later intent is a restart this host carries out itself.
+      await setStopIntent('sess-1', 'respawn_after_stop', now());
+      await retryPendingAdoptions(wake);
+      expect(wake).toHaveBeenCalledTimes(1);
+    });
+
+    it('is tried again by the next sweep when its wake fails', async () => {
+      const controls = await deferAdoption();
+      const failing = vi.fn(async (_session: Session) => false);
+      await retryPendingAdoptions(failing);
+      await vi.waitFor(() => expect(failing).toHaveBeenCalledTimes(1));
+      expect(await intent()).toBe('respawn_after_stop');
+      const wake = wakeSpy();
+      await retryPendingAdoptions(wake);
+      await expectRestarted(controls, wake);
+    });
+
+    it('runs on the next sweep when a wake adopted the container first', async () => {
+      const controls = await deferAdoption();
+      expect(await wakeContainer((await getSession('sess-1'))!)).toBe(true);
+      expect(controls.stopped).toHaveLength(0);
+      const wake = wakeSpy();
+      await retryPendingAdoptions(wake);
+      await expectRestarted(controls, wake);
+    });
+
+    it('is a plain wake when the container is gone', async () => {
+      const controls = await deferAdoption();
+      snapshots.length = 0;
+      const wake = wakeSpy();
+      await retryPendingAdoptions(wake);
+      expect(wake).toHaveBeenCalledTimes(1);
+      expect(await intent()).toBeNull();
+      expect(controls.stopped).toHaveLength(0);
+    });
+
+    it('waits while the adoption still fails, or the store cannot be read', async () => {
+      const controls = await deferAdoption();
+      const coordination = await import('./db/coordination.js');
+      const wake = wakeSpy();
+      vi.spyOn(coordination, 'tryClaimSession').mockRejectedValueOnce(new Error('store down'));
+      await retryPendingAdoptions(wake);
+      vi.spyOn(coordination, 'listSessionsWithStopIntent').mockRejectedValueOnce(new Error('store down'));
+      await retryPendingAdoptions(wake);
+      const sessions = await import('./db/sessions.js');
+      vi.spyOn(sessions, 'getSession').mockRejectedValueOnce(new Error('store down'));
+      await retryPendingAdoptions(wake);
+      expect(wake).not.toHaveBeenCalled();
+      expect(controls.stopped).toHaveLength(0);
+      expect(await intent()).toBe('respawn_after_stop');
+
+      await retryPendingAdoptions(wake);
+      await expectRestarted(controls, wake);
+    });
+
+    it('is remembered when startup could not read the intents', async () => {
+      const coordination = await import('./db/coordination.js');
+      vi.spyOn(coordination, 'listSessionsWithStopIntent').mockRejectedValueOnce(new Error('store down'));
+      const controls = await deferAdoption();
+      const wake = wakeSpy();
+      await retryPendingAdoptions(wake);
+      await expectRestarted(controls, wake);
+    });
+
+    it('is forgotten when there turns out to be none', async () => {
+      await setStopIntent('sess-1', null, now());
+      const coordination = await import('./db/coordination.js');
+      vi.spyOn(coordination, 'listSessionsWithStopIntent').mockRejectedValueOnce(new Error('store down'));
+      const controls = await deferAdoption();
+      const wake = wakeSpy();
+      await retryPendingAdoptions(wake);
+      await setStopIntent('sess-1', 'respawn_after_stop', now());
+      await retryPendingAdoptions(wake);
+      expect(wake).not.toHaveBeenCalled();
+      expect(controls.stopped).toHaveLength(0);
+    });
+
+    it('is not started over while its container is still stopping', async () => {
+      const controls = await deferAdoption();
+      let stopped!: () => void;
+      const stop = vi
+        .spyOn(controls.handle, 'stop')
+        .mockReturnValue(new Promise<void>((resolve) => (stopped = resolve)));
+      const wake = wakeSpy();
+      await retryPendingAdoptions(wake);
+      await retryPendingAdoptions(wake);
+      expect(stop).toHaveBeenCalledTimes(1);
+      expect(wake).not.toHaveBeenCalled();
+      controls.fireTerminal();
+      stopped();
+      await vi.waitFor(() => expect(wake).toHaveBeenCalledTimes(1));
+    });
+
+    it('runs when recording the adoption failed', async () => {
+      const controls = await deferAdoption();
+      const sessions = await import('./db/sessions.js');
+      vi.spyOn(sessions, 'updateSession').mockRejectedValueOnce(new Error('store down'));
+      const wake = wakeSpy();
+      await retryPendingAdoptions(wake);
+      await expectRestarted(controls, wake);
+    });
+
+    it('is tried again when the session cannot be read after the stop', async () => {
+      const controls = await deferAdoption();
+      const sessions = await import('./db/sessions.js');
+      const unhandled = vi.fn();
+      process.on('unhandledRejection', unhandled);
+      vi.spyOn(controls.handle, 'stop').mockImplementationOnce(async () => {
+        vi.spyOn(sessions, 'getSession').mockRejectedValueOnce(new Error('store down'));
+        controls.fireTerminal();
+      });
+      const wake = wakeSpy();
+      await retryPendingAdoptions(wake);
+      await vi.waitFor(() => expect(isContainerRunning('sess-1')).toBe(false));
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      process.off('unhandledRejection', unhandled);
+      expect(unhandled).not.toHaveBeenCalled();
+      expect(wake).not.toHaveBeenCalled();
+      expect(await intent()).toBe('respawn_after_stop');
+      await retryPendingAdoptions(wake);
+      expect(wake).toHaveBeenCalledTimes(1);
+      expect(await intent()).toBeNull();
+      expect(controls.stopped).toEqual(['restart-intent-recovery']);
+    });
+
+    it('wakes nothing when the session was closed while its container stopped', async () => {
+      const controls = await deferAdoption();
+      vi.spyOn(controls.handle, 'stop').mockImplementation(async () => {
+        await updateSession('sess-1', { status: 'closed' });
+        controls.fireTerminal();
+      });
+      const wake = wakeSpy();
+      await retryPendingAdoptions(wake);
+      await vi.waitFor(async () => expect(await intent()).toBeNull());
+      expect(wake).not.toHaveBeenCalled();
+    });
+
+    it('does not bring along an intent startup never skipped', async () => {
+      await seedSession('sess-2');
+      const coordination = await import('./db/coordination.js');
+      vi.spyOn(coordination, 'tryClaimSession').mockRejectedValueOnce(new Error('store down'));
+      const controls = fakeHandle('sess-1', 'container-alive');
+      const other = fakeHandle('sess-2', 'container-other');
+      for (const { handle } of [controls, other]) snapshots.push({ handle, phase: 'running' } as SupervisedSnapshot);
+      expect((await adoptRunningSessions()).adopted).toBe(1);
+      // A restart this host is about to carry out itself.
+      await setStopIntent('sess-2', 'respawn_after_stop', now());
+      const wake = wakeSpy();
+      await retryPendingAdoptions(wake);
+      await expectRestarted(controls, wake);
+      expect(other.stopped).toHaveLength(0);
+      expect((await getSessionClaim('sess-2'))?.stop_intent).toBe('respawn_after_stop');
+    });
+  });
+
   // The deferred retry follows startup adoption's rules once the store answers.
   it('the sweep retry adopts a deferred container whose session is still active', async () => {
     const controls = await deferAdoption();
@@ -331,6 +622,108 @@ describe('fail-closed adoption', () => {
 
     expect(isContainerRunning('sess-1')).toBe(true);
     expect(controls.stopped).toHaveLength(0);
+  });
+
+  describe('with several deferred containers', () => {
+    async function deferTwo(): Promise<FakeHandleControls[]> {
+      await seedSession('sess-2');
+      const coordination = await import('./db/coordination.js');
+      vi.spyOn(coordination, 'tryClaimSession')
+        .mockRejectedValueOnce(new Error('store down'))
+        .mockRejectedValueOnce(new Error('store down'));
+      const controls = ['sess-1', 'sess-2'].map((id) => fakeHandle(id, `container-${id}`));
+      for (const { handle } of controls) snapshots.push({ handle, phase: 'running' } as SupervisedSnapshot);
+      expect((await adoptRunningSessions()).adopted).toBe(0);
+      listCalls = 0;
+      return controls;
+    }
+
+    it('one sweep lists the containers once', async () => {
+      await deferTwo();
+      await retryPendingAdoptions();
+      expect(isContainerRunning('sess-1')).toBe(true);
+      expect(isContainerRunning('sess-2')).toBe(true);
+      expect(listCalls).toBe(1);
+    });
+
+    it('does not adopt a container that ended since the listing', async () => {
+      const [, second] = await deferTwo();
+      vi.spyOn(second.handle, 'status').mockImplementation(async () => {
+        snapshots.length = 0;
+        return { phase: 'stopped' };
+      });
+      await retryPendingAdoptions();
+      expect(isContainerRunning('sess-1')).toBe(true);
+      expect(isContainerRunning('sess-2')).toBe(false);
+      expect(hasHostRuntime('sess-2')).toBe(false);
+    });
+
+    it('does not forget a container that a live peer started since the listing', async () => {
+      await deferTwo();
+      await registerHostInstance({
+        instanceId: 'peer',
+        installId: 'test-install',
+        now: now(),
+        leaseExpiresAt: new Date(Date.now() + 60_000).toISOString(),
+      });
+      await tryClaimSession({ sessionId: 'sess-2', instanceId: 'peer', expectedIncarnation: 0, now: now() });
+      const started = snapshots[1];
+      snapshots[1] = { ...started, phase: 'ready' } as unknown as SupervisedSnapshot;
+      vi.spyOn(snapshots[0].handle, 'status').mockImplementation(async () => {
+        snapshots[1] = started;
+        return { phase: 'running' };
+      });
+      await retryPendingAdoptions();
+      expect(isContainerRunning('sess-1')).toBe(true);
+      expect(isContainerRunning('sess-2')).toBe(false);
+      expect(hasHostRuntime('sess-2')).toBe(true);
+    });
+
+    it('keeps a container whose fresh listing fails for the next sweep', async () => {
+      const [, second] = await deferTwo();
+      vi.spyOn(second.handle, 'status').mockImplementationOnce(async () => {
+        listFailure.error = new Error('docker down');
+        return { phase: 'stopped' };
+      });
+      await retryPendingAdoptions();
+      expect(isContainerRunning('sess-2')).toBe(false);
+      expect(hasHostRuntime('sess-2')).toBe(true);
+
+      listFailure.error = undefined;
+      await retryPendingAdoptions();
+      expect(isContainerRunning('sess-2')).toBe(true);
+    });
+
+    it('still settles a live container that reads as failed because an auxiliary died', async () => {
+      const [first, second] = await deferTwo();
+      for (const { handle } of [first, second]) {
+        vi.spyOn(handle, 'status').mockResolvedValue({
+          phase: 'failed',
+          failure: { kind: 'started-then-died', retryable: false },
+        });
+      }
+      await updateSession('sess-1', { status: 'closed' });
+      await retryPendingAdoptions();
+      expect(first.stopped).toEqual(['orphan-at-startup']);
+      expect(isContainerRunning('sess-2')).toBe(true);
+    });
+
+    it('does not adopt from the listing a container that a wake has found gone since', async () => {
+      await deferTwo();
+      const groups = await import('./db/agent-groups.js');
+      const coordination = await import('./db/coordination.js');
+      vi.spyOn(coordination, 'tryClaimSession').mockImplementationOnce(async () => {
+        snapshots.length = 0;
+        // End the wake's spawn at its first read, so nothing is started.
+        const groupLookups = vi.spyOn(groups, 'getAgentGroup').mockResolvedValueOnce(undefined);
+        await wakeContainer((await getSession('sess-2'))!);
+        groupLookups.mockRestore();
+        throw new Error('store down');
+      });
+      await retryPendingAdoptions();
+      expect(isContainerRunning('sess-2')).toBe(false);
+      expect(hasHostRuntime('sess-2')).toBe(false);
+    });
   });
 
   it('the sweep retry stops a deferred container whose session was closed or deleted', async () => {
@@ -425,13 +818,17 @@ describe('fail-closed adoption', () => {
     await retryPendingAdoptions();
     controls.handle.stop = stop;
     const coordination = await import('./db/coordination.js');
-    const casSpy = vi.spyOn(coordination, 'tryClaimSession').mockResolvedValueOnce(null);
+    const casSpy = vi.spyOn(coordination, 'tryClaimSession').mockResolvedValue(null);
 
     await retryPendingAdoptions();
     await retryPendingAdoptions();
-    casSpy.mockRestore();
-
     expect(controls.stopped).toHaveLength(0);
+    expect(hasHostRuntime('sess-1')).toBe(true);
+
+    // The peer is gone and its container is not: the stop is ours to finish.
+    casSpy.mockRestore();
+    await retryPendingAdoptions();
+    expect(controls.stopped).toEqual(['gateway-adoption-failed']);
   });
 
   it('the sweep retry stops a deferred container the gateway cannot adopt', async () => {
