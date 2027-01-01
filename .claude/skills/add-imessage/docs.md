@@ -4,8 +4,9 @@ NanoClaw connects to **iMessage** through a single `imessage` channel with two
 pluggable backends. Pick one at install time (or force it with
 `IMESSAGE_BACKEND=local|hosted`); only one runs per install.
 
-- **Local** — the Chat SDK bridge over [`chat-adapter-imessage`][adapter],
-  reading **this Mac's** signed-in iMessage account (`chat.db`). macOS only, and
+- **Local** — a native adapter over Photon's [`@spectrum-ts/imessage-local`][adapter]
+  provider, reading **this Mac's** signed-in iMessage account (`chat.db`) and
+  sending through Messages.app. macOS only, and
   the Node binary needs Full Disk Access. No third-party service — your messages
   never leave your machine — but NanoClaw must run on the Mac that's signed in.
 - **Hosted** — a native adapter connecting to iMessage through [Photon][photon],
@@ -25,9 +26,9 @@ configured.
 | Runs on | macOS only (reads `chat.db`) | any OS |
 | iMessage line | your own Apple ID | Photon-managed number |
 | Setup | grant Full Disk Access | device-login wizard |
-| Package | `chat-adapter-imessage@0.1.1` | `spectrum-ts@11.0.0` |
+| Package | `@spectrum-ts/core@12.16.0` + `@spectrum-ts/imessage-local@12.16.0` | `spectrum-ts@11.0.0` |
 | Credentials | `IMESSAGE_ENABLED=true` | `PHOTON_PROJECT_ID` / `PHOTON_PROJECT_SECRET` |
-| Attachments out / tapbacks | as `chat-adapter-imessage` supports | yes |
+| Markdown / tapbacks out / typing / read receipts | no (plain text; tapbacks dropped) | yes |
 
 The factory picks the backend deterministically: an explicit `IMESSAGE_BACKEND`
 wins; otherwise Photon credentials imply hosted and `IMESSAGE_ENABLED` implies
@@ -48,7 +49,8 @@ IMESSAGE_ENABLED=true
 ```
 
 The DM `platform_id` / user id is the phone or email you iMessage with
-(`imessage:+15551234567`).
+(`+15551234567`), bare, the same as hosted. Installs from before the native
+adapter stored `imessage:+15551234567`; `/add-imessage` migrates those rows.
 
 ## Hosted iMessage backend (via photon.codes)
 
@@ -161,8 +163,7 @@ All optional, set in `.env`:
 - **DMs** are direct-addressable: the `platform_id` is the counterpart's bare
   E.164 number (e.g. `+15551234567`, or an email for the local backend), and the
   user id is `imessage:+15551234567` (see `src/platform-id.ts`).
-- **Groups** (hosted) use the opaque Spectrum space id, discovered on first
-  message.
+- **Groups** use the chat's opaque space id, discovered on first message.
 
 ## Features (hosted)
 
@@ -190,8 +191,16 @@ All optional, set in `.env`:
   matching reply routes to the approval handler instead of waking the agent.
 - **Typing indicators** — sent while the agent is working.
 
-The local backend's feature set is whatever `chat-adapter-imessage` and the
-Chat SDK bridge provide.
+## Features (local)
+
+- **Text in and out**, DMs by phone or email. The agent can message an address
+  first; there is no opt-in step as with a hosted line.
+- **Attachments** — inbound media is staged into the session inbox, and
+  outbound files are sent as attachments, as on hosted.
+- **Approval questions** work as on hosted (text with slash-command replies).
+- **Not supported by the local provider:** markdown (replies go out as plain
+  text), outbound tapbacks (dropped with a warning), typing indicators and read
+  receipts.
 
 ## Upgrading spectrum-ts (hosted)
 
@@ -217,10 +226,12 @@ deliberate:
 | Device login times out                  | Re-run the wizard (the code expires in ~30 min; a stored token is reused)                                             |
 | No iMessage line assigned               | The line comes back on your user row — re-run the wizard with `--phone` so the row is created, then `… photon-setup.ts status` |
 | Inbound stops arriving (hosted)         | The adapter re-subscribes automatically; if it persists it's usually upstream — restart to force a fresh stream       |
+| Local: replies fail with `unknown messaging group for imessage/imessage:…` | The messaging group still has an old `imessage:`-prefixed id, or a running agent still holds it. Re-run `/add-imessage` with the `local` backend; its migration rewrites the rows and restarts the agent groups wired to them |
+| Local: `the Spectrum SDK is not installed` | `pnpm install @spectrum-ts/core@12.16.0 @spectrum-ts/imessage-local@12.16.0`, then restart |
 | Local: no inbound                       | Confirm Full Disk Access is granted to the Node binary NanoClaw runs under, and that it runs on the signed-in Mac     |
 | Local: `Could not locate the bindings file` | The `chat.db` reader's `better-sqlite3` has no binary (an install from before `/add-imessage` set its pnpm override). Re-run `/add-imessage` with the `local` backend; it sets the override, reinstalls and restarts |
 | Bot silent (hosted)                     | Check `grep "Photon channel connected" logs/nanoclaw.log`, that the channel is wired, and that the service is running |
 
 [photon]: https://photon.codes/
-[adapter]: https://www.npmjs.com/package/chat-adapter-imessage
+[adapter]: https://www.npmjs.com/package/@spectrum-ts/imessage-local
 [releases]: https://github.com/photon-hq/spectrum-ts/releases
