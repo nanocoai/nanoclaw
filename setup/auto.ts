@@ -461,13 +461,13 @@ async function main(): Promise<void> {
       try {
         ({ blockers, hostContractModules } = await applyProviderSkill(skillDir, process.cwd()));
       } catch (err) {
-        s.stop(`Couldn't install ${agentProvider}.`, 1);
+        s.error(`Couldn't install ${agentProvider}.`);
         const message = err instanceof Error ? err.message : String(err);
         await fail(`add-${agentProvider}`, `Couldn't install ${agentProvider}.`, message);
         return; // unreachable — fail() exits — but narrows blockers for TS
       }
       if (blockers.length) {
-        s.stop(`Couldn't install ${agentProvider}.`, 1);
+        s.error(`Couldn't install ${agentProvider}.`);
         await fail(`add-${agentProvider}`, `Couldn't install ${agentProvider}.`, blockers.join('; '));
       }
       s.stop(`${agentProvider} installed.`);
@@ -735,7 +735,7 @@ async function main(): Promise<void> {
       if (channelChoice !== 'skip' && channelChoice !== 'other') {
         await resolveDisplayName();
       }
-      let result: void | typeof BACK_TO_CHANNEL_SELECTION;
+      let result: void | typeof BACK_TO_CHANNEL_SELECTION = undefined;
       if (channelChoice === 'other') {
         result = await askOtherChannelName();
       } else if (channelChoice === 'skip') {
@@ -950,7 +950,8 @@ async function confirmAssistantResponds(): Promise<{ outcome: PingOutcome; wait:
   clearInterval(tick);
   await display.idle();
   if (outcome.result === 'ok') display.succeed(FIRST_CHAT_COPY.ready);
-  else display.fail(skipped ? skippedWaitCopy(display.seenStage).spinner : pingFailureCopy(outcome).spinner);
+  else if (skipped) display.skip(skippedWaitCopy(display.seenStage).spinner);
+  else display.fail(pingFailureCopy(outcome).spinner);
   return { outcome, wait: { keptWaiting, skipped, stage: display.seenStage } };
 }
 
@@ -1127,7 +1128,7 @@ async function pickLibraryTemplate(): Promise<string | undefined> {
     templates = readTemplateIndex(registry.dir);
   } catch (err) {
     registry?.cleanup();
-    spinner.stop('Could not load the template library.');
+    spinner.error('Could not load the template library.');
     const message = err instanceof Error ? err.message : String(err);
     setupLog.step('template-source', 'interactive', 0, { source: 'library', error: message });
     p.log.warn(message);

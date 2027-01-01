@@ -65,16 +65,26 @@ const BROKER_TIMEOUT_MS = 20_000;
 const MAX_STDIN_BYTES = 64 * 1024;
 
 /**
+ * The parsed auth file. It is JSON from disk, so each field is checked where it is read.
+ * @typedef {Record<string, any>} AuthFile
+ */
+
+/**
  * Carries what stdout gets (`message`, the one line docker surfaces) separately
  * from what stderr gets (`detail`, as long as it is useful).
  */
 class HelperError extends Error {
+  /**
+   * @param {string} message
+   * @param {string} [detail]
+   */
   constructor(message, detail) {
     super(message);
     this.detail = detail;
   }
 }
 
+/** @param {string} line */
 function note(line) {
   try {
     process.stderr.write(`docker-credential-nanoclaw: ${line}\n`);
@@ -83,11 +93,15 @@ function note(line) {
   }
 }
 
+/** @param {unknown} err */
 function errText(err) {
   return err instanceof Error ? err.message : String(err);
 }
 
-/** Bare hostname, lower-cased — what docker sends and what ECR is keyed by. */
+/**
+ * Bare hostname, lower-cased — what docker sends and what ECR is keyed by.
+ * @param {string | null | undefined} raw
+ */
 function normalizeHost(raw) {
   const trimmed = (raw ?? '').trim().replace(/^[a-z][a-z0-9+.-]*:\/\//i, '');
   const slash = trimmed.indexOf('/');
@@ -111,6 +125,7 @@ async function readStdin() {
  * The auth file, or null when this machine has never logged in. A read error
  * that is not "absent" is reported rather than silently read as "no account" —
  * an unreadable token file is a broken install, not an unenrolled one.
+ * @returns {AuthFile | null}
  */
 function readAuth() {
   let raw;
@@ -121,7 +136,7 @@ function readAuth() {
     }
     raw = readFileSync(AUTH_FILE, 'utf-8');
   } catch (err) {
-    if (err && err.code === 'ENOENT') return null;
+    if (err && /** @type {NodeJS.ErrnoException} */ (err).code === 'ENOENT') return null;
     throw new HelperError(
       'nanoclaw: could not read the NanoClaw registry credential',
       `${AUTH_FILE}: ${errText(err)}`,
@@ -138,10 +153,15 @@ function readAuth() {
   }
 }
 
+/** @param {AuthFile} auth */
 function writeAuth(auth) {
   writeFileSync(AUTH_FILE, `${JSON.stringify(auth, null, 2)}\n`, { mode: 0o600 });
 }
 
+/**
+ * @param {string} a
+ * @param {string} b
+ */
 function equalConstantTime(a, b) {
   const left = Buffer.from(a, 'utf-8');
   const right = Buffer.from(b, 'utf-8');
@@ -164,6 +184,7 @@ function equalConstantTime(a, b) {
  * files. It removes the always-available oracle, which is the whole claim.
  */
 function requirePullNonce() {
+  /** @param {string} detail */
   const refuse = (detail) =>
     new HelperError(
       'nanoclaw: refusing to mint a registry credential outside a NanoClaw pull',
@@ -207,6 +228,7 @@ function pullDigest() {
   return match ? match[1] : undefined;
 }
 
+/** @param {AuthFile} auth */
 function hostId(auth) {
   if (typeof auth.host_id === 'string' && auth.host_id.trim()) return auth.host_id.trim();
   try {
@@ -221,6 +243,7 @@ function hostId(auth) {
 /**
  * Never send the bearer token in the clear. Loopback is exempt so a broker can
  * be exercised locally without a certificate.
+ * @param {AuthFile} auth
  */
 function brokerBase(auth) {
   const configured = [auth.api, auth.broker_url].find((v) => typeof v === 'string' && v.trim());
@@ -247,7 +270,10 @@ function brokerBase(auth) {
   return raw.replace(/\/+$/, '');
 }
 
-/** One short line from the broker, safe to append to the message docker shows. */
+/**
+ * One short line from the broker, safe to append to the message docker shows.
+ * @param {{ message?: unknown, error?: unknown } | null | undefined} body
+ */
 function brokerMessage(body) {
   const raw = body && typeof body === 'object' ? (body.message ?? body.error) : undefined;
   if (typeof raw !== 'string') return '';
@@ -260,6 +286,8 @@ function brokerMessage(body) {
  * `mint() -> { credential, expires_at }` contract: `credential` as
  * `{ username, password }`, or as a bare password string (username defaults to
  * `AWS`, which is what ECR expects).
+ * @param {any} payload The broker's JSON; its shape is checked below.
+ * @param {string} serverURL
  */
 function toDockerCredential(payload, serverURL) {
   const credential = payload && typeof payload === 'object' && 'credential' in payload ? payload.credential : payload;
@@ -282,6 +310,10 @@ function toDockerCredential(payload, serverURL) {
   return { ServerURL: serverURL, Username: username, Secret: secret };
 }
 
+/**
+ * @param {AuthFile} auth
+ * @param {string} serverURL
+ */
 async function mint(auth, serverURL) {
   const body = {
     perk: 'agent-image',
@@ -347,6 +379,7 @@ async function mint(auth, serverURL) {
   throw new HelperError(`nanoclaw: the credential broker refused this request (HTTP ${res.status})${suffix}`, detail);
 }
 
+/** @param {string} serverURL */
 async function get(serverURL) {
   if (!serverURL) throw new HelperError(ERR_NO_SERVER_URL);
 
@@ -384,6 +417,7 @@ async function get(serverURL) {
  * token: the token is the account's enrolment, not a docker session, and a
  * logout must not silently unenrol the machine. Never fails the command —
  * docker treats a non-zero erase as a failed logout.
+ * @param {string} serverURL
  */
 function erase(serverURL) {
   try {
@@ -399,6 +433,7 @@ function erase(serverURL) {
   }
 }
 
+/** @param {string[]} argv */
 async function dispatch(argv) {
   const command = argv[0];
   switch (command) {
@@ -429,6 +464,8 @@ async function dispatch(argv) {
 /**
  * Single exit point. Writing to a pipe is asynchronous in Node, so exiting
  * before the flush callback can truncate the credential JSON docker is reading.
+ * @param {number} code
+ * @param {string} [line]
  */
 function finish(code, line) {
   if (line === undefined) {

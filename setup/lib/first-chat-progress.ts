@@ -204,6 +204,7 @@ function mtimeMs(file: string): number {
 export interface SpinnerLike {
   start(msg?: string): void;
   stop(msg?: string): void;
+  error(msg?: string): void;
   message(msg?: string): void;
   clear(): void;
 }
@@ -211,6 +212,7 @@ export interface SpinnerLike {
 export interface DisplayDeps {
   spinner?: () => SpinnerLike;
   step?: (msg: string) => void;
+  error?: (msg: string) => void;
   note?: (msg: string) => void;
   now?: () => number;
 }
@@ -224,6 +226,7 @@ export class StageDisplay {
   private readonly tracker: StageTracker;
   private readonly spinnerFactory: () => SpinnerLike;
   private readonly step: (msg: string) => void;
+  private readonly error: (msg: string) => void;
   private readonly note: (msg: string) => void;
   private readonly now: () => number;
   private spinner: SpinnerLike | null = null;
@@ -241,6 +244,7 @@ export class StageDisplay {
     this.tracker = new StageTracker(startedAt);
     this.spinnerFactory = deps.spinner ?? (() => p.spinner());
     this.step = deps.step ?? ((msg) => p.log.step(msg));
+    this.error = deps.error ?? ((msg) => p.log.error(msg));
     this.note = deps.note ?? ((msg) => process.stdout.write(gutterLines(msg)));
     this.now = deps.now ?? Date.now;
   }
@@ -297,6 +301,16 @@ export class StageDisplay {
   fail(text: string): void {
     this.done = true;
     if (this.known) this.flush();
+    const line = this.closingLine(text);
+    if (this.spinner) this.spinner.error(line);
+    else this.error(line);
+    this.spinner = null;
+  }
+
+  /** The user stopped waiting. Nothing failed, so it is not drawn as an error. */
+  skip(text: string): void {
+    this.done = true;
+    if (this.known) this.flush();
     this.end(text);
   }
 
@@ -348,10 +362,14 @@ export class StageDisplay {
   }
 
   private end(text: string): void {
-    const line = `${k.bold(text)}${k.dim(` (${fmtDuration(this.now() - this.startedAt)})`)}`;
+    const line = this.closingLine(text);
     if (this.spinner) this.spinner.stop(line);
     else this.step(line);
     this.spinner = null;
+  }
+
+  private closingLine(text: string): string {
+    return `${k.bold(text)}${k.dim(` (${fmtDuration(this.now() - this.startedAt)})`)}`;
   }
 
   private openSpinner(): void {

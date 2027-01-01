@@ -420,7 +420,7 @@ export function startSpinner(labels: SpinnerLabels): {
         s.stop(`${k.bold(fitToWidth(msg, suffix))}${k.dim(suffix)}`);
       } else {
         const failMsg = labels.failed ?? labels.running.replace(/…$/, ' failed');
-        s.stop(`${k.bold(fitToWidth(failMsg, suffix))}${k.dim(suffix)}`, 1);
+        s.error(`${k.bold(fitToWidth(failMsg, suffix))}${k.dim(suffix)}`);
         if (transcript) dumpTranscriptOnFailure(transcript);
       }
     },
@@ -509,7 +509,7 @@ export async function fail(stepName: string, msg: string, hint?: string, rawLogP
  * gracefully. Cancel is exit 0 — it's not an abort worth logging to the
  * progression log, since the operator initiated it deliberately.
  */
-export function ensureAnswer<T>(value: T | symbol): T {
+export function ensureAnswer<T>(value: T | typeof p.CANCEL_SYMBOL): T {
   if (p.isCancel(value)) {
     p.cancel('Setup cancelled.');
     process.exit(0);

@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url';
 const VERSION_PATTERN = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/;
 const PRERELEASE_PATTERN = /^((?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*))-(?:beta|rc)\.[1-9]\d*$/;
 
+/** @param {string} version */
 export function isPrerelease(version) {
   if (PRERELEASE_PATTERN.test(version)) return true;
   if (VERSION_PATTERN.test(version)) return false;
@@ -16,6 +17,7 @@ export function isPrerelease(version) {
 // release.test.ts checks that the two agree.
 const RELEASE_TAG = /^v(\d+)\.(\d+)\.(\d+)(?:-rc\.(\d+)|-beta\.([1-9]\d*))?$/;
 
+/** @param {string} tag */
 function parseTag(tag) {
   const match = RELEASE_TAG.exec(tag);
   if (!match) return null;
@@ -25,6 +27,10 @@ function parseTag(tag) {
   return { major, minor, patch, stage: 2, number: 0 };
 }
 
+/**
+ * @param {string} a
+ * @param {string} b
+ */
 export function compareTags(a, b) {
   const x = parseTag(a);
   const y = parseTag(b);
@@ -34,8 +40,12 @@ export function compareTags(a, b) {
   );
 }
 
-/** Tag names from `git ls-remote --tags` output. An empty list fails: the order check must never pass blind. */
+/**
+ * Tag names from `git ls-remote --tags` output. An empty list fails: the order check must never pass blind.
+ * @param {string} output
+ */
 export function tagsFromLsRemote(output) {
+  /** @type {Set<string>} */
   const tags = new Set();
   for (const line of output.split('\n')) {
     const tag = /\trefs\/tags\/(.+?)(?:\^\{\})?$/.exec(line.trimEnd())?.[1];
@@ -48,11 +58,16 @@ export function tagsFromLsRemote(output) {
 // The beta channel offers only the newest tag, so a version that does not sort above
 // every existing tag of the same x.y.z would publish and never be offered. A tag that
 // already exists was ordered when it was pushed; a publish rerun only finishes its release.
+/**
+ * @param {string} version
+ * @param {string[]} tags
+ */
 export function verifyReleaseOrder(version, tags) {
   isPrerelease(version);
   const tag = `v${version}`;
   if (tags.includes(tag)) return;
-  const wanted = parseTag(tag);
+  // isPrerelease accepted the version, so its tag always parses.
+  const wanted = /** @type {NonNullable<ReturnType<typeof parseTag>>} */ (parseTag(tag));
   const blockers = tags
     .filter((other) => {
       const t = parseTag(other);
@@ -74,6 +89,10 @@ export function verifyReleaseOrder(version, tags) {
   }
 }
 
+/**
+ * @param {string} remainder
+ * @param {string} label
+ */
 function bulletedSection(remainder, label) {
   const nextHeading = remainder.search(/^## \[/m);
   const section = (nextHeading === -1 ? remainder : remainder.slice(0, nextHeading)).trim();
@@ -84,6 +103,7 @@ function bulletedSection(remainder, label) {
 }
 
 // Pre-releases publish the Unreleased notes as they stand; the stable release PR moves them.
+/** @param {string} markdown */
 export function unreleasedSection(markdown) {
   const matches = [...markdown.matchAll(/^## \[Unreleased\]$/gm)];
   if (matches.length !== 1) {
@@ -92,6 +112,10 @@ export function unreleasedSection(markdown) {
   return bulletedSection(markdown.slice(matches[0].index + matches[0][0].length), 'Unreleased');
 }
 
+/**
+ * @param {string} markdown
+ * @param {string} version
+ */
 export function changelogSection(markdown, version) {
   if (isPrerelease(version)) {
     return unreleasedSection(markdown);
@@ -108,13 +132,14 @@ export function changelogSection(markdown, version) {
   return bulletedSection(markdown.slice(matches[0].index + matches[0][0].length), version);
 }
 
+/** @param {{ changelog: string, packageVersion: string, version: string }} input */
 export function verifyRelease({ changelog, packageVersion, version }) {
   if (packageVersion !== version) {
     throw new Error(`package.json version ${packageVersion} does not match requested release ${version}`);
   }
 
   if (isPrerelease(version)) {
-    const base = version.match(PRERELEASE_PATTERN)[1];
+    const base = /** @type {RegExpMatchArray} */ (version.match(PRERELEASE_PATTERN))[1];
     if (changelog.includes(`## [${base}]`)) {
       throw new Error(`${version} is a pre-release of ${base}, which CHANGELOG.md already records as released`);
     }
@@ -130,6 +155,7 @@ export function verifyRelease({ changelog, packageVersion, version }) {
   return changelogSection(changelog, version);
 }
 
+/** @param {{ changelog: string, generatedNotes: string, version: string }} input */
 export function assembleReleaseBody({ changelog, generatedNotes, version }) {
   const curated = changelogSection(changelog, version);
   const changesMatch = generatedNotes.match(
@@ -157,6 +183,7 @@ export function assembleReleaseBody({ changelog, generatedNotes, version }) {
   return `${sections.join('\n\n')}\n`;
 }
 
+/** @param {unknown} body */
 function normalizedBody(body) {
   if (typeof body !== 'string') {
     throw new Error('GitHub Release body must be a string');
@@ -164,6 +191,28 @@ function normalizedBody(body) {
   return body.replaceAll('\r\n', '\n').trimEnd();
 }
 
+/**
+ * What the GitHub API returned, as far as this file reads it.
+ * @typedef {{ exists: boolean, type?: string, sha?: string }} TagState
+ * @typedef {{
+ *   tag_name?: string,
+ *   name?: string,
+ *   draft?: boolean,
+ *   prerelease?: boolean,
+ *   immutable?: boolean,
+ *   body?: unknown,
+ *   html_url?: unknown,
+ * }} Release
+ * @typedef {{
+ *   expectedBody: string,
+ *   release: Release | null,
+ *   tagState: TagState,
+ *   targetSha: string,
+ *   version: string,
+ * }} PublicationInputs
+ */
+
+/** @param {PublicationInputs} inputs */
 export function publicationPlan({ expectedBody, release, tagState, targetSha, version }) {
   const tag = `v${version}`;
 
@@ -214,6 +263,7 @@ export function publicationPlan({ expectedBody, release, tagState, targetSha, ve
   return tagState.exists ? 'create-release' : 'create-tag-and-release';
 }
 
+/** @param {PublicationInputs} inputs */
 export function publicationReadbackStatus(inputs) {
   const immutablePending = inputs.release !== null && inputs.release.immutable !== true;
   const release = immutablePending ? { ...inputs.release, immutable: true } : inputs.release;
@@ -236,6 +286,7 @@ function repositoryInputs() {
   };
 }
 
+/** @param {string[]} argv */
 export function main(argv) {
   const [command, version, ...args] = argv;
   if (!command || !version) {

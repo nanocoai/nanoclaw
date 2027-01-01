@@ -201,7 +201,9 @@ export async function offerPortalReminder(stage: 'echo' | 'slack', enable: () =>
       if (!(await client.available(stage))) return false;
       if (client.token && !resuming) {
         try {
-          const state = await client.request('GET', '/api/v1/device/state');
+          const state = (await client.request('GET', '/api/v1/device/state')) as {
+            activations?: Record<string, { enabled?: boolean } | undefined>;
+          };
           if (state.activations?.[stage]?.enabled) return false;
         } catch (error: any) {
           // Not signed in here, or not registered yet: the offer still stands.
@@ -438,6 +440,7 @@ export async function runSlackPortal(
       }
     }
     const app = saved.app;
+    if (!app) throw new Error('The saved Slack setup has no app. Review the agent list in the portal.');
     if (!app.botToken) {
       await client.complete('awaiting_approval', { appId: app.appId });
       p.log.info(
