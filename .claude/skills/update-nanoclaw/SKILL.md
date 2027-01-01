@@ -148,8 +148,16 @@ cherry-pick stage can still hold the old controller. If `$controller_dir` is
 gone (a reboot clears temp directories), recreate it with the step 1 commands
 without fetching again.
 
-Show the user the upstream commits, changed-file buckets, requirements, and any
-resolved conflicts. To stop with no live mutation:
+Show the user the upstream commits, `changedFiles`, `requirements`, and any
+resolved conflicts. The JSON result has no commit list. Get it with this
+command, using `originalHead` and `upstreamRef` from the result (for
+`cherry-pick`, use `targetHead` instead of `upstreamRef`):
+
+```bash
+git log --oneline "<originalHead>..<upstreamRef>"
+```
+
+To stop with no live mutation:
 
 ```bash
 pnpm exec tsx "$controller_dir/scripts/update-nanoclaw.ts" abandon \
