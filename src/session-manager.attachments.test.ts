@@ -20,6 +20,7 @@
  */
 import fs from 'fs';
 import path from 'path';
+import Database from 'better-sqlite3';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 vi.mock('./config.js', async () => {
@@ -174,5 +175,81 @@ describe('extractAttachmentFiles — inbox-root symlink containment (#2828 sibli
     const escaped = path.join(canaryDir, 'evil-inbox-root', 'pwn.txt');
     expect(fs.existsSync(escaped)).toBe(false);
     expect(fs.readdirSync(canaryDir)).toHaveLength(0);
+  });
+});
+
+describe('extractAttachmentFiles — several attachments with one name in a message', () => {
+  async function save(id: string, attachments: Array<Record<string, unknown>>) {
+    const encoded = attachments.map((att) => ({ ...att, data: Buffer.from(String(att.data)).toString('base64') }));
+    await writeSessionMessage(AG, SESS, {
+      ...attachmentMessage(id, []),
+      content: JSON.stringify({ text: 'album', attachments: encoded }),
+    });
+    const db = new Database(path.join(sessionDir(AG, SESS), 'inbound.db'), { readonly: true });
+    const saved = db.prepare('SELECT content FROM messages_in WHERE id = ?').get(id) as { content: string };
+    db.close();
+    return (JSON.parse(saved.content).attachments as Array<Record<string, string>>).map((att) => ({
+      name: att.name,
+      data: att.data,
+      bytes: att.localPath && fs.readFileSync(path.join(sessionDir(AG, SESS), att.localPath), 'utf-8'),
+    }));
+  }
+
+  it('keeps every unnamed photo of a Telegram album saved within one millisecond', async () => {
+    vi.spyOn(Date, 'now').mockReturnValue(1700000000000);
+    const photo = { type: 'image', mimeType: 'image/jpeg' };
+
+    expect(
+      await save('album', [
+        { ...photo, data: 'one' },
+        { ...photo, data: 'two' },
+        { ...photo, data: 'three' },
+      ]),
+    ).toEqual([
+      { name: 'attachment-1700000000000.jpg', data: undefined, bytes: 'one' },
+      { name: 'attachment-1700000000000-2.jpg', data: undefined, bytes: 'two' },
+      { name: 'attachment-1700000000000-3.jpg', data: undefined, bytes: 'three' },
+    ]);
+  });
+
+  it('keeps both files when the sender gave them the same name', async () => {
+    const saved = await save('same-name', [
+      { name: 'report.pdf', data: 'one' },
+      { name: 'report-2.pdf', data: 'two' },
+      { name: 'report.pdf', data: 'three' },
+    ]);
+    expect(saved.map((att) => [att.name, att.bytes])).toEqual([
+      ['report.pdf', 'one'],
+      ['report-2.pdf', 'two'],
+      ['report-3.pdf', 'three'],
+    ]);
+  });
+
+  it.each([
+    ['a long stem', `${'я'.repeat(125)}.pdf`, 'attachment-2.pdf'],
+    ['a long extension', `a.${'b'.repeat(253)}`, 'attachment-2'],
+  ])('delivers the message when a repeated name has no room for a number: %s', async (_case, name, second) => {
+    const saved = await save('long-name', [
+      { name, data: 'one' },
+      { name, data: 'two' },
+    ]);
+    expect(saved.map((att) => [att.name, att.bytes])).toEqual([
+      [name, 'one'],
+      [second, 'two'],
+    ]);
+  });
+
+  it('still refuses an entry this message did not write, also under a numbered name', async () => {
+    const inbox = path.join(sessionDir(AG, SESS), 'inbox', 'planted');
+    const outside = path.join(TEST_DIR, 'outside.txt');
+    fs.mkdirSync(inbox, { recursive: true });
+    fs.symlinkSync(outside, path.join(inbox, 'a-2.txt'));
+
+    const saved = await save('planted', [
+      { name: 'a.txt', data: 'one' },
+      { name: 'a.txt', data: 'two' },
+    ]);
+    expect(saved.map((att) => att.bytes)).toEqual(['one', undefined]);
+    expect(fs.existsSync(outside)).toBe(false);
   });
 });
