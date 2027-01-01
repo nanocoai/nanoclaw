@@ -219,6 +219,7 @@ export const askUserQuestion: McpToolDefinition = {
 
     const questionId = generateId();
     const r = routing();
+    const deadline = Date.now() + timeout;
 
     // Write question card to outbound.db
     await writeMessageOut({
@@ -233,13 +234,14 @@ export const askUserQuestion: McpToolDefinition = {
         title,
         question,
         options,
+        // Tells the poll loop when this call can no longer claim the answer.
+        ...(Number.isFinite(new Date(deadline).getTime()) ? { expiresAt: new Date(deadline).toISOString() } : {}),
       }),
     });
 
     log(`ask_user_question: ${questionId} → "${question}" [${options.join(', ')}]`);
 
     // Poll for response in inbound.db (host writes the response there)
-    const deadline = Date.now() + timeout;
     while (Date.now() < deadline) {
       if (context?.signal.aborted) return err('Question cancelled');
       // Read the delivery outcome before the answer, so an answer that lands
