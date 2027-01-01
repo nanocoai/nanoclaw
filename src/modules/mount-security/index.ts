@@ -170,7 +170,14 @@ export function loadMountAllowlist(): MountAllowlist | null {
       });
     }
 
-    const allowedRoots = (raw.allowedRoots as Array<Record<string, unknown>>).map(normalizeRoot);
+    // Drop entries without a usable `path`. An empty path resolves to the host
+    // process's working directory, so keeping one would allow mounts of the
+    // NanoClaw checkout itself.
+    const allowedRoots = (raw.allowedRoots as Array<Record<string, unknown>>).map(normalizeRoot).filter((root) => {
+      if (root.path.trim() !== '') return true;
+      log.warn('Mount allowlist entry has no "path" — skipping it', { root });
+      return false;
+    });
 
     // Merge with default blocked patterns
     const blockedPatterns = [...new Set([...DEFAULT_BLOCKED_PATTERNS, ...(raw.blockedPatterns as string[])])];

@@ -124,6 +124,25 @@ describe('loadMountAllowlist', () => {
     expect(validateMount({ hostPath: repoDir }).allowed).toBe(true);
   });
 
+  it.each([
+    ['missing', {}],
+    ['empty', { path: '' }],
+    ['blank', { path: '  ' }],
+    ['not a string', { path: 42 }],
+  ])('skips an entry whose path is %s instead of allowing the working directory', (_, entry) => {
+    writeAllowlist({
+      allowedRoots: [
+        { ...entry, allowReadWrite: true },
+        { path: projectsDir, allowReadWrite: true },
+      ],
+      blockedPatterns: [],
+    });
+
+    expect(validateMount({ hostPath: path.join(process.cwd(), 'src'), readonly: false }).allowed).toBe(false);
+    // The valid entry beside it still works.
+    expect(validateMount({ hostPath: repoDir }).allowed).toBe(true);
+  });
+
   it('returns null when the allowlist file is missing', () => {
     // No file written.
     expect(loadMountAllowlist()).toBeNull();
