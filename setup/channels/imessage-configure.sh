@@ -26,8 +26,9 @@ here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 root="$(cd "$here/../.." && pwd)"
 env_file="$root/.env"
 
-# Replace `KEY=...` in place if present, else append it. Mirrors
-# setup/environment.ts:upsertEnvKey (set-or-replace, file ends with a newline).
+# Replace every `KEY=...` line in place, else append it, so a key that stands
+# twice cannot keep a stale copy (the host reads the last one). The TypeScript
+# writer is setup/set-env.ts:upsertEnvVars.
 set_key() {
   local key="$1" val="$2" tmp found=0
   tmp="$(mktemp)"
