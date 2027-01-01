@@ -306,7 +306,9 @@ export function wrapSqliteInbound(db: Database.Database, nextSequence = () => ne
     getInboundHistory: (limit) =>
       (
         db
-          .prepare('SELECT timestamp, kind, content FROM messages_in ORDER BY seq DESC LIMIT ?')
+          .prepare(
+            'SELECT timestamp, kind, content, channel_type AS channelType FROM messages_in ORDER BY seq DESC LIMIT ?',
+          )
           .all(limit) as MailboxHistoryMessage[]
       ).map((row) => ({ ...row, timestamp: sqliteTimestamp(row.timestamp) })),
     getConversationRoot: () => {

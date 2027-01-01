@@ -97,6 +97,8 @@ export interface MailboxHistoryMessage {
   content: string;
   /** Outbound only: the platform's id for the delivered message, when known. */
   platformMessageId?: string;
+  /** Inbound only: where the row came from ('session-echo' for a copy from another session), when known. */
+  channelType?: string | null;
 }
 
 export interface MailboxTimelineMessage {

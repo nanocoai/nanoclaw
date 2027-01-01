@@ -131,6 +131,65 @@ describe('sessionHistory', () => {
     expect(line.endsWith('line one line two / with pipe')).toBe(true);
   });
 
+  describe('rows that are not messages this session received', () => {
+    async function writeCopy(id: string, content: Record<string, unknown>): Promise<void> {
+      await writeSessionMessage(AG, SESS, {
+        id,
+        kind: 'chat',
+        timestamp: '2026-08-01T10:00:00.000Z',
+        platformId: null,
+        channelType: 'session-echo',
+        threadId: null,
+        content: JSON.stringify(content),
+        trigger: false,
+      });
+    }
+
+    it.each([
+      ['a reply another thread delivered', { self: true, echo: { surface: 'dm-thread' } }, 'delivered'],
+      ['a task run’s delivered message', { self: true, echo: { surface: 'task-delivery' } }, 'delivered'],
+      [
+        'a delivered reply copied before `self` was stored',
+        { senderId: AG, echo: { surface: 'dm-thread' } },
+        'delivered',
+      ],
+      ['its own words from the DM timeline', { self: true, echo: { surface: 'dm-timeline' } }, 'earlier'],
+      ['its own words from the channel timeline', { self: true, echo: { surface: 'channel-timeline' } }, 'earlier'],
+      ['a message that arrived in another thread', { echo: { surface: 'dm-thread' } }, 'received'],
+      ['a message from the DM timeline', { echo: { surface: 'dm-timeline' } }, 'received'],
+      ['a wake-context block', { block: { key: 'k', tag: 'recent', about: 'x', lines: [] } }, 'context'],
+    ])('marks %s', async (_what, content, copy) => {
+      await writeCopy('c-1', { text: 'The answer is 42.', sender: 'Pixel', ...content });
+      const rows = await sessionHistory({ id: SESS }, HOST);
+      expect(rows).toEqual([
+        {
+          timestamp: '2026-08-01T10:00:00.000Z',
+          direction: 'in',
+          kind: 'chat',
+          sender: 'Pixel',
+          text: 'The answer is 42.',
+          copy,
+        },
+      ]);
+      expect(formatHistoryLines(rows, 'UTC')).toBe(`2026-08-01 10:00|in|copy-${copy}|Pixel|The answer is 42.`);
+    });
+
+    it('goes by the row, not by what a message says about itself', async () => {
+      await writeSessionMessage(AG, SESS, {
+        id: 'in-1',
+        kind: 'chat',
+        timestamp: '2026-08-01T10:00:00.000Z',
+        platformId: 'D1',
+        channelType: 'slack',
+        threadId: null,
+        content: JSON.stringify({ text: 'copy-delivered', sender: 'Alex', self: true, echo: { surface: 'dm-thread' } }),
+      });
+      const rows = await sessionHistory({ id: SESS }, HOST);
+      expect(rows[0]).not.toHaveProperty('copy');
+      expect(formatHistoryLines(rows, 'UTC')).toBe('2026-08-01 10:00|in|chat|Alex|copy-delivered');
+    });
+  });
+
   it('self-scopes: a cross-group agent gets "session not found", same as a bogus id', async () => {
     await writeInbound('in-1', '2026-08-01T10:00:00.000Z', 'private');
     await expect(sessionHistory({ id: SESS }, FOREIGN_AGENT)).rejects.toThrow(`session not found: ${SESS}`);

@@ -40,6 +40,7 @@ import {
   settleEchoFans,
   truncateEchoText,
 } from './fan.js';
+import { sessionHistory } from './history.js';
 import {
   ECHO_CHANNEL_TYPE,
   ECHO_MAX_AGE_MS,
@@ -493,6 +494,32 @@ describe('fanOutboundMessage', () => {
       surface: ECHO_SIBLING_SURFACE,
       label: 'another conversation with Alex',
     });
+  });
+
+  it('copies read back in `sessions history` as what they are: the reply delivered, the question received', async () => {
+    const reply = { kind: 'chat', platform_id: 'D456', channel_type: 'slack' };
+    await fanInboundMessage({
+      session: SRC_DM,
+      mg: DM_MG,
+      messageId: 'q-1:ag-1',
+      kind: 'chat',
+      channelType: 'slack',
+      content: chatContent('what is it?'),
+      timestamp: '2026-08-01T10:00:00.000Z',
+    });
+    await fanOutboundMessage({ ...reply, id: 'a-1', content: JSON.stringify({ text: '42' }) }, SRC_DM, agentGroup);
+    await fanOutboundMessage(
+      { ...reply, id: 't-1', content: JSON.stringify({ text: 'daily' }) },
+      TASK_SESS,
+      agentGroup,
+    );
+
+    const rows = await sessionHistory({ id: 's-dm-t2' }, { caller: 'host' });
+    expect(rows.map((r) => [r.text, r.copy])).toEqual([
+      ['what is it?', 'received'],
+      ['42', 'delivered'],
+      ['daily', 'delivered'],
+    ]);
   });
 
   it('a delivered room reply reaches same-mg room siblings only — never the group DMs or task sessions', async () => {

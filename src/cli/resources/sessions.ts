@@ -58,7 +58,11 @@ registerResource({
         '200 chars), the newest --limit rows in chronological order; `--json` returns the raw rows ' +
         'with ISO timestamps and uncapped text. Use after `ncl sessions list` to ' +
         'catch up fully on another conversation of your agent group (you only ever see your own ' +
-        "group's sessions).",
+        "group's sessions).\n\n" +
+        'A kind of `copy-*` (`copy` in `--json`) marks a row that is not a message this session received, so ' +
+        'it is not waiting for an answer here: `copy-delivered` is your own message, already delivered by ' +
+        'another session; `copy-earlier` is something you said earlier; `copy-received` arrived in another ' +
+        'session; `copy-context` is background added when the session woke.',
       examples: [`# Catch up on another session of your group:\nncl sessions history sess-1751234-abc123 --limit 100`],
       args: [
         { name: 'id', type: 'string', description: 'Session id (from `ncl sessions list`).', required: true },
