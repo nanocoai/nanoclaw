@@ -62,6 +62,9 @@ updates:
   # The agent runner (bun.lock). The agent image bakes this lockfile, so after a
   # bump, installs on the pinned image warn about lock drift until the next
   # release image.
+  # Dependabot drops the `libc` fields from bun.lock; the host tests then fail
+  # (container/agent-runner-lockfile.test.ts) until someone puts them back on the
+  # branch.
   - package-ecosystem: bun
     directory: /container/agent-runner
     schedule:
