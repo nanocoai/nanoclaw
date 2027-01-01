@@ -282,6 +282,16 @@ export class AnchoredDir {
     fs.closeSync(this.fd);
   }
 
+  /**
+   * Kernel-alias path for a validated single entry inside this directory.
+   * For libraries that require a pathname (such as SQLite, which derives
+   * sidecar paths from it); callers must still verify the leaf and any
+   * sidecars with `O_NOFOLLOW` / `lstat`.
+   */
+  entryAliasPath(name: string): string {
+    return this.entryPath(name);
+  }
+
   // The kernel resolves only `name` by lookup; every caller above either
   // passes O_NOFOLLOW or uses a call that never follows the final component.
   private entryPath(name: string): string {

@@ -1,8 +1,15 @@
 import Database from 'better-sqlite3';
-import { afterEach, describe, expect, it } from 'vitest';
+import fs from 'fs';
+import path from 'path';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+vi.mock('../../config.js', async () => {
+  const actual = await vi.importActual<typeof import('../../config.js')>('../../config.js');
+  return { ...actual, DATA_DIR: '/tmp/nanoclaw-sqlite-mailbox-symlink-test' };
+});
 
 import { INBOUND_SCHEMA, OUTBOUND_SCHEMA } from './schema.js';
-import { wrapSqliteInbound, wrapSqliteOutbound } from './index.js';
+import { SqliteAgentMailbox, sessionMailboxDir, wrapSqliteInbound, wrapSqliteOutbound } from './index.js';
 import { migrateMessagesInTable } from './session-db.js';
 
 describe('SQLite mailbox canonical serialization', () => {
@@ -263,5 +270,235 @@ describe('SQLite mailbox canonical serialization', () => {
     ]);
     const history = wrapSqliteOutbound(outboundDb, undefined, undefined, inboundDb).getOutboundHistory(10);
     expect(history.map((row) => row.platformMessageId)).toEqual([undefined, '1767225601.000100']);
+  });
+});
+
+describe('SqliteAgentMailbox symlink containment', () => {
+  const TEST_DATA_DIR = '/tmp/nanoclaw-sqlite-mailbox-symlink-test';
+  const keyA = { agentGroupId: 'ag-agent-a', sessionId: 'sess-agent-a' };
+  const keyB = { agentGroupId: 'ag-victim-b', sessionId: 'sess-victim-b' };
+
+  beforeEach(() => {
+    fs.rmSync(TEST_DATA_DIR, { recursive: true, force: true });
+    fs.mkdirSync(TEST_DATA_DIR, { recursive: true });
+  });
+
+  afterEach(() => {
+    fs.rmSync(TEST_DATA_DIR, { recursive: true, force: true });
+  });
+
+  async function seedPair(): Promise<{ mailbox: SqliteAgentMailbox; dirA: string; dirB: string }> {
+    const mailbox = new SqliteAgentMailbox();
+    mailbox.prepare(keyA);
+    mailbox.prepare(keyB);
+    await mailbox.session(keyB, async (session) => {
+      await session.insertMessage({
+        id: 'b-in-1',
+        kind: 'chat',
+        timestamp: '2026-12-19T14:00:00.000Z',
+        platformId: 'owner-dm',
+        channelType: 'slack',
+        threadId: null,
+        content: JSON.stringify({ text: 'B_SECRET_USER_MESSAGE_DO_NOT_LEAK', sender: 'Owner' }),
+        processAfter: null,
+        recurrence: null,
+      });
+      await session.writeDirect({
+        id: 'b-out-1',
+        kind: 'chat',
+        platformId: 'owner-dm',
+        channelType: 'slack',
+        threadId: null,
+        content: JSON.stringify({ text: 'B_SECRET_AGENT_REPLY_DO_NOT_LEAK' }),
+      });
+    });
+    return { mailbox, dirA: sessionMailboxDir(keyA), dirB: sessionMailboxDir(keyB) };
+  }
+
+  function readRows(dbPath: string, table: 'messages_in' | 'messages_out'): string[] {
+    const db = new Database(dbPath, { readonly: true });
+    try {
+      return (db.prepare(`SELECT id FROM ${table} ORDER BY seq`).all() as Array<{ id: string }>).map((r) => r.id);
+    } finally {
+      db.close();
+    }
+  }
+
+  it('refuses symlinked session A DBs on reads, writes, prepare, and exists; destroy leaves B intact', async () => {
+    const { mailbox, dirA, dirB } = await seedPair();
+    fs.rmSync(path.join(dirA, 'inbound.db'));
+    fs.rmSync(path.join(dirA, 'outbound.db'));
+    fs.symlinkSync('../../ag-victim-b/sess-victim-b/inbound.db', path.join(dirA, 'inbound.db'));
+    fs.symlinkSync('../../ag-victim-b/sess-victim-b/outbound.db', path.join(dirA, 'outbound.db'));
+
+    await expect(mailbox.exists(keyA)).rejects.toThrow(/not a regular file/);
+    expect(() => mailbox.prepare(keyA)).toThrow(/not a regular file/);
+    await expect(mailbox.session(keyA, (m) => m.getInboundHistory(10))).rejects.toThrow(/not a regular file/);
+    await expect(mailbox.session(keyA, (m) => m.getOutboundHistory(10))).rejects.toThrow(/not a regular file/);
+    await expect(
+      mailbox.session(keyA, (m) =>
+        m.insertMessage({
+          id: 'a-inject',
+          kind: 'system',
+          timestamp: '2026-12-19T14:01:00.000Z',
+          platformId: null,
+          channelType: null,
+          threadId: null,
+          content: '{"text":"A_CONTROLLED_INJECTION_TEXT"}',
+          processAfter: null,
+          recurrence: null,
+        }),
+      ),
+    ).rejects.toThrow(/not a regular file/);
+    await expect(
+      mailbox.session(keyA, (m) =>
+        m.writeDirect({
+          id: 'a-out-inject',
+          kind: 'chat',
+          platformId: null,
+          channelType: null,
+          threadId: null,
+          content: '{"text":"A_CONTROLLED_OUT_INJECTION"}',
+        }),
+      ),
+    ).rejects.toThrow(/not a regular file/);
+
+    await mailbox.destroy(keyA);
+    expect(fs.existsSync(path.join(dirA, 'inbound.db'))).toBe(false);
+    expect(fs.existsSync(path.join(dirA, 'outbound.db'))).toBe(false);
+    expect(readRows(path.join(dirB, 'inbound.db'), 'messages_in')).toEqual(['b-in-1']);
+    expect(readRows(path.join(dirB, 'outbound.db'), 'messages_out')).toEqual(['b-out-1']);
+  });
+
+  it('refuses when only outbound.db is replaced with a symlink to session B', async () => {
+    const { mailbox, dirA, dirB } = await seedPair();
+    fs.rmSync(path.join(dirA, 'outbound.db'));
+    fs.symlinkSync('../../ag-victim-b/sess-victim-b/outbound.db', path.join(dirA, 'outbound.db'));
+
+    await expect(mailbox.exists(keyA)).rejects.toThrow(/not a regular file/);
+    expect(() => mailbox.prepare(keyA)).toThrow(/not a regular file/);
+    await expect(mailbox.session(keyA, (m) => m.getOutboundHistory(10))).rejects.toThrow(/not a regular file/);
+    await expect(
+      mailbox.session(keyA, (m) =>
+        m.writeDirect({
+          id: 'a-out-inject',
+          kind: 'chat',
+          platformId: null,
+          channelType: null,
+          threadId: null,
+          content: '{}',
+        }),
+      ),
+    ).rejects.toThrow(/not a regular file/);
+    expect(readRows(path.join(dirB, 'outbound.db'), 'messages_out')).toEqual(['b-out-1']);
+  });
+
+  it.each(['-journal', '-wal', '-shm'])('refuses a symlinked %s sidecar on exists/prepare/session', async (suffix) => {
+    const { mailbox, dirA, dirB } = await seedPair();
+    const target = path.join(dirB, `keep${suffix}`);
+    fs.writeFileSync(target, 'keep');
+    fs.symlinkSync(target, path.join(dirA, `inbound.db${suffix}`));
+
+    await expect(mailbox.exists(keyA)).rejects.toThrow(/not a regular file/);
+    expect(() => mailbox.prepare(keyA)).toThrow(/not a regular file/);
+    await expect(mailbox.session(keyA, (m) => m.getInboundHistory(10))).rejects.toThrow(/not a regular file/);
+    expect(fs.readFileSync(target, 'utf8')).toBe('keep');
+  });
+
+  it('refuses symlinked session and agent-group directories without deleting session B', async () => {
+    const { mailbox, dirA, dirB } = await seedPair();
+    fs.rmSync(dirA, { recursive: true, force: true });
+    fs.symlinkSync(dirB, dirA);
+
+    await expect(mailbox.exists(keyA)).rejects.toThrow(/not a real directory/);
+    expect(() => mailbox.prepare(keyA)).toThrow(/not a real directory/);
+    await expect(mailbox.session(keyA, (m) => m.getInboundHistory(10))).rejects.toThrow(/not a real directory/);
+    await expect(mailbox.destroy(keyA)).rejects.toThrow(/not a real directory/);
+    expect(readRows(path.join(dirB, 'inbound.db'), 'messages_in')).toEqual(['b-in-1']);
+    expect(readRows(path.join(dirB, 'outbound.db'), 'messages_out')).toEqual(['b-out-1']);
+
+    const groupA = path.dirname(dirA);
+    const groupB = path.dirname(dirB);
+    fs.rmSync(groupA, { recursive: true, force: true });
+    fs.symlinkSync(groupB, groupA);
+
+    await expect(mailbox.exists(keyA)).rejects.toThrow(/not a real directory/);
+    expect(() => mailbox.prepare(keyA)).toThrow(/not a real directory/);
+    await expect(mailbox.session(keyA, (m) => m.getInboundHistory(10))).rejects.toThrow(/not a real directory/);
+    await expect(mailbox.destroy(keyA)).rejects.toThrow(/not a real directory/);
+    expect(readRows(path.join(dirB, 'inbound.db'), 'messages_in')).toEqual(['b-in-1']);
+    expect(readRows(path.join(dirB, 'outbound.db'), 'messages_out')).toEqual(['b-out-1']);
+  });
+
+  it('rejects traversal key segments', async () => {
+    const { mailbox } = await seedPair();
+    const badKey = { agentGroupId: '../ag-victim-b', sessionId: 'sess-victim-b' };
+
+    await expect(mailbox.exists(badKey)).rejects.toThrow(/unsafe entry name/);
+    expect(() => mailbox.prepare(badKey)).toThrow(/unsafe entry name/);
+    await expect(mailbox.session(badKey, (m) => m.getInboundHistory(10))).rejects.toThrow(/unsafe entry name/);
+    await expect(mailbox.destroy(badKey)).rejects.toThrow(/unsafe entry name/);
+  });
+
+  it('keeps outbound opens anchored when session dir is swapped mid-session', async () => {
+    const { mailbox, dirA, dirB } = await seedPair();
+
+    await mailbox.session(keyA, async (session) => {
+      fs.renameSync(dirA, `${dirA}-moved`);
+      fs.symlinkSync(dirB, dirA);
+      expect(session.getOutboundHistory(10)).toEqual([]);
+      await session.writeDirect({
+        id: 'a-own-out',
+        kind: 'chat',
+        platformId: null,
+        channelType: null,
+        threadId: null,
+        content: '{"text":"own"}',
+      });
+    });
+
+    expect(readRows(path.join(`${dirA}-moved`, 'outbound.db'), 'messages_out')).toEqual(['a-own-out']);
+    expect(readRows(path.join(dirB, 'outbound.db'), 'messages_out')).toEqual(['b-out-1']);
+  });
+
+  it('handles missing sessions cleanly and does not mark failed symlink opens migrated', async () => {
+    const { mailbox, dirA, dirB } = await seedPair();
+    const missingKey = { agentGroupId: 'ag-missing', sessionId: 'sess-missing' };
+    expect(await mailbox.exists(missingKey)).toBe(false);
+    await expect(mailbox.destroy(missingKey)).resolves.toBeUndefined();
+
+    // Replace A's inbound.db with a symlink so session() fails before migration.
+    fs.rmSync(path.join(dirA, 'inbound.db'));
+    fs.symlinkSync('../../ag-victim-b/sess-victim-b/inbound.db', path.join(dirA, 'inbound.db'));
+    await expect(mailbox.session(keyA, (m) => m.getInboundHistory(10))).rejects.toThrow(/not a regular file/);
+
+    // Restore a legacy inbound.db without source_session_id and verify migration still runs.
+    fs.rmSync(path.join(dirA, 'inbound.db'));
+    const legacy = new Database(path.join(dirA, 'inbound.db'));
+    try {
+      legacy.exec(`
+        CREATE TABLE messages_in (
+          id             TEXT PRIMARY KEY,
+          seq            INTEGER UNIQUE,
+          kind           TEXT NOT NULL,
+          timestamp      TEXT NOT NULL,
+          status         TEXT DEFAULT 'pending',
+          process_after  TEXT,
+          recurrence     TEXT,
+          tries          INTEGER DEFAULT 0,
+          platform_id    TEXT,
+          channel_type   TEXT,
+          thread_id      TEXT,
+          content        TEXT NOT NULL
+        );
+      `);
+    } finally {
+      legacy.close();
+    }
+    expect(await mailbox.exists(keyA)).toBe(true);
+    await mailbox.session(keyA, (m) => {
+      expect(m.getInboundSourceSessionId('missing')).toBeNull();
+    });
+    expect(readRows(path.join(dirB, 'inbound.db'), 'messages_in')).toEqual(['b-in-1']);
   });
 });
