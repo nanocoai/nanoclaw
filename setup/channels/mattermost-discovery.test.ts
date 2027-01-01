@@ -38,7 +38,7 @@ describe('Mattermost server discovery', () => {
     await commandSetup(bin, address.port);
     const baseUrl = `http://127.0.0.1:${address.port}${basePath}`;
     const { stdout } = await execFileAsync(process.execPath, [script], {
-      env: { ...process.env, PATH: bin, MATTERMOST_BASE_URL: baseUrl },
+      env: { ...process.env, PATH: bin, MATTERMOST_BASE_URL: baseUrl, MATTERMOST_DISCOVERY_COMMAND_TIMEOUT_MS: '30000' },
     });
     return { result: JSON.parse(stdout), baseUrl };
   }
