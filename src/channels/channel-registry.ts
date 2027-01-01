@@ -114,6 +114,16 @@ export function createChannelDeliveryAdapter(): ChannelDeliveryAdapter {
       }
       return adapter.deliver(platformId, threadId, { kind, content: JSON.parse(content), files, deliveryId });
     },
+    async endTurn(
+      channelType: string,
+      platformId: string,
+      threadId: string | null,
+      instance?: string,
+    ): Promise<string | undefined> {
+      const adapter = getChannelAdapterExact(instance ?? channelType);
+      if (!adapter) throw new MissingChannelAdapterError(channelType, instance);
+      return adapter.endTurn?.(platformId, threadId);
+    },
     async setTyping(
       channelType: string,
       platformId: string,

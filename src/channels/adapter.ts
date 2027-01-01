@@ -263,6 +263,12 @@ export interface ChannelAdapter {
   deliver(platformId: string, threadId: string | null, message: OutboundMessage): Promise<string | undefined>;
 
   // Optional
+  /**
+   * The agent's turn on this thread is over. An adapter that holds a turn
+   * open across mid-turn (`interim`) messages closes it, returning the
+   * platform id of the reply that closed it, if one was posted.
+   */
+  endTurn?(platformId: string, threadId: string | null): Promise<string | undefined>;
   setTyping?(
     platformId: string,
     threadId: string | null,

@@ -37,6 +37,7 @@ import type { ChannelAdapter, ChannelDefaults, ChannelSetup, HistoryLine, Inboun
 import { markThreadNotFound } from './adapter.js';
 import { INSTANCE_KEY_RE } from './channel-registry.js';
 import { resolveQuestionRender, dispatchQuestionAction } from './question-render-registry.js';
+import { TurnStream } from './turn-stream.js';
 
 /** Adapter with optional gateway support (e.g., Discord). */
 interface GatewayAdapter extends Adapter {
@@ -452,6 +453,15 @@ export interface ChatSdkBridgeConfig {
    */
   transformOutboundText?: (text: string) => string;
   /**
+   * Deliver each agent turn through the adapter's `stream()`: mid-turn
+   * messages (`interim` content, from send_message) post as progress and the
+   * turn's final reply ends the stream. For adapters whose stream renders a
+   * turn natively, e.g. Linear agent sessions (Thoughts, then one Response).
+   * A file or card, the end of the turn (`endTurn`) and teardown end an open
+   * stream with its last update as the reply.
+   */
+  streamTurns?: boolean;
+  /**
    * Optional escape for host-built ask_question card text (open and resolved
    * cards). Approval cards mix host wording with untrusted values (agent
    * arguments, sender names); channels whose card text is raw platform markup
@@ -764,6 +774,16 @@ export function createChatSdkBridge(config: ChatSdkBridgeConfig): ChannelAdapter
     );
   }
   const transformText = (t: string): string => (config.transformOutboundText ? config.transformOutboundText(t) : t);
+  /** Open turn streams by thread id (streamTurns only). */
+  const turnStreams = new Map<string, TurnStream>();
+  const streamTurn = config.streamTurns && adapter.stream ? adapter.stream.bind(adapter) : undefined;
+  /** End the thread's open turn, if any, with its last update as the reply. */
+  const finishTurn = async (tid: string): Promise<string | undefined> => {
+    const turn = turnStreams.get(tid);
+    if (!turn) return undefined;
+    turnStreams.delete(tid);
+    return (await turn.finish())?.id;
+  };
   const cardText = (t: string): string => (config.escapeCardText ? config.escapeCardText(t) : t);
   // Card titles are plain text, but these adapters put them into Markdown as
   // is. `&` too, or a Markdown parser decodes `&#x202E;` into a hidden character.
@@ -1227,6 +1247,13 @@ export function createChatSdkBridge(config: ChatSdkBridgeConfig): ChannelAdapter
         return;
       }
 
+      const rawText = (content.markdown as string) || (content.text as string);
+      const text = rawText ? transformText(rawText) : rawText;
+      // A plain text reply ends an open turn itself (below); anything else
+      // ends it first, so the turn's last update is the reply before it.
+      const isReply = !!text && !content.type && !message.files?.length;
+      if (content.interim !== true && !isReply) await finishTurn(tid);
+
       // Ask question card — render as Card with buttons
       if (content.type === 'ask_question' && content.questionId && content.options) {
         const questionId = content.questionId as string;
@@ -1347,8 +1374,25 @@ export function createChatSdkBridge(config: ChatSdkBridgeConfig): ChannelAdapter
       }
 
       // Normal message
-      const rawText = (content.markdown as string) || (content.text as string);
-      const text = rawText ? transformText(rawText) : rawText;
+      if (text && streamTurn && !message.files?.length) {
+        let turn = turnStreams.get(tid);
+        if (content.interim === true) {
+          if (!turn) {
+            const opened = new TurnStream(streamTurn, tid);
+            turnStreams.set(tid, opened);
+            opened.done
+              .catch((err) => log.warn('Turn stream failed', { adapter: adapter.name, err }))
+              .finally(() => turnStreams.get(tid) === opened && turnStreams.delete(tid));
+            turn = opened;
+          }
+          await turn.update(text);
+          return undefined;
+        }
+        if (turn) {
+          turnStreams.delete(tid);
+          return (await turn.end(text))?.id;
+        }
+      }
       if (text) {
         // Attach files if present (FileUpload format: { data, filename })
         const fileUploads = message.files?.map((f: { data: Buffer; filename: string }) => ({
@@ -1397,6 +1441,10 @@ export function createChatSdkBridge(config: ChatSdkBridgeConfig): ChannelAdapter
       }
     },
 
+    async endTurn(platformId: string, threadId: string | null) {
+      return finishTurn(threadId ?? platformId);
+    },
+
     async setTyping(platformId: string, threadId: string | null) {
       const tid = threadId ?? platformId;
       await adapter.startTyping(tid);
@@ -1404,6 +1452,11 @@ export function createChatSdkBridge(config: ChatSdkBridgeConfig): ChannelAdapter
 
     async teardown() {
       gatewayAbort?.abort();
+      await Promise.all(
+        [...turnStreams.keys()].map((tid) =>
+          finishTurn(tid).catch((err) => log.warn('Turn stream failed', { adapter: adapter.name, err })),
+        ),
+      );
       await chat.shutdown();
       log.info('Chat SDK bridge shut down', { adapter: adapter.name });
     },

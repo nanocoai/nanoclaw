@@ -3,8 +3,11 @@
  * Issue comment threads as conversations.
  * Self-registers on import.
  *
- * Linear OAuth apps can't be @-mentioned, so this adapter relies on the
- * bridge's default onNewMessage catch-all to forward every comment.
+ * Default ('comments' mode): every issue comment is forwarded through the
+ * bridge's onNewMessage catch-all. With LINEAR_MODE=agent-sessions and an
+ * OAuth app, the adapter handles Linear Agents API AgentSessionEvent webhooks
+ * instead: the app is @-mentioned or assigned, and each agent session is a
+ * thread whose replies post as agent activities.
  */
 import { createLinearAdapter } from '@chat-adapter/linear';
 
@@ -14,8 +17,10 @@ import { createChatSdkBridge } from './chat-sdk-bridge.js';
 import { registerChannelAdapter } from './channel-registry.js';
 
 /**
- * Linear OAuth apps can't be @-mentioned (see module doc), so mention modes
- * can never fire — creation surfaces must refuse them ('never'). Group
+ * Comment webhooks carry no mention signal, so in 'comments' mode mention
+ * modes can never fire — creation surfaces must refuse them ('never'). In
+ * 'agent-sessions' mode every event is addressed to the app, so pattern '.'
+ * engages on exactly those. Group
  * wirings default to pattern '.' (every comment engages) with per-issue
  * threads. Auto-create can't fire without isMention, so unknownSenderPolicy
  * is declared for uniformity only.
@@ -35,17 +40,23 @@ registerChannelAdapter('linear', {
       'LINEAR_WEBHOOK_SECRET',
       'LINEAR_BOT_USERNAME',
       'LINEAR_TEAM_KEY',
+      'LINEAR_MODE',
     ]);
     if (!env.LINEAR_API_KEY && !env.LINEAR_CLIENT_ID) return null;
 
+    // A top-level clientId/clientSecret selects the adapter's multi-tenant
+    // OAuth install flow, which NanoClaw doesn't run; one workspace uses the
+    // client credentials grant.
     const auth = env.LINEAR_CLIENT_ID
-      ? { clientId: env.LINEAR_CLIENT_ID, clientSecret: env.LINEAR_CLIENT_SECRET }
+      ? { clientCredentials: { clientId: env.LINEAR_CLIENT_ID, clientSecret: env.LINEAR_CLIENT_SECRET } }
       : { apiKey: env.LINEAR_API_KEY };
 
+    const mode = env.LINEAR_MODE === 'agent-sessions' ? 'agent-sessions' : 'comments';
     const linearAdapter = createLinearAdapter({
       ...auth,
       webhookSecret: env.LINEAR_WEBHOOK_SECRET,
       userName: env.LINEAR_BOT_USERNAME,
+      mode,
     });
 
     // Override channelIdFromThreadId to return a team-based channel ID.
@@ -59,6 +70,8 @@ registerChannelAdapter('linear', {
       concurrency: 'queue',
       supportsThreads: true,
       defaults: LINEAR_DEFAULTS,
+      // A session's mid-turn messages become Thoughts; only the reply is its Response.
+      streamTurns: mode === 'agent-sessions',
     });
   },
   defaults: LINEAR_DEFAULTS,

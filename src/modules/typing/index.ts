@@ -58,6 +58,8 @@ interface TypingTarget {
   interval: NodeJS.Timeout;
   startedAt: number;
   pausedUntil: number; // epoch ms; 0 = not paused
+  /** The latest setTyping call, so a stop can wait for it to land. */
+  inflight?: Promise<void>;
 }
 
 let adapter: TypingAdapter | null = null;
@@ -112,7 +114,7 @@ export function startTypingRefresh(
     // the container-wake latency budget. Also clear any lingering
     // post-delivery pause: a new inbound means the user expects
     // typing to show immediately.
-    triggerTyping(channelType, platformId, threadId, instance).catch(() => {});
+    existing.inflight = triggerTyping(channelType, platformId, threadId, instance);
     existing.startedAt = Date.now();
     existing.pausedUntil = 0;
     // Keep the stored entry self-consistent: a re-trigger can arrive from
@@ -129,7 +131,7 @@ export function startTypingRefresh(
   }
 
   // Immediate tick + periodic refresh.
-  triggerTyping(channelType, platformId, threadId, instance).catch(() => {});
+  const inflight = triggerTyping(channelType, platformId, threadId, instance);
   const startedAt = Date.now();
   const interval = setInterval(() => {
     const entry = typingRefreshers.get(sessionId);
@@ -142,7 +144,7 @@ export function startTypingRefresh(
 
     const withinGrace = Date.now() - entry.startedAt < TYPING_GRACE_MS;
     if (withinGrace || isHeartbeatFresh(entry.agentGroupId, sessionId)) {
-      triggerTyping(entry.channelType, entry.platformId, entry.threadId, entry.instance).catch(() => {});
+      entry.inflight = triggerTyping(entry.channelType, entry.platformId, entry.threadId, entry.instance);
       return;
     }
 
@@ -161,6 +163,7 @@ export function startTypingRefresh(
     interval,
     startedAt,
     pausedUntil: 0,
+    inflight,
   });
 }
 
@@ -176,9 +179,11 @@ export function pauseTypingRefreshAfterDelivery(sessionId: string): void {
   entry.pausedUntil = Date.now() + POST_DELIVERY_PAUSE_MS;
 }
 
-export function stopTypingRefresh(sessionId: string): void {
+/** Stop refreshing; resolves once a setTyping call already sent has landed. */
+export async function stopTypingRefresh(sessionId: string): Promise<void> {
   const entry = typingRefreshers.get(sessionId);
   if (!entry) return;
   clearInterval(entry.interval);
   typingRefreshers.delete(sessionId);
+  await entry.inflight;
 }

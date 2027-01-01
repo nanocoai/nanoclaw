@@ -96,7 +96,8 @@ export const sendMessage: McpToolDefinition = {
       platform_id: routing.platform_id,
       channel_type: routing.channel_type,
       thread_id: routing.thread_id,
-      content: JSON.stringify({ text }),
+      // Sent mid-turn: a channel that streams turns shows it as progress, not the reply.
+      content: JSON.stringify({ text, interim: true }),
     });
 
     log(`send_message: #${seq} → ${routing.resolvedName}`);
