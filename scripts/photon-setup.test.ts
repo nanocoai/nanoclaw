@@ -11,6 +11,8 @@ import fs from 'fs';
 import os from 'os';
 import path from 'path';
 
+import { readEnvFile } from '../src/env.js';
+
 import {
   basicAuth,
   createUser,
@@ -27,7 +29,6 @@ import {
   parseArgs,
   projectSecretOf,
   unwrapList,
-  upsertEnv,
   userAssignedLine,
   userOptedIn,
   waitForOptedInUser,
@@ -36,26 +37,6 @@ import {
 // ---------------------------------------------------------------------------
 // Pure helpers
 // ---------------------------------------------------------------------------
-
-describe('upsertEnv', () => {
-  it('appends new keys to an empty file', () => {
-    expect(upsertEnv('', { PHOTON_PROJECT_ID: 'abc', PHOTON_PROJECT_SECRET: 'xyz' })).toBe(
-      'PHOTON_PROJECT_ID=abc\nPHOTON_PROJECT_SECRET=xyz\n',
-    );
-  });
-  it('replaces an existing key in place and preserves others + comments', () => {
-    const existing = '# creds\nASSISTANT_NAME=Andy\nPHOTON_PROJECT_ID=old\n';
-    const result = upsertEnv(existing, { PHOTON_PROJECT_ID: 'new' });
-    expect(result).toContain('# creds');
-    expect(result).toContain('ASSISTANT_NAME=Andy');
-    expect(result).toContain('PHOTON_PROJECT_ID=new');
-    expect(result).not.toContain('PHOTON_PROJECT_ID=old');
-  });
-  it('appends a new key while replacing another', () => {
-    const result = upsertEnv('PHOTON_PROJECT_ID=x\n', { PHOTON_PROJECT_ID: 'y', PHOTON_PROJECT_SECRET: 's' });
-    expect(result).toBe('PHOTON_PROJECT_ID=y\nPHOTON_PROJECT_SECRET=s\n');
-  });
-});
 
 describe('deviceTokenCandidates', () => {
   it('finds the top-level access_token', () => {
@@ -634,6 +615,43 @@ describe('photon setup flow (mocked API)', () => {
     );
     const { fetchFn } = makeMockFetch({ optInAfterListPolls: Number.MAX_SAFE_INTEGER, pendingUser: true });
     expect(await main(['status'], fetchFn)).toBe(1);
+  });
+
+  it('writes .env so the host reads the new value, even where a key stood twice', async () => {
+    // The host's reader takes the last copy of a key; replacing only the first
+    // would leave the stale value in force.
+    fs.writeFileSync(
+      path.join(tempDir, '.env'),
+      'PHOTON_PROJECT_ID=stale-1\nASSISTANT_NAME=Andy\nPHOTON_PROJECT_ID=stale-2\n',
+    );
+    const code = await main(
+      ['setup', '--phone', '+15551234567', '--no-browser', '--non-interactive'],
+      makeMockFetch({ existingProject: true, existingUser: true }).fetchFn,
+      noSleep,
+    );
+    expect(code).toBe(0);
+    expect(readEnvFile(['PHOTON_PROJECT_ID', 'PHOTON_PROJECT_SECRET', 'ASSISTANT_NAME'], tempDir)).toEqual({
+      PHOTON_PROJECT_ID: 'proj-existing',
+      PHOTON_PROJECT_SECRET: 'existing-secret-value',
+      ASSISTANT_NAME: 'Andy',
+    });
+  });
+
+  it('status reads .env the way the host does: quotes stripped, the last copy wins', async () => {
+    await main(
+      ['setup', '--phone', '+15551234567', '--no-browser', '--non-interactive'],
+      makeMockFetch({ existingUser: true }).fetchFn,
+      noSleep,
+    );
+    fs.writeFileSync(
+      path.join(tempDir, '.env'),
+      'PHOTON_PROJECT_ID=old\nPHOTON_PROJECT_ID="proj-quoted"\nPHOTON_PROJECT_SECRET=\'secret\'\n',
+    );
+    const { fetchFn, calls } = makeMockFetch({ existingUser: true });
+    expect(await main(['status'], fetchFn)).toBe(0);
+    expect(calls.filter((c) => /\/users\/$/.test(c.pathname)).map((c) => c.pathname)).toEqual([
+      '/projects/proj-quoted/users/',
+    ]);
   });
 
   it('status returns 1 when the routing probe cannot reach the API', async () => {
