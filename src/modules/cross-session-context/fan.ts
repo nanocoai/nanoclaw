@@ -153,18 +153,33 @@ export function selectHotSessions<T extends EchoTargetCandidate>(
  * Fan audience: the hot set of the conversation's OTHER sessions — the source
  * never counts against the K slots, so up to K siblings (+ top-level) hear a
  * message whether or not the source is itself hot.
+ *
+ * `topLevelOnly`: the source is a thread of a group conversation. Threads of
+ * a group are separate conversations (a Linear issue, a GitHub PR, a Slack
+ * channel thread), so such a thread exchanges context with the top level only,
+ * never with sibling threads. See isGroupThread.
  */
 export function selectEchoTargets<T extends EchoTargetCandidate>(
   candidates: readonly T[],
   sourceSessionId: string,
   sourceMessagingGroupId: string | null,
   nowMs: number = Date.now(),
+  topLevelOnly = false,
 ): T[] {
   return selectHotSessions(
-    candidates.filter((s) => s.id !== sourceSessionId),
+    candidates.filter((s) => s.id !== sourceSessionId && (!topLevelOnly || s.thread_id === null)),
     sourceMessagingGroupId,
     nowMs,
   );
+}
+
+/**
+ * A thread of a group conversation. DM threads share one audience and usually
+ * one topic, so they see each other; a group's threads are independent
+ * conversations and see only the group's top level.
+ */
+export function isGroupThread(mg: Pick<MessagingGroup, 'is_group'>, threadId: string | null): boolean {
+  return mg.is_group === 1 && threadId !== null;
 }
 
 /**
@@ -225,6 +240,8 @@ interface EchoFanInput {
   senderId: string | null;
   /** The agent's own delivered message: the runner renders its sender as "you". */
   self?: boolean;
+  /** The message appeared in a thread of a group conversation: fan to the top level only. */
+  topLevelOnly: boolean;
 }
 
 /**
@@ -259,7 +276,13 @@ async function writeEcho(input: EchoFanInput, targetSessionId: string, content: 
 async function fanEcho(input: EchoFanInput): Promise<number> {
   if (input.sourceMessagingGroupId === null) return 0;
   const candidates = await loadHotCandidates(input.agentGroupId, input.sourceMessagingGroupId);
-  const targets = selectEchoTargets(candidates, input.sourceSessionId, input.sourceMessagingGroupId);
+  const targets = selectEchoTargets(
+    candidates,
+    input.sourceSessionId,
+    input.sourceMessagingGroupId,
+    Date.now(),
+    input.topLevelOnly,
+  );
   if (targets.length === 0) return 0;
 
   const content = JSON.stringify({
@@ -358,6 +381,7 @@ async function fanInbound(args: Parameters<typeof fanInboundMessage>[0]): Promis
       text: parsed.text,
       sender: parsed.sender ?? 'unknown',
       senderId: parsed.senderId,
+      topLevelOnly: isGroupThread(mg, session.thread_id),
     });
   } catch (err) {
     log.warn('Inbound echo fan failed', { sessionId: args.session.id, err });
@@ -385,6 +409,8 @@ export function fanOutboundMessage(
     content: string;
     /** The platform's id for the delivered message, when the adapter reported one. */
     platform_message_id?: string | null;
+    /** Thread the message was delivered into (null = top level). */
+    thread_id?: string | null;
   },
   session: Session,
   agentGroup: AgentGroup,
@@ -433,6 +459,7 @@ async function fanOutbound(
       sender: agentGroup.name,
       senderId: agentGroup.id,
       self: true,
+      topLevelOnly: isGroupThread(mg, msg.thread_id ?? null),
     });
   } catch (err) {
     log.warn('Outbound echo fan failed', { sessionId: session.id, messageId: msg.id, err });

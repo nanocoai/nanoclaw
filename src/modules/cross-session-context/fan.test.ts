@@ -184,6 +184,18 @@ describe('selectEchoTargets (same-conversation audience rule)', () => {
     expect(ids.sort()).toEqual(['s-room-t2']);
   });
 
+  it('topLevelOnly keeps only the top-level session', async () => {
+    const candidates = [SRC_ROOM, session('s-room-t1', AG, 'mg-room', 't1'), session('s-room-t2', AG, 'mg-room', 't2')];
+    expect(selectEchoTargets(candidates, 's-room-t1', 'mg-room', Date.now(), true).map((s) => s.id)).toEqual([
+      's-room',
+    ]);
+    expect(
+      selectEchoTargets(candidates, 's-room-t1', 'mg-room', Date.now(), false)
+        .map((s) => s.id)
+        .sort(),
+    ).toEqual(['s-room', 's-room-t2']);
+  });
+
   it('an unresolved source conversation fans nowhere', async () => {
     expect(selectEchoTargets(candidates, 's-dm', null, nowMs)).toEqual([]);
   });
@@ -300,6 +312,56 @@ describe('fanInboundMessage', () => {
     expect(readEchoRows('s-task')).toHaveLength(0);
   });
 
+  it('a room THREAD trigger reaches the top level only — never sibling threads of the room', async () => {
+    const thread = session('s-room-t1', AG, 'mg-room', 'room-thread-1');
+    await addSession(thread);
+    await addSession(session('s-room-t2', AG, 'mg-room', 'room-thread-2'));
+    const written = await fanInboundMessage({
+      session: thread,
+      mg: ROOM_MG,
+      messageId: 'msg-t1:ag-1',
+      kind: 'chat',
+      channelType: 'slack',
+      content: chatContent('about issue one'),
+      timestamp: NOW,
+    });
+    expect(written).toBe(1);
+    expect(readEchoRows('s-room')).toHaveLength(1);
+    expect(readEchoRows('s-room-t2')).toHaveLength(0);
+  });
+
+  it('a room with no top-level session (every conversation a thread) fans nowhere from a thread', async () => {
+    const roomMg = mg('mg-issues', 'TEAM', 1, 'issues');
+    await createMessagingGroup(roomMg);
+    const a = session('s-issue-a', AG, 'mg-issues', 'issue-a');
+    await addSession(a);
+    await addSession(session('s-issue-b', AG, 'mg-issues', 'issue-b'));
+    const inbound = await fanInboundMessage({
+      session: a,
+      mg: roomMg,
+      messageId: 'msg-a:ag-1',
+      kind: 'chat',
+      channelType: 'slack',
+      content: chatContent('issue a only'),
+      timestamp: NOW,
+    });
+    const outbound = await fanOutboundMessage(
+      {
+        id: 'out-a',
+        kind: 'chat',
+        platform_id: 'TEAM',
+        channel_type: 'slack',
+        content: JSON.stringify({ text: 'reply on issue a' }),
+        thread_id: 'issue-a',
+      },
+      a,
+      { id: AG, name: 'Pixel', folder: 'pixel', agent_provider: null, created_at: NOW },
+    );
+    expect(inbound).toBe(0);
+    expect(outbound).toBe(0);
+    expect(readEchoRows('s-issue-b')).toHaveLength(0);
+  });
+
   it('a DM sibling-thread source fans back to the original DM session (symmetric)', async () => {
     const written = await fanInboundMessage({
       session: DM_SIBLING,
@@ -363,8 +425,8 @@ describe('fanInboundMessage', () => {
       expect(readEchoRows(`s-room-t${i}`), `s-room-t${i}`).toHaveLength(i < HOT_SESSION_LIMIT ? 1 : 0);
     }
 
-    // From a thread, the top-level room session is a target even though 8
-    // fresher threads outrank it.
+    // From a thread of a room, only the top-level session is a target — even
+    // though 8 fresher sibling threads outrank it, none of them hear it.
     await updateSession('s-room', { last_active: minutesAgo(500) });
     const fresh = await fanInboundMessage({
       session: session('s-room-t0', AG, 'mg-room', 'room-thread-0'),
@@ -375,9 +437,7 @@ describe('fanInboundMessage', () => {
       content: chatContent('from a thread'),
       timestamp: NOW,
     });
-    // 8 other hot threads + the top-level session, which outranking threads
-    // cannot push out.
-    expect(fresh).toBe(HOT_SESSION_LIMIT + 1);
+    expect(fresh).toBe(1);
     expect(readEchoRows('s-room')).toHaveLength(1);
   });
 

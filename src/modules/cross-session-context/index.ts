@@ -34,6 +34,7 @@ export {
   echoRowId,
   fanInboundMessage,
   fanOutboundMessage,
+  isGroupThread,
   loadHotCandidates,
   selectEchoTargets,
   selectHotSessions,

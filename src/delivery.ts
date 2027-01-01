@@ -431,6 +431,7 @@ async function completeDelivery(
           channel_type: msg.channelType,
           content: msg.content,
           platform_message_id: platformMsgId,
+          thread_id: msg.threadId,
         },
         session,
         agentGroup,
