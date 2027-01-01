@@ -107,7 +107,8 @@ Create the Slack app (Socket Mode):
 4. Basic Information → App-Level Tokens → "Generate Token and Scopes" → add the connections:write scope → copy the token (starts with xapp-).
 5. Socket Mode → toggle "Enable Socket Mode" on.
 6. Event Subscriptions → toggle "Enable Events" on, then under "Subscribe to bot events" add: message.channels, message.groups, message.im, app_mention. Save Changes. (No Request URL is needed in Socket Mode.)
-7. Install to Workspace, then copy the Bot User OAuth Token (starts with xoxb-).
+7. Optional: Agents → turn on "Agent experience". With /slack-agent-flow (setup applies it by default), the bot can then show suggested prompts in its DM and name threads. Slack adds the assistant:write scope for you. Under Event Subscriptions, also add the app_home_opened bot event, so the prompts show when the DM is opened. Guests cannot use the app while this is on, so skip it if your workspace has guests who need the bot.
+8. Install to Workspace, then copy the Bot User OAuth Token (starts with xoxb-).
 ```
 
 For webhook delivery, tell the user:
@@ -116,8 +117,9 @@ Create the Slack app (webhook delivery):
 1. Go to api.slack.com/apps and create a new app using whichever creation flow is currently available (e.g. starting from scratch or from a manifest). Name it (e.g. "NanoClaw") and pick your workspace.
 2. OAuth & Permissions → add these Bot Token Scopes: chat:write, im:write, channels:history, groups:history, im:history, channels:read, groups:read, mpim:read, users:read, reactions:write, files:read, files:write.
 3. App Home → enable the Messages Tab, and check "Allow users to send Slash commands and messages from the messages tab."
-4. Install to Workspace, then copy the Bot User OAuth Token (starts with xoxb-).
-5. Basic Information → copy the Signing Secret.
+4. Optional: Agents → turn on "Agent experience". With /slack-agent-flow (setup applies it by default), the bot can then show suggested prompts in its DM and name threads. Slack adds the assistant:write scope for you. Guests cannot use the app while this is on, so skip it if your workspace has guests who need the bot.
+5. Install to Workspace, then copy the Bot User OAuth Token (starts with xoxb-).
+6. Basic Information → copy the Signing Secret.
 ```
 
 Store the secrets in `.env` (the app-level token doubles as the Socket Mode switch, the signing secret authenticates webhook requests):
@@ -156,7 +158,7 @@ URL must be publicly reachable and registered with Slack. Tell the user:
 Set up event delivery (needs a public HTTPS URL for port 3000 — ngrok, a Cloudflare Tunnel, or a reverse proxy on a VPS):
 NanoClaw's webhook server listens on 127.0.0.1 only, so a tunnel or proxy on this machine works as is. If yours runs on another machine or in Docker on Linux, add `WEBHOOK_HOST=0.0.0.0` to `.env` before the restart step.
 1. Event Subscriptions → Enable Events. Set the Request URL to https://<your-public-host>/webhook/slack and wait for the challenge to pass.
-2. Subscribe to bot events: message.channels, message.groups, message.im, app_mention. Save Changes.
+2. Subscribe to bot events: message.channels, message.groups, message.im, app_mention. If you turned on "Agent experience", also add app_home_opened, so the prompts show when the DM is opened. Save Changes.
 3. Interactivity & Shortcuts → toggle Interactivity on, set the same Request URL, Save Changes, then reinstall the app when Slack prompts.
 ```
 
