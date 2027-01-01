@@ -264,6 +264,12 @@ export function getChannelContainerConfig(name: string): ChannelRegistration['co
 /**
  * Instantiate and set up all registered channel adapters.
  * Skips adapters that return null (missing credentials).
+ *
+ * Throws when a configured adapter cannot start (its factory throws, or setup
+ * fails after the NetworkError retries), so startup fails and the process exits
+ * non-zero: the service manager restarts it and the circuit breaker paces the
+ * retries. Swallowing the error left the host running without that channel,
+ * where an exit-triggered restart never fires.
  */
 export async function initChannelAdapters(setupFn: (adapter: ChannelAdapter) => ChannelSetup): Promise<void> {
   hotStartSetupFn = setupFn;
@@ -313,6 +319,7 @@ export async function initChannelAdapters(setupFn: (adapter: ChannelAdapter) => 
       log.info('Channel adapter started', { channel: name, type: adapter.channelType, instance: key });
     } catch (err) {
       log.error('Failed to start channel adapter', { channel: name, err });
+      throw err;
     }
   }
 }
