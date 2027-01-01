@@ -31,6 +31,7 @@
     "@types/ws": "8.18.1",
     "@whiskeysockets/baileys": "7.0.0-rc14",
     "agent-browser": "0.27.1",
+    "caldav-mcp": "0.8.0",
     "chat-adapter-imessage": "0.1.1",
     "mcp-remote": "0.1.38",
     "opencode-ai": "1.19.6",
@@ -200,6 +201,12 @@
       "version": "0.27.1",
       "sources": [
         "container/cli-tools.json"
+      ]
+    },
+    "caldav-mcp": {
+      "version": "0.8.0",
+      "sources": [
+        ".claude/skills/add-caldav-tool/SKILL.md json block"
       ]
     },
     "chat-adapter-imessage": {
